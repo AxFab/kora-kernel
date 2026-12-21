@@ -18,33 +18,49 @@
 SED_LCOV  = -e '/SF:\/usr.*/,/end_of_record/d'
 SED_LCOV += -e '/SF:.*\/tests\/.*/,/end_of_record/d'
 
+# Run tests under valgrind when available (Linux), plainly otherwise (macOS)
+ifeq ($(shell command -v valgrind 2> /dev/null),)
+CHECK_MODE ?= run
+else
+CHECK_MODE ?= val
+endif
 
-check: $(patsubst %,val_%,$(CHECKS))
+check: $(patsubst %,$(CHECK_MODE)_%,$(CHECKS))
 
 split_coverage: $(patsubst %,cov_%,$(CHECKS))
 
+# Portable in-place filter (BSD sed has no `-i` without suffix)
+define lcov_filter
+$(S) sed $(SED_LCOV) $(1) > $(1).tmp && mv $(1).tmp $(1)
+endef
+
 coverage.lcov: check
 	$(V) lcov --rc lcov_branch_coverage=1 -c --directory . -b . -o coverage.lcov
-	$(S) sed $(SED_LCOV) -i coverage.lcov
+	$(call lcov_filter,coverage.lcov)
 
 do_coverage:
 	$(V) lcov --rc lcov_branch_coverage=1 -c --directory . -b . -o coverage.lcov
-	$(S) sed $(SED_LCOV) -i coverage.lcov
+	$(call lcov_filter,coverage.lcov)
 	$(V) genhtml --rc lcov_branch_coverage=1 -o coverage coverage.lcov
 
 coverage: coverage.lcov
 	$(V) genhtml --rc lcov_branch_coverage=1 -o coverage coverage.lcov
 
 %.lcov: $(bindir)/%
-	$(S) find -name *.gcda | xargs -r rm
+	$(S) find . -name '*.gcda' -exec rm -f {} +
 	$(V) $<
 	$(V) lcov --rc lcov_branch_coverage=1 -c --directory . -b . -o $@ >/dev/null
-	$(S) sed $(SED_LCOV) -i $@
+	$(call lcov_filter,$@)
 
 cov_%: %.lcov
 	$(V) genhtml --rc lcov_branch_coverage=1 -o $@ $< >/dev/null
 
-val_%: $(bindir)/%
-	$(V) valgrind --error-exitcode=9 --leak-check=full --show-leak-kinds=all $< 2>&1 | tee $@
+run_%: $(bindir)/%
+	$(V) $< > $@ 2>&1 || { cat $@; exit 1; }
+	$(S) cat $@
 
-.PHONY: check coverage
+val_%: $(bindir)/%
+	$(V) valgrind --error-exitcode=9 --leak-check=full --show-leak-kinds=all $< > $@ 2>&1 || { cat $@; exit 1; }
+	$(S) cat $@
+
+.PHONY: check coverage do_coverage split_coverage

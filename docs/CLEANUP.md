@@ -110,10 +110,10 @@ headers into a `ports/` or `future/` folder and note the status clearly.
 
 ---
 
-### `arch/arm64/make.mk` — single-file directory
+### `arch/aarch64/make.mk` — single-file directory
 
-`arch/arm64/` contains only `make.mk`.  Either start the port or move
-the file to `ports/arm64/` and update `ROADMAP.md`.
+`arch/aarch64/` contains only `make.mk`.  Either start the port or move
+the file to `ports/aarch64/` and update `ROADMAP.md`.
 
 ---
 

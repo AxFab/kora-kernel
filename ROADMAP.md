@@ -339,7 +339,7 @@ Files: `src/core/scall_fs.c`, `src/core/scall_io.c`.
 
 ### ARCH-1 — x86_64 and arm64 ports are stubs
 
-`arch/x86_64/` contains only two header files.  `arch/arm64/` contains
+`arch/x86_64/` contains only two header files.  `arch/aarch64/` contains
 only `make.mk`.  Neither can be built.
 
 ---

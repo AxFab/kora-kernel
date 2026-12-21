@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/bin/sh
 #      This file is part of the KoraOS project.
 #  Copyright (C) 2015  <Fabien Bavent>
 #
@@ -16,38 +16,49 @@
 #  along with this program.  If not, see <http://www.gnu.org/licenses/>.
 # -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-
 #  This build script is generic.
+#
+#  Persist build parameters into a Makefile created in the current
+#  (out-of-tree) folder. Plain POSIX sh: works on macOS, Linux, Alpine.
 
 set -e
 
-function HELP {
+HELP () {
     cat << EOF
 Usage: configure [OPTIONS]
 with options:
     --target=TARGET     Triplet of the destination platform
     --prefix=PREFIX     Destination of final delivery
     --sysdir=SYSDIR     Repository of installed tools dependencies
+    --preface=FILE      Content to insert at the top of the Makefile
 EOF
 }
 
-TOPDIR=$(readlink -f `dirname ${BASH_SOURCE[0]}`)
-GENDIR=`pwd`
+# Absolute path of an existing or future folder
+abspath () {
+    mkdir -p "$1" && (cd "$1" && pwd -P)
+}
+
+TOPDIR=$(cd "$(dirname "$0")" && pwd -P)
+GENDIR=$(pwd -P)
 PREFIX='/usr/local'
 SYSDIR=''
 PREFACE=''
-TARGET=`$TOPDIR/make/host.sh`
-if [ "$TOPDIR" == "$GENDIR" ]; then
+HOST=$("$TOPDIR/make/host.sh")
+TARGET=$HOST
+if [ "$TOPDIR" = "$GENDIR" ]; then
     echo "This script doesn't allow to persist build parameters on source folder" >&2
     echo "Please build on another directory" >&2
     echo "  or use proper make command (see make/README.md" >&2
     exit 1
 fi
 
-while (( $# > 0 )); do
-    case $1 in
-        --target=*) TARGET=`$TOPDIR/make/host.sh ${1:9}` ;;
-        --prefix=*) PREFIX=`readlink -f ${1:9}` ;;
-        --sysdir=*) SYSDIR=`readlink -f ${1:9}` ;;
-        --preface=*) PREFACE=${1:10} ;;
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --target=*) TARGET=$("$TOPDIR/make/host.sh" "${1#--target=}") ;;
+        --prefix=*) PREFIX=$(abspath "${1#--prefix=}") ;;
+        --sysdir=*) SYSDIR=$(abspath "${1#--sysdir=}") ;;
+        --preface=*) PREFACE=${1#--preface=} ;;
+        -h|--help) HELP; exit 0 ;;
         *) HELP; exit 1 ;;
     esac
     shift
@@ -55,29 +66,25 @@ done
 
 CROSS=''
 CC='gcc'
-LD='ld'
-if [ "$TARGET" != "`$TOPDIR/make/host.sh`" ]; then
+if [ "$TARGET" != "$HOST" ]; then
     CROSS="$TARGET-"
-    IFS='-' read -ra THST <<< "$TARGET"
-    T_ARCH=${THST[0]}
-    T_OS=${THST[@]:2:${#THST[@]}}
+    T_ARCH=${TARGET%%-*}
+    T_OS=${TARGET#*-}
+    T_OS=${T_OS#*-}
     echo "Cross build - Arch: $T_ARCH - Os: $T_OS"
-    # echo 'Try '"$CROSS$CC"
     i=0
-    while [ -z `which "$CROSS$CC" 2> /dev/null || true` ]; do
+    while ! command -v "$CROSS$CC" > /dev/null 2>&1; do
         case $i in
-            0) CROSS="$T_ARCH-$T_OS-"; CC='gcc'; ;;
-            1) CROSS="$SYSDIR/bin/$T_ARCH-$T_OS-"; CC='gcc'; ;;
-            2) CROSS="$SYSDIR/usr/bin/$T_ARCH-$T_OS-"; CC='gcc'; ;;
-            3) CROSS="$PREFIX/bin/$T_ARCH-$T_OS-"; CC='gcc'; ;;
-            4) CROSS="$PREFIX/usr/bin/$T_ARCH-$T_OS-"; CC='gcc'; ;;
-            5)
-                CROSS=''; CC='';
-                echo "Unable to find toolchain for target $TARGET"  >&2
+            0) CROSS="$T_ARCH-$T_OS-" ;;
+            1) CROSS="$SYSDIR/bin/$T_ARCH-$T_OS-" ;;
+            2) CROSS="$SYSDIR/usr/bin/$T_ARCH-$T_OS-" ;;
+            3) CROSS="$PREFIX/bin/$T_ARCH-$T_OS-" ;;
+            4) CROSS="$PREFIX/usr/bin/$T_ARCH-$T_OS-" ;;
+            *)
+                echo "Unable to find toolchain for target $TARGET" >&2
                 exit 1 ;;
         esac
-        # echo 'Try '"$CROSS$CC"
-        i=`expr $i + 1`
+        i=$((i + 1))
     done
 fi
 

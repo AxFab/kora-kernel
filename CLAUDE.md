@@ -11,7 +11,7 @@ how to build and test it, and the current state of each subsystem.
 **KoraOS** is a hobbyist monolithic kernel written from scratch in C and
 x86 assembly, designed and developed by Fabien Bavent.  The primary target
 is the **i386** (IA-32) architecture.  Port stubs exist for x86_64 and
-arm64 but are not functional.
+aarch64 (arm64) but are not functional.
 
 The kernel aims to be light, fast, and modular, with a clean separation
 between portable core code and architecture-dependent layers.  It is
@@ -36,7 +36,7 @@ kora-kernel/
 │   │   ├── apic.c  cpuid.c  mboot.c  pci.c  pic.c  rtc.c  serial.c  tss.c
 │   │   └── ...
 │   ├── x86_64/        # STUB — headers only, no implementation
-│   └── arm64/         # STUB — make.mk + include/bits/atomic.h (macOS/arm64 host builds)
+│   └── aarch64/       # STUB — make.mk + include/bits/atomic.h (macOS/arm64 host builds)
 ├── drivers/
 │   ├── fs/
 │   │   ├── ext2/      # ext2 read/write (mostly complete, known issues)
@@ -139,7 +139,7 @@ make clean             # Remove obj/, bin/, lib/
 
 ```bash
 # Using a pre-built cross-compiler (see scripts/toolchain.sh):
-make target=i386-pc-kora CROSS=i386-kora- CC=gcc
+make target=i386-pc-kora CROSS=i386-kora-
 
 # Or using configure for out-of-tree builds:
 /path/to/sources/configure --target=i386
