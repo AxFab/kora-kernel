@@ -22,6 +22,7 @@
 #include <kernel/dlib.h>
 #include <kernel/tasks.h>
 #include <kernel/vfs.h>
+#include <kernel/errno.h>
 #include <kora/bbtree.h>
 #include <kora/llist.h>
 
@@ -123,6 +124,20 @@ size_t task_spawn(const char *program, const char **args, inode_t **nodes)
     const char *name = strrchr(program, '/');
     if (name == NULL)
         name = program;
+
+    // The arguments are saved on a single block
+    int i, count = 1;
+    size_t len = ALIGN_UP(strlen(program) + 1, 4);
+    for (i = 0; args && args[i]; ++i) {
+        count++;
+        len += ALIGN_UP(strlen(args[i]) + 1, 4);
+    }
+    len += sizeof(void *) * (count + 4); // argv ends with a NULL
+    if (len > PAGE_SIZE) {
+        errno = E2BIG;
+        return 0;
+    }
+
     task_t *task = task_create(&__scheduler, __current, name, 0);
     // task->proc = dlib_process(task->vfs, task->vm);
 
@@ -146,16 +161,6 @@ size_t task_spawn(const char *program, const char **args, inode_t **nodes)
     task_params_t *info = kalloc(sizeof(task_params_t));
     info->start = true;
     info->func = (void *)task->vmsp->proc->exec->entry; // TODO -- Create accessor
-    int i, count = 1;
-    int len = ALIGN_UP(strlen(program) + 1, 4);
-    if (args) {
-        for (i = 0; args[i]; ++i) {
-            count++;
-            len += ALIGN_UP(strlen(args[i]) + 1, 4);
-        }
-    }
-
-    len += sizeof(void *) * (count + 4); // argv ends with a NULL
     info->len = len;
     info->params = kalloc(len);
     info->params[0] = count;

@@ -37,9 +37,8 @@ long sys_open(const char *path, int flags, int mode)
     if (ino == NULL)
         return -1;
 
-    if (ino == NULL)
-        return -1;
-    file_t *file = file_from_inode(ino, flags);
+    // The options of open (O_RDONLY, O_RDWR...) are not access rights (VM_RD...)
+    file_t *file = file_from_inode(ino, vfs_open_access(flags));
     vfs_close_inode(ino); // The file has its own reference
     int fd = resx_put(__current->fset, RESX_FILE, file, (void *)file_close);
     return fd;
@@ -74,8 +73,10 @@ long sys_readdir(int fd, char *buf, size_t len)
         return -1;
 
     diterator_t *ctx = resx_get(__current->fset, RESX_DIR, fd);
-    if (ctx == NULL)
+    if (ctx == NULL) {
+        errno = EBADF;
         return -1;
+    }
 
     int count = 0;
     char name[256];
@@ -104,8 +105,10 @@ long sys_seek(int fd, xoff_t *poffset, int whence)
         return -1;
 
     file_t *file = resx_get(__current->fset, RESX_FILE, fd);
-    if (file == NULL)
+    if (file == NULL) {
+        errno = EBADF;
         return -1;
+    }
 
     if (whence == 0) // SEEK_BEGIN
         file->off = *poffset;
@@ -125,12 +128,18 @@ long sys_seek(int fd, xoff_t *poffset, int whence)
 
 long sys_read(int fd, char *buf, int len)
 {
+    if (len < 0) {
+        errno = EINVAL;
+        return -1;
+    }
     if (vmsp_check(__current->vmsp, buf, len, VM_WR) != 0)
         return -1;
 
     file_t *file = resx_get(__current->fset, RESX_FILE, fd);
-    if (file == NULL)
+    if (file == NULL) {
+        errno = EBADF;
         return -1;
+    }
     if ((file->oflags & VM_RD) == 0) {
         errno = EPERM;
         return -1;
@@ -144,6 +153,10 @@ long sys_read(int fd, char *buf, int len)
 
 long sys_write(int fd, const char *buf, int len)
 {
+    if (len < 0) {
+        errno = EINVAL;
+        return -1;
+    }
     if (vmsp_check(__current->vmsp, buf, len, VM_RD) != 0)
         return -1;
 
@@ -153,8 +166,10 @@ long sys_write(int fd, const char *buf, int len)
     }
 
     file_t *file = resx_get(__current->fset, RESX_FILE, fd);
-    if (file == NULL)
+    if (file == NULL) {
+        errno = EBADF;
         return -1;
+    }
     if ((file->oflags & VM_WR) == 0) {
         errno = EPERM;
         return -1;
@@ -192,8 +207,10 @@ long sys_access(const char *path, int flags)
 long sys_ioctl(int fd, int cmd, void **args)
 {
     file_t *file = resx_get(__current->fset, RESX_FILE, fd);
-    if (file == NULL)
+    if (file == NULL) {
+        errno = EBADF;
         return -1;
+    }
 
     int ret = vfs_ioctl(file->ino, cmd, args);
     return ret;

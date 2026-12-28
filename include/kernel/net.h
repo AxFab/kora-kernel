@@ -315,6 +315,12 @@ int lo_setup(netstack_t *stack);
 #define __swap16(s) ((uint16_t)((((s) & 0xFF00) >> 8) | (((s) & 0xFF) << 8)))
 #define __swap32(l) ((uint32_t)((((l) & 0xFF000000) >> 24) | (((l) & 0xFF0000) >> 8) | (((l) & 0xFF00) << 8) | (((l) & 0xFF) << 24)))
 
+/* Some systems have those as macros */
+#undef htons
+#undef ntohs
+#undef htonl
+#undef ntohl
+
 #if __BYTE_ORDER == __LITTLE_ENDIAN
 # define htons(s) __swap16(s)
 # define ntohs(s) __swap16(s)

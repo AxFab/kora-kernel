@@ -51,11 +51,16 @@ void sys_exit(int code)
 
 long sys_sleep(xtime_t *timeout, xtime_t *remain)
 {
-    // TODO - Check vmsp_check(__current->vmsp, remain, sizeof(long));
-    if (*timeout <= 0)
+    if (vmsp_check(__current->vmsp, timeout, sizeof(xtime_t), VM_RD) != 0)
+        return -1;
+    if (remain && vmsp_check(__current->vmsp, remain, sizeof(xtime_t), VM_WR) != 0)
+        return -1;
+
+    xtime_t delay = *timeout;
+    if (delay <= 0)
         scheduler_switch(TS_READY);
     else {
-        xtime_t rest = sleep_timer(*timeout);
+        xtime_t rest = sleep_timer(delay);
         if (remain)
             *remain = rest;
     }
@@ -63,23 +68,38 @@ long sys_sleep(xtime_t *timeout, xtime_t *remain)
     return 0;
 }
 
+/* The value of a futex is read while holding a lock, so it can't wait for the
+ * page to be loaded: read it once before. */
+static int check_futex(int *addr)
+{
+    if (vmsp_check(__current->vmsp, addr, sizeof(int), VM_RD) != 0)
+        return -1;
+    (void)*(volatile int *)addr;
+    return 0;
+}
 
 long sys_futex_wait(int *addr, int val, xtime_t *timeout, int flags)
 {
-    // if (!vmsp_check(__current->vmsp, addr, sizeof(int), VM_RW) return -1;
-    // TODO - Check vmsp_check(__current->vmsp, addr, sizeof(int));
+    if (check_futex(addr) != 0)
+        return -1;
+    if (vmsp_check(__current->vmsp, timeout, sizeof(xtime_t), VM_RD) != 0)
+        return -1;
     return futex_wait(addr, val, *timeout, flags);
 }
 
 long sys_futex_requeue(int *addr, int val, int val2, int *addr2, int flags)
 {
-    // TODO - Check vmsp_check(__current->vmsp, addr, sizeof(int));
+    if (check_futex(addr) != 0)
+        return -1;
+    if (addr2 != NULL && check_futex(addr2) != 0)
+        return -1;
     return futex_requeue(addr, val, val2, addr2, flags);
 }
 
 long sys_futex_wake(int *addr, int val)
 {
-    // TODO - Check vmsp_check(__current->vmsp, addr, sizeof(int));
+    if (check_futex(addr) != 0)
+        return -1;
     return futex_wake(addr, val, 0);
 }
 
@@ -88,9 +108,9 @@ long sys_spawn(const char *program, const char **args, const char **envs, int *s
 {
     if (vmsp_check_str(__current->vmsp, program, 4096) != 0)
         return -1;
-    if (vmsp_check_strarray(__current->vmsp, args) != 0)
+    if (vmsp_check_strarray(__current->vmsp, args, PAGE_SIZE) != 0)
         return -1;
-    if (vmsp_check_strarray(__current->vmsp, envs) != 0)
+    if (vmsp_check_strarray(__current->vmsp, envs, PAGE_SIZE) != 0)
         return -1;
     if (vmsp_check(__current->vmsp, streams, 3 * sizeof(int), VM_RD) != 0)
         return -1;
@@ -125,6 +145,10 @@ long sys_thread(const char *name, void *entry, void *params, size_t len, int fla
         return -1;
     if (vmsp_check(__current->vmsp, params, len, VM_RD) != 0)
         return -1;
+    if (len > PAGE_SIZE) {
+        errno = E2BIG;
+        return -1;
+    }
 
     return task_thread(name, entry, params, len, KEEP_FS | KEEP_FSET | KEEP_VM);
 }

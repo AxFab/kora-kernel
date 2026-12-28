@@ -283,8 +283,9 @@ struct page_sharing
 /* Close all VMAs */
 //void mspace_sweep(vmsp_t *mspace);
 
+/* Check what an application gives to a system call */
 int vmsp_check(vmsp_t *vmsp, const void *ptr, size_t len, int flags);
 int vmsp_check_str(vmsp_t *vmsp, const char *str, size_t max);
-int vmsp_check_strarray(vmsp_t *vmsp, const char **str);
+int vmsp_check_strarray(vmsp_t *vmsp, const char **str, size_t max);
 
 #endif /* _KERNEL_MEMORY_H */

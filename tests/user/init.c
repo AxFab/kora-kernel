@@ -170,10 +170,6 @@ static void test_fault(const char *name, const char *title)
 }
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
-/* Look for leaks: do the same thing many times, and compare what the kernel is
- * using before and after. */
-
-#define LOOPS 20
 
 static int put_text(char *line, int len, const char *text)
 {
@@ -181,6 +177,158 @@ static int put_text(char *line, int len, const char *text)
         line[len++] = *text++;
     return len;
 }
+
+static void test_open()
+{
+    char buf[4] = { 0 };
+    int fd = open(child_path, O_RDONLY);
+    int success = fd >= 0 && read(fd, buf, 4) == 4;
+    success = success && buf[0] == 0x7f && buf[1] == 'E' && buf[2] == 'L' && buf[3] == 'F';
+    report("open: read a file", success);
+    report("open: O_RDONLY can't write", write(fd, buf, 4) == -1);
+
+    buf[0] = 0;
+    success = syscall(SYS_SEEK, fd, (long)&(xtime_t) { 1 }, 0, 0, 0) == 0;
+    success = success && read(fd, buf, 1) == 1 && buf[0] == 'E';
+    report("open: seek", success);
+    close(fd);
+
+    success = read(fd, buf, 4) == -1 && sys_errno == EBADF;
+    report("open: use a closed file", success);
+}
+
+/* All the ways to give a wrong pointer to the kernel */
+static void test_pointers()
+{
+    static const struct {
+        const char *name;
+        int no;
+        int nargs;
+        char args[6]; /* W: write there, R: read there, S: string, 0: zero,
+                       * F: a file, D: a directory, P: a valid pointer, L: a length */
+    } calls[] = {
+        { "sleep", SYS_SLEEP, 1, "R0" },
+        { "sleep (remain)", SYS_SLEEP, 2, "PW" },
+        { "futex_wait", SYS_FUTEX_WAIT, 4, "R0P0" },
+        { "futex_wait (timeout)", SYS_FUTEX_WAIT, 4, "P0R0" },
+        { "futex_requeue", SYS_FUTEX_REQUEUE, 5, "R0000" },
+        { "futex_requeue (target)", SYS_FUTEX_REQUEUE, 5, "P00R0" },
+        { "futex_wake", SYS_FUTEX_WAKE, 2, "R0" },
+        { "spawn", SYS_SPAWN, 5, "SPPP0" },
+        { "spawn (args)", SYS_SPAWN, 5, "PRPP0" },
+        { "spawn (envs)", SYS_SPAWN, 5, "PPRP0" },
+        { "spawn (streams)", SYS_SPAWN, 5, "PPPR0" },
+        { "thread (name)", SYS_THREAD, 5, "SPPL0" },
+        { "thread (params)", SYS_THREAD, 5, "0PRL0" },
+        { "ginfo", SYS_GINFO, 3, "4WL" },
+        { "sinfo", SYS_SINFO, 3, "4SL" },
+        { "open", SYS_OPEN, 3, "S00" },
+        { "opendir", SYS_OPENDIR, 1, "S" },
+        { "readdir", SYS_READDIR, 3, "DWL" },
+        { "seek", SYS_SEEK, 3, "FW0" },
+        { "read", SYS_READ, 3, "FWL" },
+        { "write", SYS_WRITE, 3, "FRL" },
+        { "pipe", SYS_PIPE, 2, "W0" },
+        { "fstat", SYS_FSTAT, 3, "SP0" },
+        { "fstat (result)", SYS_FSTAT, 3, "PW0" },
+        { "xtime", SYS_XTIME, 2, "0W" },
+        { "mkfs", SYS_MKFS, 4, "SPP0" },
+        { "mkfs (type)", SYS_MKFS, 4, "PSP0" },
+        { "mkfs (options)", SYS_MKFS, 4, "PPS0" },
+        { "mount", SYS_MOUNT, 5, "SPPP0" },
+        { "mount (directory)", SYS_MOUNT, 5, "PSPP0" },
+        { "mount (type)", SYS_MOUNT, 5, "PPSP0" },
+        { "mount (options)", SYS_MOUNT, 5, "PPPS0" },
+    };
+
+    /* A page, without anything after it */
+    char *pages = mmap(4096);
+    char *next = mmap(4096);
+    report("pointers: map two pages in a row", next == pages + 4096);
+    munmap(next, 4096);
+    for (int i = 0; i < 4096; ++i)
+        pages[i] = 'a';
+
+    /* Zeros, which are good enough for any other pointer */
+    static long zeros[256];
+    int fd = open(child_path, O_RDONLY);
+    int dir = opendir("/mnt");
+    report("pointers: open a directory", dir >= 0);
+
+    const int count = sizeof(calls) / sizeof(calls[0]);
+    for (int i = 0; i < count; ++i) {
+        const long bad[] = {
+            8,                          /* Almost null */
+            0x7ffffff0,                 /* Not mapped */
+            (long)0xffffffff,           /* The end of the memory */
+            (long)0x00102000,           /* The code of the kernel */
+            (long)(pages + 4096 - 1),   /* Starts well, but goes too far */
+            (long)&test_pointers,       /* Can't be written */
+        };
+        int success = 1;
+        for (int j = 0; j < 6 && success; ++j) {
+            long args[5] = { 0 };
+            int skip = 0;
+            for (int k = 0; k < calls[i].nargs && calls[i].args[k]; ++k) {
+                switch (calls[i].args[k]) {
+                case 'R':
+                case 'S':
+                    skip = j == 5; /* The code can be read */
+                case 'W':
+                    args[k] = bad[j];
+                    break;
+                case 'P': args[k] = (long)zeros; break;
+                case 'F': args[k] = fd; break;
+                case 'D': args[k] = dir; break;
+                case 'L': args[k] = 600; break;
+                default: args[k] = calls[i].args[k] - '0'; break;
+                }
+            }
+            if (skip)
+                continue;
+            long ret = syscall(calls[i].no, args[0], args[1], args[2], args[3], args[4]);
+            success = ret == -1 && sys_errno == EFAULT;
+        }
+
+        char title[80];
+        int len = put_text(title, 0, "pointers: ");
+        len = put_text(title, len, calls[i].name);
+        title[len] = '\0';
+        report(title, success);
+    }
+
+    int success = read(fd, zeros, -1) == -1 && sys_errno == EINVAL;
+    success = success && write(1, zeros, -1) == -1 && sys_errno == EINVAL;
+    report("pointers: negative length", success);
+
+    /* But several mappings in a row are fine */
+    next = mmap(4096);
+    success = next == pages + 4096 && read(fd, pages + 2048, 4096) == 4096;
+    report("pointers: read over two mappings", success);
+    munmap(next, 4096);
+    munmap(pages, 4096);
+    close(fd);
+    close(dir);
+
+    /* Too many arguments, or too large */
+    static char large[3000];
+    const char *args[] = { large, large, 0 };
+    int streams[] = { 0, 1, 1 };
+    for (int i = 0; i < 2999; ++i)
+        large[i] = 'x';
+    success = spawn(child_path, args, streams) <= 0 && sys_errno == E2BIG;
+    report("pointers: spawn with too many arguments", success);
+
+    static char params[8000];
+    long ret = syscall(SYS_THREAD, 0, (long)&test_pointers, (long)params, 8000, 0);
+    report("pointers: thread with too many parameters", ret == -1 && sys_errno == E2BIG);
+}
+
+// -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
+/* Look for leaks: do the same thing many times, and compare what the kernel is
+ * using before and after. */
+
+#define LOOPS 20
 
 static int put_number(char *line, int len, int value)
 {
@@ -283,13 +431,13 @@ static int leak_memory()
 
 static int leak_open()
 {
-    int fd = open(child_path, 0);
+    int fd = open(child_path, O_RDONLY);
     return fd < 0 ? -1 : close(fd);
 }
 
 static int leak_open_missing()
 {
-    return open("/mnt/not/here", 0) < 0 ? 0 : -1;
+    return open("/mnt/not/here", O_RDONLY) < 0 ? 0 : -1;
 }
 
 static int leak_sleep()
@@ -363,6 +511,8 @@ int main(int argc, char **argv)
     test_fault("kernel-write", "fault: write on the memory of the kernel");
     test_fault("divide", "fault: divide by zero");
     test_fault("privilege", "fault: use a privileged instruction");
+    test_open();
+    test_pointers();
     test_leaks();
 
     print(failures == 0 ? "[DONE] success" : "[DONE] failure");

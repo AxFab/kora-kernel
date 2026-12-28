@@ -165,7 +165,7 @@ void clock_ticks(masterclock_t *clock, unsigned elapsed);
 
 void clock_handler(masterclock_t *clock);
 
-void scheduler_init(/*fs_anchor_t *fsanchor, void *net*/);
+void scheduler_init(void);
 
 int resx_put(streamset_t *strms, int type, void *data, void(*close)(void *));
 
@@ -430,7 +430,7 @@ void initialize()
     hmp_init(&_.usermode_tasks, 8);
     xtime_t now = xtime_read(XTIME_CLOCK);
     _.mclock = clock_init(now);
-    scheduler_init(NULL, NULL); // VFS NET -- TO REMOVE !!?
+    scheduler_init();
 }
 
 int alloc_check();

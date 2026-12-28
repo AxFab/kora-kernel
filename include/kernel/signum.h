@@ -20,6 +20,53 @@
 #ifndef _KERNEL_SIGNUM_H
 #define _KERNEL_SIGNUM_H 1
 
+/* The host tests might include the signals of the system, which don't have the
+ * same numbers. */
+#ifndef KORA_KRN
+# undef SIG_ERR
+# undef SIG_DFL
+# undef SIG_IGN
+# undef SIG_HOLD
+# undef SIGHUP
+# undef SIGINT
+# undef SIGQUIT
+# undef SIGILL
+# undef SIGTRAP
+# undef SIGABRT
+# undef SIGIOT
+# undef SIGBUS
+# undef SIGFPE
+# undef SIGKILL
+# undef SIGUSR1
+# undef SIGSEGV
+# undef SIGUSR2
+# undef SIGPIPE
+# undef SIGALRM
+# undef SIGTERM
+# undef SIGSTKFLT
+# undef SIGCLD
+# undef SIGCHLD
+# undef SIGCONT
+# undef SIGSTOP
+# undef SIGTSTP
+# undef SIGTTIN
+# undef SIGTTOU
+# undef SIGURG
+# undef SIGXCPU
+# undef SIGXFSZ
+# undef SIGVTALRM
+# undef SIGPROF
+# undef SIGWINCH
+# undef SIGPOLL
+# undef SIGIO
+# undef SIGPWR
+# undef SIGSYS
+# undef SIGUNUSED
+# undef _NSIG
+# undef SIGRTMIN
+# undef SIGRTMAX
+#endif
+
 /* Type of a signal handler.  */
 typedef void (*sighandler_t)(int);
 

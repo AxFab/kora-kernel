@@ -286,8 +286,6 @@ xtime_t sleep_timer(long timeout)
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
-void clock_handler();
-
 masterclock_t *clock_init(xtime_t now)
 {
     // masterclock_t*clock = kalloc(sizeof(masterclock_t));
@@ -350,7 +348,7 @@ int clock_state(int state)
 {
     int prev = __clock.last_state;
     assert(state >= CKS_NONE && state < CKS_MAX);
-    static char *__state_names[] = { "none", "idle", "user", "system", "irq" };
+    // static char *__state_names[] = { "none", "idle", "user", "system", "irq" };
     xtime_t now = xtime_read(XTIME_CLOCK);
     if (__clock.last_state != CKS_NONE) {
         xtime_t elapsed = now - __clock.last_time;

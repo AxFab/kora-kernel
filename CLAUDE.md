@@ -259,7 +259,9 @@ spaces.
   Parses ELF, resolves symbols against the kernel symbol table, rebases
   sections into the target address space.  Used for both kernel modules
   (`.ko` files) and userspace ELF executables.
-- **`mcheck.c`** — Debug heap checker.
+- **`mcheck.c`** — Checks what an application gives to a system call
+  (`vmsp_check()`, `vmsp_check_str()`, `vmsp_check_strarray()`).  Every
+  `sys_*` handler must use those before using a pointer; the error is `EFAULT`.
 - **`memory.c`** — `memory_initialize()` / `memory_sweep()` / `memory_info()`.
 
 Key types: `vmsp_t` (address space), `vma_t` (mapped region),
@@ -361,7 +363,8 @@ TS_RUNNING → TS_ABORTED`.
   `irq_disable()`).
 - **`syscalls.c`** — `irq_syscall()` dispatcher.  Looks up
   `__syscalls_info[]`, logs strace output in DEBUG builds, calls the
-  `sys_*` handler.
+  `sys_*` handler.  A new system call needs an entry there, with the type of
+  its arguments in the same order as the handler.
 - **`scall_fs.c`** — `sys_open`, `sys_close`, `sys_opendir`,
   `sys_readdir`, `sys_pipe`, `sys_mount`, `sys_mkfs`, `sys_fstat`
 - **`scall_io.c`** — `sys_read`, `sys_write`, `sys_seek`
@@ -395,7 +398,8 @@ the scenarios in `build/check/`, which also holds the logs; the texts come
 from `resx/tests/`, and the tar and ISO images are generated.
 
 `scripts/test-user.sh` checks the kernel itself with the programs of
-`tests/user/`.  The `leak:` tests repeat an action and compare the free pages,
+`tests/user/`.  The `pointers:` tests give wrong pointers to every system
+call: add a line there for each new one.  The `leak:` tests repeat an action and compare the free pages,
 heap, kernel mappings, inode references and tasks, read with
 `sys_ginfo(SNFO_RESOURCES)`.
 
@@ -488,8 +492,6 @@ The `.ksymbols` ELF section holds pointers to all `kapi_t` records;
 - **Floating point in kprintf**: Not supported.
 - **x86_64 / arm64**: Only header stubs.
 - **`sys_mprotect`**: Declared in syscall table but not wired.
-- **`sys_opendir` as syscall**: Declared but the `SYS_OPENDIR` slot in
-  the enum is not wired in `__syscalls_info[]`.
 - **`modules.c`**: Nearly entirely commented out; kept as reference only.
 - **`config.yml`**: Driver selection config is not yet consumed by the
   build system.

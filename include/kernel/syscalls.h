@@ -150,6 +150,7 @@ long sys_sinfo(unsigned info, const char *buf, size_t len);
 // File system
 long sys_open(const char *path, int flags, int mode);
 long sys_close(int fd);
+long sys_opendir(const char *path);
 long sys_readdir(int fd, char *buf, size_t len);
 long sys_seek(int fd, xoff_t *poffset, int whence);
 long sys_read(int fd, char *buf, int len);

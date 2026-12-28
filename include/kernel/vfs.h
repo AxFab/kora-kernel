@@ -32,7 +32,8 @@
 #include <bits/atomic.h>
 #include <kernel/threads.h>
 
-#ifdef __LP64
+// On macOS, int64_t is always a long long
+#if defined __LP64 && !defined __APPLE__
 #define XOFF_F "%ld"
 #define XOFF_FX "lx"
 #else
@@ -236,6 +237,8 @@ extern vfs_share_t *__vfs_share;
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-
 // INODE SYSCALLS
+/* Access rights (VM_RD, VM_WR) required by the options of open (O_RDONLY...) */
+int vfs_open_access(int options);
 inode_t *vfs_open(fs_anchor_t *fsanchor, const char *name, user_t *user, int mode, int flags);
 inode_t *vfs_pipe();
 int vfs_read(inode_t *ino, char *buf, size_t size, xoff_t off, int flags);

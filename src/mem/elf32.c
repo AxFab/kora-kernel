@@ -328,7 +328,6 @@ int elf_parse(dlib_t *lib, blkmap_t *bkm)
     blkmap_t *bkm_sec = blk_clone(bkm);
 
     /* Browse sections */
-    unsigned rel_sz = 0;
     size_t sh_off = head->sh_off + head->sh_str_ndx * sizeof(elf_shead_t);
     elf_shead_t sh_tbl;
     elf_read_cross_page(bkm_sec, (char *)&sh_tbl, sizeof(elf_shead_t), sh_off, VM_RD);// = ADDR_OFF(blk_map(bkm_sec, sh_off / PAGE_SIZE, VM_RD), sh_off % PAGE_SIZE);
@@ -348,8 +347,6 @@ int elf_parse(dlib_t *lib, blkmap_t *bkm)
         char *sh_name = elf_string(&sh_strings, sh_tbl.name_idx);
         if (elf_trace)
             kprintf(-1, " %2d %-16s %08x  %08x  %08x  .\n", i - 1, sh_name, sh_tbl.size, sh_tbl.addr, sh_tbl.offset);
-        if (sh_tbl.type == 9)
-            rel_sz += sh_tbl.size / dynamic.rel_ent;
         if (sh_tbl.type == 1 && strcmp(sh_name, ".text") == 0)
             lib->text_off = sh_tbl.addr - lib->base;
         if (sh_name != NULL)

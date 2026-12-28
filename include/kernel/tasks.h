@@ -96,6 +96,8 @@ struct masterclock {
     xtime_t elapsed_counters[CKS_MAX];
 };
 
+#define SCLOG_SIZE 160
+
 struct task {
     size_t pid;
     char *name;
@@ -112,8 +114,7 @@ struct task {
     uint32_t raised;
     sig_handler_t shandler[32];
 
-    char sc_log[64];
-    int sc_len;
+    char sc_log[SCLOG_SIZE]; // System call in progress, see irq_syscall()
 
     llhead_t advent_list;
 
@@ -190,7 +191,7 @@ void scheduler_rm(scheduler_t *sch, task_t *task, int status);
 void scheduler_switch(int status);
 
 
-void scheduler_init();
+void scheduler_init(void);
 // void scheduler_init(fs_anchor_t *fsanchor, void *net);
 streamset_t *stream_create_set();
 streamset_t *stream_open_set(streamset_t *strms);

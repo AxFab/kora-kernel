@@ -27,7 +27,7 @@ scheduler_t __scheduler;
 task_t *__current = NULL;
 
 
-void scheduler_init(/*fs_anchor_t *fsanchor, void *net*/)
+void scheduler_init(void)
 {
     splock_init(&__scheduler.lock);
     splock_init(&__scheduler.sch_lock);
@@ -80,7 +80,7 @@ void scheduler_switch(int status)
             task->status = TS_READY;
             // .. SYSCALL LOGS IS INTERRUPTED...
             if (task->sc_log[0] != '\0') {
-                strncat(task->sc_log, " .....", 64 - strlen(task->sc_log));
+                strncat(task->sc_log, " .....", SCLOG_SIZE - 1 - strlen(task->sc_log));
                 kprintf(-1, "Task.%d] \033[96m%s\033[0m\n", task->pid, task->sc_log);
                 task->sc_log[0] = '\0';
             }

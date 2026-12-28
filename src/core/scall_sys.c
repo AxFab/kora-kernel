@@ -30,8 +30,10 @@
 
 static int copystr(bool access, const char *value, char *buf, size_t len)
 {
-    if (!access || len < strlen(value) + 1)
+    if (!access || len < strlen(value) + 1) {
+        errno = access ? EINVAL : EPERM;
         return -1;
+    }
     strncpy(buf, value, len);
     return 0;
 }
@@ -73,7 +75,7 @@ long sys_ginfo(unsigned info, char *buf, size_t len)
         return copystr(true, "KoraOS", buf, len);
     // case SNFO_USER:
     case SNFO_PWD:
-        return vfs_readpath(__current->fsa, ".", __current->user, buf, len, false);
+        return vfs_readpath(__current->fsa, ".", __current->user, buf, MIN(len, PAGE_SIZE), false);
     case SNFO_RESOURCES:
         return copyresources(buf, len);
     // case SNFO_USERNAME:
@@ -88,7 +90,8 @@ long sys_ginfo(unsigned info, char *buf, size_t len)
 
 long sys_sinfo(unsigned info, const char *buf, size_t len)
 {
-    if (vmsp_check(__current->vmsp, buf, len, VM_RD) != 0)
+    // All the values are texts
+    if (vmsp_check_str(__current->vmsp, buf, MIN(len, 4096)) != 0)
         return -1;
 
     switch (info) {
@@ -104,6 +107,9 @@ long sys_sinfo(unsigned info, const char *buf, size_t len)
 
 long sys_syslog(const char *log)
 {
+    if (vmsp_check_str(__current->vmsp, log, 4096) != 0)
+        return -1;
+
     kprintf(KL_USR, "Task.%d] %s\n", __current->pid, log);
     return 0;
 }
@@ -112,6 +118,9 @@ long sys_syslog(const char *log)
 
 int sys_xtime(int name, xtime_t *ptime)
 {
+    if (vmsp_check(__current->vmsp, ptime, sizeof(xtime_t), VM_WR) != 0)
+        return -1;
+
     *ptime = xtime_read(name);
     return 0;
 }

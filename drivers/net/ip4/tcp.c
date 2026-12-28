@@ -87,7 +87,10 @@ int tcp_receive(skb_t *skb, unsigned length, uint16_t identifier, uint16_t offse
     }
 
     // TODO - ip options
-    length -= sizeof(tcp_header_t);
+    if (length < sizeof(tcp_header_t)) {
+        net_log(skb, ":Unexpected packet length");
+        return -1;
+    }
 
     uint16_t port = htons(header->dest_port);
     // ip4_info_t *info = ip4_readinfo(skb->ifnet);

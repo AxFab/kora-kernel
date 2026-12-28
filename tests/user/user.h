@@ -25,17 +25,27 @@
 enum {
     SYS_EXIT = 0,
     SYS_SLEEP = 1,
+    SYS_FUTEX_WAIT = 2,
+    SYS_FUTEX_REQUEUE = 3,
+    SYS_FUTEX_WAKE = 4,
     SYS_SPAWN = 5,
+    SYS_THREAD = 6,
     SYS_MMAP = 7,
     SYS_MUNMAP = 8,
     SYS_GINFO = 10,
+    SYS_SINFO = 11,
     SYS_OPEN = 12,
     SYS_CLOSE = 14,
     SYS_OPENDIR = 15,
+    SYS_READDIR = 16,
+    SYS_SEEK = 17,
     SYS_READ = 18,
     SYS_WRITE = 19,
     SYS_PIPE = 22,
+    SYS_FSTAT = 24,
     SYS_XTIME = 25,
+    SYS_MKFS = 26,
+    SYS_MOUNT = 27,
 };
 
 typedef long long xtime_t;
@@ -54,6 +64,19 @@ struct resources {
     unsigned zombies;
 };
 
+/* Same as on the C library */
+#define O_RDONLY 0
+#define O_WRONLY 1
+#define O_RDWR 2
+
+#define E2BIG 7
+#define EBADF 9
+#define EFAULT 14
+#define EINVAL 22
+
+/* Error of the last system call */
+static long sys_errno;
+
 static inline long syscall(int no, long a1, long a2, long a3, long a4, long a5)
 {
     long ret, err;
@@ -61,6 +84,7 @@ static inline long syscall(int no, long a1, long a2, long a3, long a4, long a5)
                      : "=a"(ret), "=d"(err)
                      : "a"(no), "c"(a1), "d"(a2), "b"(a3), "S"(a4), "D"(a5)
                      : "memory", "cc");
+    sys_errno = err;
     return ret;
 }
 

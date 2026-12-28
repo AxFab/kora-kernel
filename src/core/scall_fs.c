@@ -32,6 +32,8 @@ long sys_fstat(const char *path, struct filemeta *meta, int flags)
 {
     if (vmsp_check_str(__current->vmsp, path, 4096) != 0)
         return -1;
+    if (vmsp_check(__current->vmsp, meta, sizeof(struct filemeta), VM_WR) != 0)
+        return -1;
 
     fnode_t *node = vfs_search(__current->fsa, path, NULL, true, true);
     if (node == NULL)
@@ -53,6 +55,9 @@ long sys_fstat(const char *path, struct filemeta *meta, int flags)
 
 long sys_pipe(int *fds, int flags)
 {
+    if (vmsp_check(__current->vmsp, fds, 2 * sizeof(int), VM_WR) != 0)
+        return -1;
+
     inode_t *ino = vfs_pipe();
     if (ino == NULL)
         return -1;
@@ -74,9 +79,9 @@ int sys_mount(const char *device, const char *dir, const char *fstype, const cha
 {
     if (device && vmsp_check_str(__current->vmsp, device, 4096) != 0)
         return -1;
-    if (dir && vmsp_check_str(__current->vmsp, dir, 4096) != 0)
+    if (vmsp_check_str(__current->vmsp, dir, 4096) != 0)
         return -1;
-    if (fstype && vmsp_check_str(__current->vmsp, fstype, 4096) != 0)
+    if (vmsp_check_str(__current->vmsp, fstype, 4096) != 0)
         return -1;
     if (options && vmsp_check_str(__current->vmsp, options, 4096) != 0)
         return -1;
@@ -87,9 +92,9 @@ int sys_mount(const char *device, const char *dir, const char *fstype, const cha
 
 int sys_mkfs(const char *device, const char *fstype, const char *options, int flags)
 {
-    if (device && vmsp_check_str(__current->vmsp, device, 4096) != 0)
+    if (vmsp_check_str(__current->vmsp, device, 4096) != 0)
         return -1;
-    if (fstype && vmsp_check_str(__current->vmsp, fstype, 4096) != 0)
+    if (vmsp_check_str(__current->vmsp, fstype, 4096) != 0)
         return -1;
     if (options && vmsp_check_str(__current->vmsp, options, 4096) != 0)
         return -1;
