@@ -43,7 +43,7 @@ struct map_page {
 bbtree_t map_tree;
 bool map_init = false;
 
-extern int kmapCount;
+extern atomic_int kmapCount;
 
 #if !defined(_WIN32)
 # define _valloc(s)  valloc(s)
@@ -132,7 +132,7 @@ void *kmap(size_t len, void *obj, xoff_t off, int flags)
         break;
     }
 
-    ++kmapCount;
+    atomic_inc(&kmapCount);
     if (!map_init) {
         bbtree_init(&map_tree);
         map_init = true;
@@ -179,7 +179,7 @@ void *kmap(size_t len, void *obj, xoff_t off, int flags)
 void kunmap(void *addr, size_t len)
 {
     // might_sleep();
-    --kmapCount;
+    atomic_dec(&kmapCount);
     map_page_t *mp = bbtree_search_eq(&map_tree, (size_t)addr, map_page_t, node);
     assert(mp != NULL);
 

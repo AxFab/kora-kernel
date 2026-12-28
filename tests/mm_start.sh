@@ -8,6 +8,7 @@ INCLUDE mm_anon.sh
 INCLUDE mm_heap.sh
 INCLUDE mm_file.sh
 INCLUDE mm_filecpy.sh
+INCLUDE mm_map.sh
 
 
 # ----------------------------------------------------------------------------

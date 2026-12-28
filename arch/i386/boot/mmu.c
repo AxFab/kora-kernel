@@ -93,18 +93,14 @@ void mmu_context(vmsp_t *vmsp)
     x86_set_cr3(dir_pg);
 }
 
-splock_t __ktbl_lock = INIT_SPLOCK;
-
-void mmu_ktables(size_t vaddr)
+/* Find the entry of a page, or NULL without any table for it. Each directory
+ * takes its copy of the kernel tables only when it's needed. */
+static size_t *mmu_entry(size_t vaddr)
 {
-    assert(vaddr >= MMU_BOUND_KLOWER && vaddr < MMU_BOUND_KUPPER);
-    size_t i = vaddr >> 22;
-    splock_lock(&__ktbl_lock);
-    if (((page_t *)0xFFBFF000)[i] == 0)
-        ((page_t *)0xFFBFF000)[i] = page_new() | PG_PRESENT | PG_WRITABLE | PG_GLOBAL;
-    if (((page_t *)0xFFFFF000)[i] == 0)
-        ((page_t *)0xFFFFF000)[i] = ((page_t *)0xFFBFF000)[i];
-    splock_unlock(&__ktbl_lock);
+    size_t *dir = MMU_DIR(vaddr);
+    if (*dir == 0 && vaddr >= MMU_BOUND_KLOWER && vaddr < MMU_BOUND_KUPPER)
+        *dir = *MMU_KRN(vaddr);
+    return (*dir & PG_PRESENT) ? MMU_TBL(vaddr) : NULL;
 }
 
 void mmu_create_uspace(vmsp_t *vmsp)
@@ -113,7 +109,7 @@ void mmu_create_uspace(vmsp_t *vmsp)
     page_t dir_pg = page_new();
     page_t *dir = (page_t *)kmap(PAGE_SIZE, NULL, dir_pg, VMA_PHYS | VM_RW);
     memset(dir, 0,  PAGE_SIZE);
-    dir[1023] = dir_pg | (PG_PRESENT | PG_WRITABLE | PG_GLOBAL);
+    dir[1023] = dir_pg | (PG_PRESENT | PG_WRITABLE);
     dir[1022] = (page_t)MMU_KRN_DIR_PG | (PG_PRESENT | PG_WRITABLE | PG_GLOBAL);
     dir[0] = (page_t)MMU_KRN_TBL_PG | (PG_PRESENT | PG_WRITABLE | PG_GLOBAL);
     // Copy kernel heap table pages
@@ -135,12 +131,12 @@ void mmu_destroy_uspace(vmsp_t *vmsp)
 
     for (i = MMU_BOUND_ULOWER >> 22; i < MMU_BOUND_UUPPER >> 22; ++i) {
         if (dir[i]) {
-            vmsp->p_size--;
-            page_release(dir[i] & (PAGE_SIZE - 1));
+            vmsp->t_size--;
+            page_release(dir[i] & ~(PAGE_SIZE - 1));
         }
     }
     kunmap(dir, PAGE_SIZE);
-    // TODO vmsp->p_size--;
+    vmsp->t_size--;
     page_release(dir_pg);
 }
 
@@ -153,7 +149,7 @@ static int mmu_flags(size_t vaddr, int flags)
     if (flags & VM_WR)
         pgf |= PG_WRITABLE;
     if (vaddr < MMU_BOUND_KLOWER)
-        pgf |= PG_USERMODE;
+        pgf |= (flags & VM_RWX) ? PG_USERMODE : 0; // Without any access, keep the page
     else
         pgf |= PG_GLOBAL;
     if (flags & VM_UNCACHABLE)
@@ -163,12 +159,11 @@ static int mmu_flags(size_t vaddr, int flags)
 
 size_t mmu_protect(size_t vaddr, int flags)
 {
-    size_t *dir = MMU_DIR(vaddr);
-    size_t *tbl = MMU_TBL(vaddr);
-    if ((*dir & 1) == 0 || ((*tbl & 1) == 0))
+    size_t *tbl = mmu_entry(vaddr);
+    if (tbl == NULL || (*tbl & PG_PRESENT) == 0)
         return 0;
     size_t pg = *tbl & ~(PAGE_SIZE - 1);
-    *tbl = pg | mmu_flags(vaddr, flags);
+    *tbl = pg | mmu_flags(vaddr, flags) | (*tbl & (PG_ACCESSED | PG_DIRTY));
     invalidate_page(vaddr);
     return pg;
 }
@@ -177,9 +172,8 @@ size_t mmu_protect(size_t vaddr, int flags)
 /* Get physical address for virtual provided one */
 size_t mmu_read(size_t vaddr)
 {
-    size_t *dir = MMU_DIR(vaddr);
-    size_t *tbl = MMU_TBL(vaddr);
-    if ((*dir & 1) == 0 || ((*tbl & 1) == 0))
+    size_t *tbl = mmu_entry(vaddr);
+    if (tbl == NULL || (*tbl & PG_PRESENT) == 0)
         return 0;
     return *tbl & ~(PAGE_SIZE - 1);
 }
@@ -189,9 +183,8 @@ size_t mmu_drop(size_t vaddr)
 {
     // size_t cr3 = x86_get_cr3();
     // kprintf(-1, " - %08x\n", vaddr);
-    size_t *dir = MMU_DIR(vaddr);
-    size_t *tbl = MMU_TBL(vaddr);
-    if ((*dir & 1) == 0 || ((*tbl & 1) == 0))
+    size_t *tbl = mmu_entry(vaddr);
+    if (tbl == NULL || (*tbl & PG_PRESENT) == 0)
         return 0;
     size_t pg = *tbl & ~(PAGE_SIZE - 1);
     // if (vaddr < 0x500000)
@@ -247,16 +240,22 @@ size_t mmu_resolve(size_t vaddr, size_t phys, int flags)
     return pages; //(*tbl) & ~(PAGE_SIZE - 1);
 }
 
-/* - */
+/* Check if a page has been written since it's mapped */
 bool mmu_dirty(size_t vaddr)
 {
-    return false;
+    size_t *tbl = mmu_entry(vaddr);
+    return tbl != NULL && (*tbl & PG_PRESENT) && (*tbl & PG_DIRTY);
 }
 
-/* - */
+/* Get the access rights of a page */
 int mmu_read_flags(size_t vaddr)
 {
-    return 0;
+    size_t *tbl = mmu_entry(vaddr);
+    if (tbl == NULL || (*tbl & PG_PRESENT) == 0)
+        return 0;
+    if (vaddr < MMU_BOUND_KLOWER && (*tbl & PG_USERMODE) == 0)
+        return 0;
+    return (*tbl & PG_WRITABLE) ? VM_RWX : VM_RX;
 }
 
 
@@ -277,5 +276,5 @@ void x86_paging()
     }
     pd0[0] = (size_t)pt0 | (PG_PRESENT | PG_WRITABLE | PG_GLOBAL);
     pd0[1022] = (size_t)pd0 | (PG_PRESENT | PG_WRITABLE | PG_GLOBAL);
-    pd0[1023] = (size_t)pd0 | (PG_PRESENT | PG_WRITABLE | PG_GLOBAL);
+    pd0[1023] = (size_t)pd0 | (PG_PRESENT | PG_WRITABLE); // Each directory has its own
 }

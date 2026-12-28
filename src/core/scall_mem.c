@@ -28,33 +28,86 @@
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
+/* Check the access rights asked by an application */
+static int mmap_access(unsigned prot)
+{
+    if ((prot & PROT_WRITE) && (prot & PROT_EXEC)) {
+        errno = ENOTSUP;
+        return -1;
+    }
+    return ((prot & PROT_READ) ? VM_RD : 0)
+        | ((prot & PROT_WRITE) ? VM_WR : 0)
+        | ((prot & PROT_EXEC) ? VM_EX : 0);
+}
+
+/* Look for the kind of mapping to do for a file, or -1 if it's not allowed */
+static int mmap_file(file_t *file, int access, unsigned flags)
+{
+    inode_t *ino = file->ino;
+    bool device = ino->ops != NULL && ino->ops->fetch != NULL;
+    if (!device && ino->type != FL_REG && ino->type != FL_BLK) {
+        errno = ENODEV;
+        return -1;
+    }
+
+    // The memory of a device (such as the screen) can't be copied
+    bool shared = device || (flags & MAP_SHARED);
+    int required = access & VM_RX ? VM_RD : 0;
+    if (!device)
+        required = VM_RD; // Even to write, we need the content first
+    if (shared && access & VM_WR)
+        required |= VM_WR;
+    if ((file->oflags & required) != required) {
+        errno = EACCES;
+        return -1;
+    }
+
+    if (!shared)
+        return VMA_FILECPY;
+    return VMA_FILE | (file->oflags & VM_WR ? 0 : VMA_RDONLY);
+}
+
 void *sys_mmap(void *addr, size_t length, unsigned flags, int fd, size_t off)
 {
     inode_t *ino = NULL;
-    if (fd >= 0) {
+    int vma = mmap_access(flags);
+    if (vma < 0)
+        return (void *) -1;
+
+    length = ALIGN_UP(length, PAGE_SIZE);
+    if (length == 0) {
+        errno = EINVAL;
+        return (void *) -1;
+    }
+
+    if (flags & MAP_HEAP)
+        vma |= VMA_HEAP;
+    else if (flags & MAP_STACK)
+        vma |= VMA_STACK;
+    else if (flags & MAP_ANONYMOUS)
+        vma |= VMA_ANON;
+    else {
         // Lock fset
         file_t *file = resx_get(__current->fset, RESX_FILE, fd);
         if (file == NULL) {
             errno = EBADF;
             return (void *) -1;
         }
+        int type = mmap_file(file, vma, flags);
+        if (type < 0)
+            return (void *) -1;
+        vma |= type;
         ino = vfs_open_inode(file->ino);
         // UnLock fset
     }
 
-    unsigned vma = flags & VM_RWX;
-    if (ino != NULL)
-        vma |= VMA_FILE;
-    else if (flags & MAP_HEAP)
-        vma |= VMA_HEAP;
-    else if (flags & MAP_STACK)
-        vma |= VMA_STACK;
-    else
-        vma |= VMA_ANON;
-    if (flags & MAP_POPULATE && !(flags & MAP_SHARED))
+    if (ino == NULL)
+        off = 0;
+    if (flags & MAP_FIXED)
+        vma |= VMA_FIXED | VMA_REPLACE;
+    if (flags & MAP_POPULATE)
         vma |= VM_RESOLVE;
 
-    // TODO - Transform flags !
     void *ptr = (void *)vmsp_map(__current->vmsp, (size_t)addr, length, ino, off, vma);
 
     if (ino != NULL)
@@ -70,7 +123,8 @@ long sys_munmap(void *addr, size_t length)
 
 long sys_mprotect(void *addr, size_t length, unsigned flags)
 {
-    unsigned vma = flags & VM_RWX;
-    // TODO - Transform flags !
-    return vmsp_protect(__current->vmsp, (size_t)addr, length, vma);
+    int access = mmap_access(flags);
+    if (access < 0)
+        return -1;
+    return vmsp_protect(__current->vmsp, (size_t)addr, length, access);
 }

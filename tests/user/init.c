@@ -325,6 +325,235 @@ static void test_pointers()
 }
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
+/* The kernel tells if a page can be used, and doesn't stop us otherwise */
+
+static int probe[2];
+
+static int can_read(const volatile char *ptr)
+{
+    char ch;
+    return write(probe[1], (void *)ptr, 1) == 1 && read(probe[0], &ch, 1) == 1;
+}
+
+static int can_write(volatile char *ptr)
+{
+    char ch = 'p';
+    write(probe[1], &ch, 1);
+    if (read(probe[0], (void *)ptr, 1) == 1)
+        return 1;
+    read(probe[0], &ch, 1);
+    return 0;
+}
+
+static int failed(long ret, int error)
+{
+    return ret == -1 && sys_errno == error;
+}
+
+/* Look which ones of the pages are still mapped: "+-+" */
+static int mapped(const char *pages, const char *expected)
+{
+    for (int i = 0; expected[i]; ++i) {
+        if (can_read(&pages[i * 4096]) != (expected[i] == '+'))
+            return 0;
+    }
+    return 1;
+}
+
+static char *map_pages(int count)
+{
+    char *pages = mmap(count * 4096);
+    for (int i = 0; i < count; ++i)
+        pages[i * 4096] = 'a' + i;
+    return pages;
+}
+
+static void test_munmap()
+{
+    char *pages = map_pages(3);
+    int success = munmap(pages, 1) == 0 && mapped(pages, "-++");
+    report("munmap: the length is rounded up", success);
+    munmap(pages, 3 * 4096);
+
+    pages = map_pages(3);
+    success = munmap(pages + 4096, 4096) == 0 && mapped(pages, "+-+");
+    success = success && pages[0] == 'a' && pages[2 * 4096] == 'c';
+    report("munmap: the second page", success);
+    success = munmap(pages, 3 * 4096) == 0 && mapped(pages, "---");
+    report("munmap: over a hole", success);
+    report("munmap: what is not mapped", munmap(pages, 3 * 4096) == 0);
+
+    pages = map_pages(4);
+    success = munmap(pages + 4096, 2 * 4096) == 0;
+    char *stack = mmap_at(0, 4096, MAP_STACK | PROT_READ | PROT_WRITE, -1, 0);
+    char *heap = mmap_at(0, 4096, MAP_HEAP | PROT_READ | PROT_WRITE, -1, 0);
+    success = success && stack == pages + 4096 && heap == stack + 4096;
+    success = success && mapped(pages, "++++");
+    success = success && munmap(pages, 4 * 4096) == 0 && mapped(pages, "----");
+    report("munmap: several kinds of memory", success);
+
+    heap = mmap_at(0, 4 * 4096, MAP_HEAP | PROT_READ | PROT_WRITE, -1, 0);
+    success = failed(munmap(heap + 4096, 4096), EINVAL) && mapped(heap, "++++");
+    report("munmap: the heap can't be cut", success);
+    munmap(heap, 4 * 4096);
+
+    pages = map_pages(2);
+    success = failed(munmap(pages + 1, 4096), EINVAL);
+    success = success && failed(munmap(pages, 0), EINVAL);
+    success = success && failed(munmap(pages, -4096), EINVAL);
+    success = success && failed(munmap((void *)0xC0001000, 4096), EINVAL);
+    success = success && mapped(pages, "++");
+    report("munmap: wrong arguments", success);
+    munmap(pages, 2 * 4096);
+}
+
+static void test_mmap()
+{
+    const int rw = MAP_ANONYMOUS | PROT_READ | PROT_WRITE;
+    char *pages = mmap_at(0, 5000, rw, -1, 0);
+    int success = (long)pages != -1 && mapped(pages, "++");
+    report("mmap: the length is rounded up", success);
+    munmap(pages, 5000);
+
+    success = failed((long)mmap_at(0, 0, rw, -1, 0), EINVAL);
+    success = success && failed((long)mmap_at(0, 4096, rw, 42, 0), EBADF) == 0;
+    success = success && failed((long)mmap_at(0, 4096, PROT_READ, 42, 0), EBADF);
+    success = success && failed((long)mmap_at(0, 4096, PROT_READ, -1, 0), EBADF);
+    success = success && failed((long)mmap_at(0, 4096, PROT_READ, probe[0], 0), ENODEV);
+    report("mmap: wrong arguments", success);
+    success = failed((long)mmap_at(0, 4096, rw | PROT_EXEC, -1, 0), ENOTSUP);
+    report("mmap: no memory both writable and executable", success);
+
+    pages = map_pages(3);
+    char *next = mmap_at(pages + 4096, 4096, rw, -1, 0);
+    success = (long)next != -1 && next != pages + 4096 && pages[4096] == 'b';
+    munmap(next, 4096);
+    munmap(pages + 4096, 4096);
+    next = mmap_at(pages + 4096 + 10, 4096, rw, -1, 0);
+    success = success && next == pages + 4096;
+    report("mmap: the address is an advice", success);
+
+    next[0] = 'z';
+    next = mmap_at(pages + 4096, 4096, rw | MAP_FIXED, -1, 0);
+    success = next == pages + 4096 && next[0] == 0;
+    success = success && pages[0] == 'a' && pages[2 * 4096] == 'c';
+    report("mmap: MAP_FIXED replaces what was there", success);
+
+    success = failed((long)mmap_at(pages + 10, 4096, rw | MAP_FIXED, -1, 0), EINVAL);
+    success = success && failed((long)mmap_at(0, 4096, rw | MAP_FIXED, -1, 0), ENOMEM);
+    success = success && failed((long)mmap_at((void *)0xC0000000, 4096, rw | MAP_FIXED, -1, 0), ENOMEM);
+    success = success && failed((long)mmap_at((void *)0xBFFFF000, 8192, rw | MAP_FIXED, -1, 0), ENOMEM);
+    success = success && failed((long)mmap_at((void *)0xFFFFF000, 8192, rw | MAP_FIXED, -1, 0), ENOMEM);
+    report("mmap: MAP_FIXED at a wrong address", success && mapped(pages, "+++"));
+    munmap(pages, 3 * 4096);
+}
+
+/* Check the beginning of a file is still the one of a program */
+static int check_elf(int fd)
+{
+    char buf[4] = { 0 };
+    syscall(SYS_SEEK, fd, (long)&(xtime_t) { 0 }, 0, 0, 0);
+    return read(fd, buf, 4) == 4 && buf[0] == 0x7f && buf[1] == 'E' && buf[2] == 'L' && buf[3] == 'F';
+}
+
+static void test_mmap_file()
+{
+    static char buf[8192];
+    int fd = open(child_path, O_RDONLY);
+    int success = read(fd, buf, 8192) == 8192;
+    char *file = mmap_at(0, 8192, PROT_READ, fd, 0);
+    char *second = mmap_at(0, 4096, PROT_READ | MAP_SHARED, fd, 4096);
+    for (int i = 0; i < 8192 && success; ++i)
+        success = file[i] == buf[i] && (i < 4096 || second[i - 4096] == buf[i]);
+    report("mmap file: same content as read", success);
+    munmap(second, 4096);
+
+    char *copy = mmap_at(0, 8192, PROT_READ | PROT_WRITE, fd, 0);
+    success = copy[0] == 0x7f;
+    copy[0] = 'X';
+    copy[4096] = 'Y';
+    success = success && copy[0] == 'X' && copy[1] == 'E' && copy[4096] == 'Y' && copy[4097] == buf[4097];
+    report("mmap file: write on a private copy", success);
+    report("mmap file: the file is not changed", file[0] == 0x7f && file[4096] == buf[4096] && check_elf(fd));
+    munmap(copy, 8192);
+
+    /* This time, it's the kernel which writes there */
+    copy = mmap_at(0, 8192, PROT_READ | PROT_WRITE, fd, 0);
+    success = copy[0] == 0x7f && can_write(copy) && can_write(copy + 4096);
+    success = success && copy[0] == 'p' && copy[1] == 'E' && copy[4096] == 'p' && copy[4097] == buf[4097];
+    report("mmap file: the kernel writes on a private copy", success);
+    success = file[0] == 0x7f && file[4096] == buf[4096] && check_elf(fd);
+    report("mmap file: and the file is not changed", success);
+
+    success = mprotect(copy, 8192, PROT_READ) == 0 && !can_write(copy) && copy[0] == 'p';
+    success = success && mprotect(copy, 8192, PROT_READ | PROT_WRITE) == 0;
+    copy[2] = 'Z';
+    success = success && copy[0] == 'p' && copy[2] == 'Z' && check_elf(fd);
+    report("mmap file: mprotect keeps the private copy", success);
+    success = munmap(copy, 4096) == 0 && copy[4096] == 'p' && copy[4097] == buf[4097];
+    report("mmap file: unmap the first page only", success);
+    munmap(copy, 8192);
+
+    success = failed((long)mmap_at(0, 4096, PROT_READ | PROT_WRITE | MAP_SHARED, fd, 0), EACCES);
+    second = mmap_at(0, 4096, PROT_READ | MAP_SHARED, fd, 0);
+    success = success && (long)second != -1 && second[0] == 0x7f;
+    success = success && failed(mprotect(second, 4096, PROT_READ | PROT_WRITE), EACCES);
+    report("mmap file: can't change a file opened O_RDONLY", success && !can_write(second));
+    munmap(second, 4096);
+
+    success = failed((long)mmap_at(0, 4096, PROT_READ, fd, 10), EINVAL);
+    second = mmap_at(0, 4096, PROT_READ, fd, 0);
+    close(fd);
+    success = success && second[0] == 0x7f && file[0] == 0x7f;
+    report("mmap file: still there once closed", success);
+    munmap(second, 4096);
+    munmap(file, 8192);
+}
+
+static void test_mprotect()
+{
+    static char data[3 * 4096] = { 'd' };
+    char *pages = map_pages(3);
+    int success = mprotect(pages + 4096, 1, PROT_READ) == 0;
+    success = success && can_write(pages) && !can_write(pages + 4096) && can_write(pages + 2 * 4096);
+    success = success && mapped(pages, "+++") && pages[4096] == 'b';
+    report("mprotect: read-only page", success);
+
+    success = mprotect(pages + 4096, 4096, PROT_NONE) == 0 && mapped(pages, "+-+");
+    report("mprotect: page without any access", success);
+    success = mprotect(pages, 3 * 4096, PROT_READ | PROT_WRITE) == 0;
+    pages[4097] = 'y';
+    success = success && pages[4096] == 'b' && pages[4097] == 'y' && can_write(pages + 4096);
+    report("mprotect: writable again, with its content", success);
+
+    success = failed(mprotect(pages + 1, 4096, PROT_READ), EINVAL);
+    success = success && failed(mprotect(pages, 4096, PROT_WRITE | PROT_EXEC), ENOTSUP);
+    success = success && failed(mprotect((void *)0xC0001000, 4096, PROT_READ), ENOMEM);
+    success = success && mprotect(pages, 0, PROT_READ) == 0 && can_write(pages);
+    report("mprotect: wrong arguments", success);
+    munmap(pages + 4096, 4096);
+    success = failed(mprotect(pages, 3 * 4096, PROT_READ), ENOMEM);
+    report("mprotect: nothing changes when a page is missing", success && can_write(pages));
+    munmap(pages, 3 * 4096);
+
+    /* A page never used yet */
+    pages = mmap(4096);
+    success = mprotect(pages, 4096, PROT_READ) == 0 && pages[0] == 0 && !can_write(pages);
+    success = success && mprotect(pages, 4096, PROT_READ | PROT_WRITE) == 0;
+    pages[0] = 'a';
+    report("mprotect: before the first use", success && pages[0] == 'a');
+    munmap(pages, 4096);
+
+    /* The variables of a program */
+    char *page = (char *)(((long)data + 4095) & ~4095);
+    page[0] = 'v';
+    success = mprotect(page, 4096, PROT_READ) == 0 && !can_write(page) && page[0] == 'v';
+    success = success && mprotect(page, 4096, PROT_READ | PROT_WRITE) == 0;
+    page[1] = 'w';
+    report("mprotect: variables of the program", success && page[0] == 'v' && page[1] == 'w');
+}
+
+// -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
 /* Look for leaks: do the same thing many times, and compare what the kernel is
  * using before and after. */
 
@@ -429,6 +658,41 @@ static int leak_memory()
     return munmap((void *)ptr, 8 * 4096);
 }
 
+static int leak_mprotect()
+{
+    char *ptr = mmap(8 * 4096);
+    for (int i = 0; i < 8; ++i)
+        ptr[i * 4096] = i;
+    int success = mprotect(ptr + 4096, 4096, PROT_READ) == 0;
+    success = success && mprotect(ptr + 3 * 4096, 2 * 4096, PROT_NONE) == 0;
+    success = success && munmap(ptr + 2 * 4096, 2 * 4096) == 0;
+    success = success && mmap_at(ptr, 4096, MAP_FIXED | MAP_ANONYMOUS | PROT_READ, -1, 0) == ptr;
+    return munmap(ptr, 8 * 4096) == 0 && success ? 0 : -1;
+}
+
+static int leak_file(int flags)
+{
+    int fd = open(child_path, O_RDONLY);
+    char *ptr = mmap_at(0, 2 * 4096, flags, fd, 0);
+    close(fd);
+    if ((long)ptr == -1)
+        return -1;
+    int success = ptr[0] == 0x7f;
+    if (flags & PROT_WRITE)
+        ptr[0] = 'a';
+    return munmap(ptr + 4096, 4096) == 0 && munmap(ptr, 4096) == 0 && success ? 0 : -1;
+}
+
+static int leak_file_shared()
+{
+    return leak_file(MAP_SHARED | PROT_READ);
+}
+
+static int leak_file_private()
+{
+    return leak_file(PROT_READ | PROT_WRITE);
+}
+
 static int leak_open()
 {
     int fd = open(child_path, O_RDONLY);
@@ -476,6 +740,9 @@ static void test_leaks()
     test_leak("sleep", leak_sleep, 0);
     test_leak("open a pipe", leak_pipe, 0);
     test_leak("map memory", leak_memory, 0);
+    test_leak("change the access of memory", leak_mprotect, 0);
+    test_leak("map a file", leak_file_shared, 0);
+    test_leak("map a private file", leak_file_private, 0);
     test_leak("open a file", leak_open, 0);
     test_leak("open a missing file", leak_open_missing, 0);
     /* TODO -- Ended processes are not released yet. Once done, use zero here */
@@ -513,6 +780,16 @@ int main(int argc, char **argv)
     test_fault("privilege", "fault: use a privileged instruction");
     test_open();
     test_pointers();
+    report("map: open a pipe to look at the memory", pipe(probe) == 0);
+    test_munmap();
+    test_mmap();
+    test_mmap_file();
+    test_mprotect();
+    test_fault("munmap", "fault: use unmapped memory");
+    test_fault("read-only", "fault: write on a read-only page");
+    test_fault("no-access", "fault: read a page without any access");
+    test_fault("new-no-access", "fault: read a new page without any access");
+    test_fault("end-of-file", "fault: read after the end of a mapped file");
     test_leaks();
 
     print(failures == 0 ? "[DONE] success" : "[DONE] failure");

@@ -20,12 +20,13 @@
 #include "vfat.h"
 #include <assert.h>
 
-void fat_create_iterator(inode_t *dir, fat_iterator_t *ctx)
+void fat_create_iterator(inode_t *dir, fat_iterator_t *ctx, int rights)
 {
     assert(dir != NULL && dir->type == FL_DIR && dir->lba != 0);
     fat_volume_t *volume = dir->drv_data;
     ctx->cluster = NULL;
     ctx->index = 0;
+    ctx->rights = rights;
     ctx->dev = dir->dev->underlying;
     ctx->sec_size = volume->BytsPerSec;
     if (dir->no == 1) {
@@ -63,7 +64,7 @@ int fat_iterator_next(fat_iterator_t *ctx, fat_entry_t **ptr)
         if (ctx->cluster == NULL) {
             int page = (ctx->lba * ctx->sec_size) / PAGE_SIZE;
             int off = (ctx->lba * ctx->sec_size) % PAGE_SIZE;
-            ctx->cluster = kmap(ctx->map_size, ctx->dev, page * PAGE_SIZE, VM_RD);
+            ctx->cluster = kmap(ctx->map_size, ctx->dev, page * PAGE_SIZE, ctx->rights);
             ctx->tables = (fat_entry_t *)(ctx->cluster + off);
             ctx->index = 0;
         }
@@ -97,7 +98,7 @@ inode_t *fat_lookup(inode_t *dir, const char *name, void *acl)
 {
     inode_t *ino;
     fat_iterator_t ctx;
-    fat_create_iterator(dir, &ctx);
+    fat_create_iterator(dir, &ctx, VM_RD);
     fat_volume_t *volume = dir->drv_data;
 
     for (;;) {
@@ -131,7 +132,7 @@ inode_t *fat_open(inode_t *dir, const char *name, ftype_t type, void *acl, int f
 {
     inode_t *ino;
     fat_iterator_t ctx;
-    fat_create_iterator(dir, &ctx);
+    fat_create_iterator(dir, &ctx, VM_RD);
     fat_volume_t *volume = dir->drv_data;
 
     for (;;) {
@@ -188,7 +189,7 @@ inode_t *fat_open(inode_t *dir, const char *name, ftype_t type, void *acl, int f
 void *fat_opendir(inode_t *dir)
 {
     fat_iterator_t *ctx = kalloc(sizeof(fat_iterator_t));
-    fat_create_iterator(dir, ctx);
+    fat_create_iterator(dir, ctx, VM_RD);
     return ctx;
 }
 
@@ -218,7 +219,7 @@ int fat_closedir(inode_t *dir, void *ptr)
 int fat_unlink(inode_t *dir, const char *name)
 {
     fat_iterator_t ctx;
-    fat_create_iterator(dir, &ctx); // TODO - write access
+    fat_create_iterator(dir, &ctx, VM_RW);
     // fat_volume_t *volume = dir->drv_data;
 
     for (;;) {

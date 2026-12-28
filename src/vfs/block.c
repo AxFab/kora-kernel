@@ -108,7 +108,7 @@ static int block_fill(inode_t *ino, block_page_t *page)
         void *ptr = kmap(PAGE_SIZE, NULL, page->phys, VM_RW | VMA_PHYS);
         assert(ptr != NULL);
         page->phys = mmu_read((size_t)ptr);
-        xoff_t off = page->node.value * PAGE_SIZE;
+        xoff_t off = (xoff_t)page->node.value * PAGE_SIZE;
         kprintf(KL_BIO, "Alloc page %p for inode %s, read at %llx\n", page->phys, vfs_inokey(ino, tmp), off);
         ret = ino->ops->read(ino, ptr, PAGE_SIZE, off, 0);
         kunmap(ptr, PAGE_SIZE);
@@ -128,6 +128,12 @@ static int block_fill(inode_t *ino, block_page_t *page)
 
 static int block_writeback(inode_t *ino, block_page_t *page)
 {
+    // The file might have been truncated since the page is mapped
+    if ((xoff_t)page->node.value * PAGE_SIZE >= ino->length) {
+        page->dirty = false;
+        return 0;
+    }
+
     int ret;
     char tmp[20];
     block_file_t *block = ino->fl_data;
@@ -145,7 +151,7 @@ static int block_writeback(inode_t *ino, block_page_t *page)
         // Synchronous write
         void *ptr = kmap(PAGE_SIZE, NULL, (xoff_t)page->phys, VM_RW | VMA_PHYS);
         assert(ptr != NULL);
-        xoff_t off = page->node.value * PAGE_SIZE;
+        xoff_t off = (xoff_t)page->node.value * PAGE_SIZE;
         kprintf(KL_BIO, "Write back page %p for inode %s at %llx\n", page->phys, vfs_inokey(ino, tmp), off);
 
         int len = PAGE_SIZE;
@@ -230,9 +236,19 @@ size_t block_fetch(inode_t *ino, xoff_t off, bool blocking)
         return 0;
     }
 
+    // There is nothing to read after the end of the file
+    if (blocking && off >= ino->length)
+        return 0;
+
     block_page_t *page = block_get(ino, off, blocking);
     if (page == NULL)
         return 0;
+
+    // Someone else is still reading it
+    if (!blocking && !page->ready) {
+        block_rel(ino, page);
+        return 0;
+    }
 
     int ret = -1;
     for (int i = 0; ret != 0 && i < 3; ++i)
@@ -240,7 +256,7 @@ size_t block_fetch(inode_t *ino, xoff_t off, bool blocking)
 
     if (ret != 0) {
         block_rel(ino, page);
-        return -1; // Unable to get the page
+        return 0; // Unable to get the page
     }
 
     return page->phys;
@@ -288,6 +304,10 @@ int block_read(inode_t *ino, char *buf, size_t len, xoff_t off, int flags)
         if (cap == 0)
             break;
         size_t page = block_fetch(ino, po, true);
+        if (page == 0) {
+            errno = EIO;
+            return -1;
+        }
         map = kmap(PAGE_SIZE, NULL, page, VM_RD | VMA_PHYS);
         memcpy(buf, &map[mo], cap);
         kunmap(map, PAGE_SIZE);
@@ -319,6 +339,10 @@ int block_write(inode_t *ino, const char *buf, size_t len, xoff_t off, int flags
         if (cap == 0)
             break;
         size_t page = block_fetch(ino, po, true);
+        if (page == 0) {
+            errno = EIO;
+            return -1;
+        }
         map = kmap(PAGE_SIZE, NULL, page, VM_RW | VMA_PHYS);
         memcpy(&map[mo], buf, cap);
         kunmap(map, PAGE_SIZE);

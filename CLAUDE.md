@@ -247,12 +247,16 @@ spaces.
   the kernel has `__mmu.kspace`.  Backed by a BB-tree of `vma_t` sorted
   by base address.  `vmsp_map()` / `vmsp_unmap()` / `vmsp_protect()` /
   `vmsp_resolve()` (page fault handler).
+  Unmapping or resolving a page might sleep: the lock is released
+  meanwhile, so check again with `vma_is_valid()`.
 - **`vma.c`** — VMA creation dispatcher.  Dispatches to type-specific
   operation tables (`vma_ops_t`).
 - **`vma_anon.c`** — Anonymous memory (e.g. `malloc` backing).
   Copy-on-write (`VMA_COW`) is supported.
 - **`vma_file.c`** — File-backed mapping.  Pages are fetched from the
   block cache via `vfs_fetch_page()`.
+  `VMA_FILE` is `MAP_SHARED`; `VMA_FILECPY` is `MAP_PRIVATE`, a page is
+  copied on the first write.  A device with its own `fetch` is always shared.
 - **`vma_misc.c`** — Stack, heap, pipe, physical (MMIO) mappings.
 - **`vma_dlib.c`** — Library section mappings (text/data/rodata).
 - **`dlib.c`**, **`elf32.c`** — ELF32 dynamic library loader.
@@ -489,9 +493,10 @@ The `.ksymbols` ELF section holds pointers to all `kapi_t` records;
   no permission checks.
 - **Swap**: Not implemented.
 - **VMA merging**: Adjacent VMAs are not merged after unmap/protect.
+- **`vmsp_clone()`**: Only works on the host tests, `mmu_set()` is a stub on
+  i386 (there is no fork).
 - **Floating point in kprintf**: Not supported.
 - **x86_64 / arm64**: Only header stubs.
-- **`sys_mprotect`**: Declared in syscall table but not wired.
 - **`modules.c`**: Nearly entirely commented out; kept as reference only.
 - **`config.yml`**: Driver selection config is not yet consumed by the
   build system.

@@ -172,6 +172,12 @@ static mmu_dir_t *__mmu_dir(size_t vaddr)
     return dir;
 }
 
+/* The same index for all accesses, directories cover the whole memory space */
+static size_t __mmu_index(size_t vaddr)
+{
+    return (vaddr - memory_space_at(vaddr)->lower_bound) / PAGE_SIZE;
+}
+
 size_t mmu_set(size_t directory, size_t vaddr, size_t phys, int flags)
 {
     assert(__mmu.uspace);
@@ -207,14 +213,14 @@ size_t mmu_read(size_t vaddr)
     if (pg != 0)
         return pg;
     mmu_dir_t *dir = __mmu_dir(vaddr);
-    size_t idx = (vaddr / PAGE_SIZE) % 1024;
+    size_t idx = __mmu_index(vaddr);
     return dir->pages[idx] & ~(PAGE_SIZE-1);
 }
 
 int mmu_read_flags(size_t vaddr)
 {
     mmu_dir_t *dir = __mmu_dir(vaddr);
-    size_t idx = (vaddr / PAGE_SIZE) % 1024;
+    size_t idx = __mmu_index(vaddr);
     return dir->pages[idx] & (VM_RWX | VM_UNCACHABLE);
 }
 
@@ -222,7 +228,7 @@ int mmu_read_flags(size_t vaddr)
 size_t mmu_drop(size_t vaddr)
 {
     mmu_dir_t *dir = __mmu_dir(vaddr);
-    size_t idx = (vaddr / PAGE_SIZE) % 1024;
+    size_t idx = __mmu_index(vaddr);
     size_t phys = dir->pages[idx] & ~(PAGE_SIZE - 1);
     dir->pages[idx] = 0;
     return phys;
@@ -232,7 +238,7 @@ size_t mmu_drop(size_t vaddr)
 size_t mmu_protect(size_t vaddr, int flags)
 {
     mmu_dir_t *dir = __mmu_dir(vaddr);
-    size_t idx = (vaddr / PAGE_SIZE) % 1024;
+    size_t idx = __mmu_index(vaddr);
     size_t phys = 0;
     if (dir->pages[idx] != 0) {
         phys = dir->pages[idx] & ~(PAGE_SIZE - 1);
@@ -245,7 +251,7 @@ size_t mmu_protect(size_t vaddr, int flags)
 bool mmu_dirty(size_t vaddr)
 {
     mmu_dir_t *dir = __mmu_dir(vaddr);
-    size_t idx = (vaddr / PAGE_SIZE) % 1024;
+    size_t idx = __mmu_index(vaddr);
     return dir->pages[idx] & 0x200;
 }
 

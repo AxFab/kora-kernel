@@ -92,8 +92,31 @@ static void do_read(int total)
     answer(success && count == total);
 }
 
+/* Use memory which has been unmapped or protected */
+static void do_memory_fault(const char *name, const char *program)
+{
+    volatile char *pages = mmap(3 * 4096);
+    pages[0] = pages[4096] = pages[2 * 4096] = 'a';
+    if (equals(name, "munmap")) {
+        munmap((void *)&pages[4096], 4096);
+        pages[4096] = 'b';
+    } else if (equals(name, "read-only")) {
+        mprotect((void *)&pages[4096], 4096, PROT_READ);
+        pages[4096] = 'b';
+    } else if (equals(name, "no-access")) {
+        mprotect((void *)&pages[4096], 4096, PROT_NONE);
+        (void)pages[4096];
+    } else if (equals(name, "new-no-access")) {
+        pages = mmap_at(0, 4096, MAP_ANONYMOUS | PROT_NONE, -1, 0);
+        (void)pages[0];
+    } else if (equals(name, "end-of-file")) {
+        pages = mmap_at(0, 64 * 4096, PROT_READ, open(program, O_RDONLY), 0);
+        (void)pages[63 * 4096];
+    }
+}
+
 /* Do something forbidden, the next lines should never be executed */
-static void do_fault(const char *name)
+static void do_fault(const char *name, const char *program)
 {
     write(1, "r", 1);
     if (equals(name, "null"))
@@ -111,6 +134,8 @@ static void do_fault(const char *name)
         zero = 1 / zero;
     } else if (equals(name, "privilege"))
         __asm__ volatile("cli");
+    else
+        do_memory_fault(name, program);
     write(1, "s", 1);
 }
 
@@ -126,7 +151,7 @@ int main(int argc, char **argv)
     else if (equals(mode, "read"))
         do_read(400000);
     else if (equals(mode, "fault"))
-        do_fault(argv[2]);
+        do_fault(argv[2], argv[0]);
     else
         answer(equals(mode, "hello"));
     return 0;

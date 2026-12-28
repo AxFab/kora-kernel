@@ -22,8 +22,8 @@ SHOW
 
 # Can't protect or clone
 ERROR EINVAL
-KPROTECT @mp2, 8k r
-KPROTECT @mp2, 16k r
+KPROTECT @mp2 8k r
+KPROTECT @mp2 16k r
 KUNMAP @mp2 12k
 ERROR ON
 

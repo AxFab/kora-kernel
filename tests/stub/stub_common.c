@@ -42,8 +42,9 @@
 # define _vfree(p)  _aligned_free(p)
 #endif
 
-int kallocCount = 0;
-int kmapCount = 0;
+// Atomic, tasks are real threads here
+atomic_int kallocCount = 0;
+atomic_int kmapCount = 0;
 //bool ktrack_init = false;
 //bbtree_t ktrack_tree;
 //splock_t ktrack_lock;
@@ -72,7 +73,7 @@ void *kalloc_(size_t len, const char *msg)
     //    splock_init(&ktrack_lock);
     //    ktrack_init = true;
     //}
-    kallocCount++;
+    atomic_inc(&kallocCount);
     void *ptr = calloc(len, 1);
     //splock_lock(&ktrack_lock);
     //struct ktrack *tr = malloc(sizeof(struct ktrack));
@@ -89,7 +90,7 @@ void *kalloc_(size_t len, const char *msg)
 
 void kfree(void *ptr)
 {
-    kallocCount--;
+    atomic_dec(&kallocCount);
     //splock_lock(&ktrack_lock);
     //struct ktrack *tr = bbtree_search_eq(&ktrack_tree, (size_t)ptr, struct ktrack, bnode);
     //assert(tr != NULL);

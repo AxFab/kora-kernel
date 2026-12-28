@@ -34,6 +34,8 @@ enum {
     VMA_FIXED = 0x40000,
     VMA_CLEAN = 0x80000,
     VMA_BACKEDUP = 0x100000,
+    VMA_REPLACE = 0x200000,  /* With VMA_FIXED, unmap what is already there */
+    VMA_RDONLY = 0x400000,  /* Can't get the right to write */
 
     VMA_HEAP = 0x1000,
     VMA_STACK = 0x2000,

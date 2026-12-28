@@ -22,7 +22,30 @@ extern vma_ops_t vma_ops_filecpy;
 extern vma_ops_t vma_ops_file;
 extern vma_ops_t vma_ops_dlib;
 
-static vma_t *vma_create(vmsp_t *vmsp, size_t address, size_t length, void *ptr, xoff_t offset, int flags)
+int vma_resolve(vmsp_t *vmsp, vma_t *vma, size_t vaddr, bool missing, bool write);
+
+/* Some operations have to release the lock of the memory space, because those
+ * might sleep. Once done, check the VMA still covers an address. */
+static bool vma_is_valid(vma_t *vma, size_t vaddr)
+{
+    return (vma->flags & VM_UNMAPED) == 0 && vaddr >= vma->node.value
+           && vaddr - vma->node.value < vma->length;
+}
+
+/* Stop using a VMA, the last user frees it */
+static void vma_release(vmsp_t *vmsp, vma_t *vma)
+{
+    assert(splock_locked(&vmsp->lock));
+    if (atomic_xadd(&vma->usage, -1) != 1)
+        return;
+    splock_unlock(&vmsp->lock);
+    if (vma->ops->close)
+        vma->ops->close(vma);
+    kfree(vma);
+    splock_lock(&vmsp->lock);
+}
+
+static void vma_create(vmsp_t *vmsp, size_t address, size_t length, void *ptr, xoff_t offset, int flags)
 {
     assert(splock_locked(&vmsp->lock));
     vma_t *vma = kalloc(sizeof(vma_t));
@@ -67,21 +90,21 @@ static vma_t *vma_create(vmsp_t *vmsp, size_t address, size_t length, void *ptr,
         break;
     case VMA_FILECPY:
         assert(ptr != NULL);
-        vma->flags = (flags & VM_RW) | VMA_COW | VMA_BACKEDUP;
+        vma->flags = (flags & VM_RWX) | VMA_COW | VMA_BACKEDUP;
         vma->ino = vfs_open_inode(ptr);
         vma->offset = offset;
         vma->ops = &vma_ops_filecpy;
         break;
     case VMA_FILE:
         assert(ptr != NULL);
-        vma->flags = (flags & VM_RW) | VMA_BACKEDUP;
+        vma->flags = (flags & (VM_RWX | VMA_RDONLY)) | VMA_BACKEDUP;
         vma->ino = vfs_open_inode(ptr);
         vma->offset = offset;
         vma->ops = &vma_ops_file;
         break;
     case VMA_DLIB:
         assert(ptr != NULL);
-        vma->flags = 0;
+        vma->flags = VMA_COW | VMA_BACKEDUP; // No access until vmsp_protect()
         vma->lib = ptr;
         vma->offset = offset;
         vma->ops = &vma_ops_dlib;
@@ -96,7 +119,8 @@ static vma_t *vma_create(vmsp_t *vmsp, size_t address, size_t length, void *ptr,
     // kprintf(KL_VMA, "On %s%p, add vma %s\n", VMS_NAME(vmsp), vmsp, vma->ops->print(vma, tmp, 32));
 
     if (flags & VM_RESOLVE) {
-        while (length > 0) {
+        atomic_inc(&vma->usage);
+        while (length > 0 && vma_is_valid(vma, address)) {
             int ret = vma_resolve(vmsp, vma, address, true, false);
             if (ret != 0) {
                 // TODO -- Cancel and unmap !?
@@ -105,111 +129,124 @@ static vma_t *vma_create(vmsp_t *vmsp, size_t address, size_t length, void *ptr,
             address += PAGE_SIZE;
             length -= PAGE_SIZE;
         }
+        vma_release(vmsp, vma);
     }
-
-    return vma;
 }
 
 
-int vma_resolve(vmsp_t *vmsp, vma_t *vma, size_t vaddr, bool missing, bool write)
+/* Get the page of an address, and map it */
+static int vma_resolve_missing(vmsp_t *vmsp, vma_t *vma, size_t vaddr)
 {
-    // We should check vmsp is locked, but irq_semaphore == 1 !
-
     xoff_t offset = vma->offset + (xoff_t)(vaddr - vma->node.value);
-    if (missing) {
-        // Look for page
-        size_t page = vma->ops->fetch(vmsp, vma, offset, false);
+    size_t page = vma->ops->fetch(vmsp, vma, offset, false);
+    if (page == 0) {
+        page = vma->ops->fetch(vmsp, vma, offset, true);
         if (page == 0) {
-            page = vma->ops->fetch(vmsp, vma, offset, true);
-
-            if (unlikely(vma->flags & VM_UNMAPED)) {
-                vma->ops->release(vmsp, vma, offset, page);
-                vma_unmap(vmsp, vma);
-                kprintf(KL_PF, PF_ERR"Mapping removed at this address '%p'\n", (void *)vaddr);
-                return -1;
-            }
-
-            if (page == 0) {
-                kprintf(KL_PF, PF_ERR"Mapping can't retrieve the page at '%p'\n", (void *)vaddr);
-                return -1;
-            }
-        }
-
-        // Resolve the page
-        vma->ops->resolve(vmsp, vma, vaddr, page);
-    }
-
-    if ((!missing || (vma->flags & VMA_BACKEDUP)) && write && (vma->flags & VMA_COW)) {
-        assert(vma->flags & VM_WR);
-
-        // Copy the page
-        splock_unlock(&vmsp->lock);
-        size_t page = page_new();
-        void *ptr = kmap(PAGE_SIZE, NULL, page, VMA_PHYS | VM_RW);
-#ifdef KORA_KRN
-        memcpy(ptr, (void *)vaddr, PAGE_SIZE);
-#endif
-        kunmap(ptr, PAGE_SIZE);
-        splock_lock(&vmsp->lock);
-
-        if (vma->flags & VM_UNMAPED) {
-            vma->ops->release(vmsp, vma, offset, page);
-            vma_unmap(vmsp, vma);
-            kprintf(KL_PF, PF_ERR"Mapping removed at this address '%p'\n", (void *)vaddr);
+            kprintf(KL_PF, PF_ERR"Mapping can't retrieve the page at '%p'\n", (void *)vaddr);
             return -1;
         }
 
-        // Release previous one
-        size_t old = mmu_read(vaddr);
-        int status = VPG_SHARED;
-        if (vma->flags & VMA_BACKEDUP)
-            status = vma->ops->shared(vmsp, vma, vaddr, old);
-        if (status == VPG_BACKEDUP)
-            vma->ops->release(vmsp, vma, offset, old);
-        else {
-            if (page_shared(vmsp->share, old, -1))
-                page_release(old);
+        // Another thread might have removed the mapping, or resolved the page.
+        // Forget this page, if it's still missing there will be another fault.
+        if (!vma_is_valid(vma, vaddr) || mmu_read(vaddr) != 0) {
+            splock_unlock(&vmsp->lock);
+            vma->ops->release(vmsp, vma, offset, page);
+            splock_lock(&vmsp->lock);
+            return 0;
         }
-
-        // Map new page
-        vmsp->s_size--;
-        vmsp->p_size++;
-        mmu_drop(vaddr);
-        mmu_resolve(vaddr, page, VM_RW);
     }
 
+    vma->ops->resolve(vmsp, vma, vaddr, page);
     return 0;
 }
 
+/* Give its own copy of a page, before the first write on it */
+static int vma_resolve_copy(vmsp_t *vmsp, vma_t *vma, size_t vaddr)
+{
+    xoff_t offset = vma->offset + (xoff_t)(vaddr - vma->node.value);
+    size_t old = mmu_read(vaddr);
+    if (old == 0)
+        return 0;
+
+    splock_unlock(&vmsp->lock);
+    size_t page = page_new();
+    void *ptr = kmap(PAGE_SIZE, NULL, page, VMA_PHYS | VM_RW);
+    int status = VPG_SHARED;
+    if (vma->flags & VMA_BACKEDUP)
+        status = vma->ops->shared(vmsp, vma, vaddr, old);
+    splock_lock(&vmsp->lock);
+
+    // Nothing to do if another thread changed something meanwhile
+    bool copied = false;
+    if (vma_is_valid(vma, vaddr) && (vma->flags & VM_WR) && mmu_read(vaddr) == old) {
+        if (status != VPG_BACKEDUP)
+            status = page_shared(vmsp->share, old, 0) ? VPG_PRIVATE : VPG_SHARED;
+        if (status == VPG_PRIVATE)
+            mmu_protect(vaddr, vma->flags & VM_RWX);
+        else {
+#ifdef KORA_KRN
+            memcpy(ptr, (void *)vaddr, PAGE_SIZE);
+#endif
+            vmsp->s_size--;
+            vmsp->p_size++;
+            mmu_drop(vaddr);
+            mmu_resolve(vaddr, page, vma->flags & VM_RWX);
+            copied = true;
+        }
+    }
+    splock_unlock(&vmsp->lock);
+
+    // Release the previous page, or the new one if it's useless
+    kunmap(ptr, PAGE_SIZE);
+    if (!copied)
+        page_release(page);
+    else if (status == VPG_BACKEDUP)
+        vma->ops->release(vmsp, vma, offset, old);
+    else if (page_shared(vmsp->share, old, -1))
+        page_release(old);
+    splock_lock(&vmsp->lock);
+    return 0;
+}
+
+/* Handle a page fault. The lock of the memory space might be released for a
+ * while, the VMA must not be used after that. */
+int vma_resolve(vmsp_t *vmsp, vma_t *vma, size_t vaddr, bool missing, bool write)
+{
+    // We should check vmsp is locked, but irq_semaphore == 1 !
+    int ret = 0;
+    atomic_inc(&vma->usage);
+    if (missing && mmu_read(vaddr) == 0)
+        ret = vma_resolve_missing(vmsp, vma, vaddr);
+
+    if (ret == 0 && (!missing || (vma->flags & VMA_BACKEDUP)) && write && (vma->flags & VMA_COW))
+        ret = vma_resolve_copy(vmsp, vma, vaddr);
+
+    vma_release(vmsp, vma);
+    return ret;
+}
+
+/* Remove a VMA. Releasing a page might sleep, and the lock is then released:
+ * until the end the VMA keeps its addresses, but can't be used anymore. */
 void vma_unmap(vmsp_t *vmsp, vma_t *vma)
 {
     // char tmp[32];
     assert(splock_locked(&vmsp->lock));
-    if ((vma->flags & VM_UNMAPED) == 0) {
-        bbtree_remove(&vmsp->tree, vma->node.value);
-        // kprintf(KL_VMA, "On %s%p, close vma %s\n", VMS_NAME(vmsp), vmsp, vma->ops->print(vma, tmp, 32));
-        // Unmap pages
-        vmsp->v_size -= vma->length / PAGE_SIZE;
-        size_t length = vma->length;
-        size_t address = vma->node.value;
-        while (length > 0) {
-#if _KORA_KRN
-            if (vma->flags & VMA_CLEAN && mmu_read(address) != 0)
-                memset((void *)address, 0, PAGE_SIZE);
-#endif
-            vma->ops->unmap(vmsp, vma, address);
-            length -= PAGE_SIZE;
-            address += PAGE_SIZE;
-        }
-
-        vma->flags |= VM_UNMAPED;
-    }
-    if (atomic_xadd(&vma->usage, -1) != 1)
+    if (vma->flags & VM_UNMAPED)
         return;
-    if (vma->ops->close)
-        vma->ops->close(vma);
-    // Close
-    kfree(vma);
+
+    // kprintf(KL_VMA, "On %s%p, close vma %s\n", VMS_NAME(vmsp), vmsp, vma->ops->print(vma, tmp, 32));
+    vma->flags |= VM_UNMAPED;
+    size_t length = vma->length;
+    size_t address = vma->node.value;
+    while (length > 0) {
+        vma->ops->unmap(vmsp, vma, address);
+        length -= PAGE_SIZE;
+        address += PAGE_SIZE;
+    }
+
+    bbtree_remove(&vmsp->tree, vma->node.value);
+    vmsp->v_size -= vma->length / PAGE_SIZE;
+    vma_release(vmsp, vma);
 }
 
 vma_t *vma_clone(vmsp_t *vmsp1, vmsp_t *vmsp2, vma_t *vma)
@@ -267,6 +304,8 @@ vma_t *vma_clone(vmsp_t *vmsp1, vmsp_t *vmsp2, vma_t *vma)
 static size_t vmsp_find_slot(vmsp_t *vmsp, size_t length)
 {
     assert(splock_locked(&vmsp->lock));
+    if (length > vmsp->upper_bound - vmsp->lower_bound)
+        return 0;
     vma_t *vma = bbtree_first(&vmsp->tree, vma_t, node);
     if (vma == NULL || vmsp->lower_bound + length <= vma->node.value)
         return vmsp->lower_bound;
@@ -285,9 +324,16 @@ static size_t vmsp_find_slot(vmsp_t *vmsp, size_t length)
     }
 }
 
+/* Check a range is on the memory space, without any overflow */
+static bool vmsp_is_inside(vmsp_t *vmsp, size_t address, size_t length)
+{
+    return address >= vmsp->lower_bound && address < vmsp->upper_bound
+           && length <= vmsp->upper_bound - address;
+}
+
 static size_t vmsp_slot_address(vmsp_t *vmsp, size_t address, size_t length)
 {
-    if (address < vmsp->lower_bound || address + length > vmsp->upper_bound)
+    if (!vmsp_is_inside(vmsp, address, length))
         return 0;
     vma_t *vma = bbtree_search_le(&vmsp->tree, address, vma_t, node);
     if (vma == NULL) {
@@ -296,7 +342,7 @@ static size_t vmsp_slot_address(vmsp_t *vmsp, size_t address, size_t length)
         	return 0;
     } else {
         if (vma->node.value + vma->length > address)
-        	return false;
+        	return 0;
         vma = bbtree_next(&vma->node, vma_t, node);
         if (vma != NULL && address + length > vma->node.value)
         	return 0;
@@ -310,9 +356,65 @@ vma_t *vmsp_find_area(vmsp_t *vmsp, size_t address)
     if (address < vmsp->lower_bound || address >= vmsp->upper_bound)
         return NULL;
     vma_t *vma = bbtree_search_le(&vmsp->tree, address, vma_t, node);
-    if (vma == NULL || vma->node.value + vma->length <= address)
+    if (vma == NULL || !vma_is_valid(vma, address))
         return NULL;
     return vma;
+}
+
+/* Cut a VMA in two parts, returns the second one which starts at `address` */
+static vma_t *vma_split(vmsp_t *vmsp, vma_t *vma, size_t address)
+{
+    assert(splock_locked(&vmsp->lock));
+    assert(address > vma->node.value && vma_is_valid(vma, address));
+    size_t length = address - vma->node.value;
+    vma_t *sec = kalloc(sizeof(vma_t));
+    sec->usage = 1;
+    sec->node.value = address;
+    sec->length = vma->length - length;
+    sec->ops = vma->ops;
+    vma->length = length;
+    vma->ops->split(vma, sec);
+    bbtree_insert(&vmsp->tree, &sec->node);
+    return sec;
+}
+
+/* Some kinds of VMA (heap, stack, pipe...) can't be cut. Check it's possible to
+ * do it at an address, or that there is nothing to cut. */
+static bool vmsp_can_split(vmsp_t *vmsp, size_t address)
+{
+    vma_t *vma = vmsp_find_area(vmsp, address);
+    return vma == NULL || vma->node.value == address || vma->ops->split != NULL;
+}
+
+/* Remove everything between two addresses, there might be nothing */
+static int vmsp_unmap_range(vmsp_t *vmsp, size_t base, size_t length)
+{
+    assert(splock_locked(&vmsp->lock));
+    size_t limit = base + length;
+    if (!vmsp_can_split(vmsp, base) || !vmsp_can_split(vmsp, limit)) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    while (base < limit) {
+        // The lock is released by vma_unmap(), so search again each time
+        vma_t *vma = bbtree_search_le(&vmsp->tree, base, vma_t, node);
+        if (vma == NULL)
+            vma = bbtree_first(&vmsp->tree, vma_t, node);
+        while (vma != NULL && (vma->flags & VM_UNMAPED || vma->node.value + vma->length <= base))
+            vma = bbtree_next(&vma->node, vma_t, node);
+        if (vma == NULL || vma->node.value >= limit)
+            break;
+
+        if (vma->node.value < base)
+            vma = vma_split(vmsp, vma, base);
+        base = vma->node.value + vma->length;
+        if (base > limit)
+            vma_split(vmsp, vma, limit);
+        // TODO -- Can we merge front, can we merge back if last one close it
+        vma_unmap(vmsp, vma);
+    }
+    return 0;
 }
 
 size_t vmsp_map(vmsp_t *vmsp, size_t address, size_t length, void *ptr, xoff_t offset, int flags)
@@ -326,8 +428,23 @@ size_t vmsp_map(vmsp_t *vmsp, size_t address, size_t length, void *ptr, xoff_t o
         return 0;
     }
 
+    if (flags & VMA_FIXED) {
+        if ((address & (PAGE_SIZE - 1)) != 0) {
+            errno = EINVAL;
+            return 0;
+        } else if (!vmsp_is_inside(vmsp, address, length)) {
+            errno = ENOMEM;
+            return 0;
+        }
+    } else
+        address = ALIGN_DW(address, PAGE_SIZE); // That's only an advice
+
     // Look for a slot
     splock_lock(&vmsp->lock);
+    if (flags & VMA_REPLACE && vmsp_unmap_range(vmsp, address, length) != 0) {
+        splock_unlock(&vmsp->lock);
+        return 0;
+    }
 
     // If we have an address, check availability
     size_t base = 0;
@@ -351,155 +468,74 @@ size_t vmsp_map(vmsp_t *vmsp, size_t address, size_t length, void *ptr, xoff_t o
     }
 
     // Create the VMA
-    vma_t *vma = vma_create(vmsp, base, length, ptr, offset, flags);
-    if (vma == NULL) {
-        splock_unlock(&vmsp->lock);
-        return 0;
-    }
-
+    vma_create(vmsp, base, length, ptr, offset, flags);
     errno = 0;
     splock_unlock(&vmsp->lock);
     return base;
 }
 
-static vma_t *vma_check_range(vmsp_t *vmsp, vma_t *vma, size_t base, size_t length)
-{
-    // char tmp1[32], tmp2[32];
-    assert(splock_locked(&vmsp->lock));
-    if (vma->node.value > base || vma->ops->split == NULL)
-        return NULL;
-
-    size_t limit = vma->node.value + vma->length;
-    vma_t *nx = vma;
-    while (base + length > limit) {
-        nx = bbtree_next(&nx->node, vma_t, node);
-        if (nx == NULL || nx->node.value != limit || nx->ops != vma->ops || nx->lib != vma->lib)
-            return NULL;
-        limit = nx->node.value + nx->length;
-    }
-
-    if (vma->node.value != base) {
-        assert(base > vma->node.value);
-        size_t nlen = base - vma->node.value;
-        vma_t *sec = kalloc(sizeof(vma_t));
-        sec->usage = 1;
-        sec->node.value = base;
-        sec->length = vma->length - nlen;
-        vma->length = nlen;
-        sec->ops = vma->ops;
-        vma->ops->split(vma, sec);
-
-        bbtree_insert(&vmsp->tree, &sec->node);
-        // kprintf(KL_VMA, "On %s%p, split vma %s/%s\n", VMS_NAME(vmsp), vmsp, vma->ops->print(vma, tmp1, 32), sec->ops->print(sec, tmp2, 32));
-        vma = sec;
-    }
-
-    assert(vma->node.value == base);
-    return vma;
-}
-
-static vma_t *vma_check_limit(vmsp_t *vmsp, vma_t *vma, size_t base, size_t length)
-{
-    // char tmp1[32], tmp2[32];
-    size_t limit = base + length;
-    assert(limit >= vma->node.value);
-    length = limit - vma->node.value;
-
-    if (length == 0)
-        return NULL;
-
-    if (length < vma->length) {
-        vma_t *sec = kalloc(sizeof(vma_t));
-        sec->usage = 1;
-        sec->node.value = base + length;
-        sec->length = vma->length - length;
-        vma->length = length;
-        sec->ops = vma->ops;
-        vma->ops->split(vma, sec);
-
-        bbtree_insert(&vmsp->tree, &sec->node);
-        // kprintf(KL_VMA, "On %s%p, split vma %s/%s\n", VMS_NAME(vmsp), vmsp, vma->ops->print(vma, tmp1, 32), sec->ops->print(sec, tmp2, 32));
-    }
-
-    return vma;
-}
-
+/* Remove all the pages of a range, holes are allowed */
 int vmsp_unmap(vmsp_t *vmsp, size_t base, size_t length)
 {
+    if (length == 0 || !IS_ALIGNED(base, PAGE_SIZE) || !vmsp_is_inside(vmsp, base, length)) {
+        errno = EINVAL;
+        return -1;
+    }
+
     splock_lock(&vmsp->lock);
-    vma_t *vma = vmsp_find_area(vmsp, base);
-    if (vma == NULL) {
-        splock_unlock(&vmsp->lock);
+    int ret = vmsp_unmap_range(vmsp, base, ALIGN_UP(length, PAGE_SIZE));
+    splock_unlock(&vmsp->lock);
+    return ret;
+}
+
+/* Change the access rights of all the pages of a range */
+int vmsp_protect(vmsp_t *vmsp, size_t base, size_t length, int flags)
+{
+    vma_t *vma;
+    if (!IS_ALIGNED(base, PAGE_SIZE)) {
         errno = EINVAL;
         return -1;
-    }
-
-    if (vma->node.value == base && vma->length == length) {
-        vma_unmap(vmsp, vma);
-        splock_unlock(&vmsp->lock);
+    } else if (length == 0)
         return 0;
-    }
-
-    vma_t *cur = vma_check_range(vmsp, vma, base, length);
-    if (cur == NULL) {
-        splock_unlock(&vmsp->lock);
-        errno = EINVAL;
+    else if (!vmsp_is_inside(vmsp, base, length)) {
+        errno = ENOMEM;
         return -1;
     }
 
-    for (;;) {
-        cur = vma_check_limit(vmsp, cur, base, length);
-        if (cur == NULL)
-            break;
-        vma_t *next = bbtree_next(&cur->node, vma_t, node);
-        vma_unmap(vmsp, cur);
-        // TODO -- Can we merge front, can we merge back if last one close it
-        if (next == NULL)
-            break;
-        cur = next;
+    // Check all of it first, to change nothing in case of error
+    size_t limit = base + ALIGN_UP(length, PAGE_SIZE);
+    size_t address = base;
+    splock_lock(&vmsp->lock);
+    while (address < limit) {
+        vma = vmsp_find_area(vmsp, address);
+        int err = 0;
+        if (vma == NULL)
+            err = ENOMEM;
+        else if (vma->ops->protect == NULL)
+            err = EINVAL;
+        else if (flags & VM_WR && vma->flags & VMA_RDONLY)
+            err = EACCES;
+        if (err != 0) {
+            splock_unlock(&vmsp->lock);
+            errno = err;
+            return -1;
+        }
+        address = vma->node.value + vma->length;
+    }
+
+    while (base < limit) {
+        vma = vmsp_find_area(vmsp, base);
+        if (vma->node.value < base)
+            vma = vma_split(vmsp, vma, base);
+        base = vma->node.value + vma->length;
+        if (base > limit)
+            vma_split(vmsp, vma, limit);
+        // TODO -- Can we merge front, can we merge back
+        vma->ops->protect(vmsp, vma, flags);
     }
 
     splock_unlock(&vmsp->lock);
     return 0;
-}
-
-int vmsp_protect(vmsp_t *vmsp, size_t base, size_t length, int flags)
-{
-    splock_lock(&vmsp->lock);
-    vma_t *vma = vmsp_find_area(vmsp, base);
-    if (vma == NULL || vma->ops->protect == NULL) {
-        errno = EINVAL;
-        splock_unlock(&vmsp->lock);
-        return -1;
-    }
-
-    if (vma->node.value == base && vma->length == length) {
-        int ret = vma->ops->protect(vmsp, vma, flags);
-        splock_unlock(&vmsp->lock);
-        return ret;
-    }
-
-    vma_t *cur = vma_check_range(vmsp, vma, base, length);
-    if (cur == NULL) {
-        splock_unlock(&vmsp->lock);
-        errno = EINVAL;
-        return -1;
-    }
-
-    int ret = 0;
-    for (;;) {
-        cur = vma_check_limit(vmsp, cur, base, length);
-        if (cur == NULL)
-            break;
-        ret |= cur->ops->protect(vmsp, cur, flags);
-        // TODO -- Can we merge front, can we merge back
-        cur = bbtree_next(&cur->node, vma_t, node);
-        if (cur == NULL)
-            break;
-    }
-
-    splock_unlock(&vmsp->lock);
-    return ret;
 }
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
@@ -609,6 +645,11 @@ int vmsp_resolve(vmsp_t *vmsp, size_t address, bool missing, bool write)
     if (write && !(vma->flags & VM_WR)) {
         splock_unlock(&vmsp->lock);
         return vmsp_fault(PF_ERR"Can't write on read-only memory at '%p'\n", address);
+    }
+
+    if ((vma->flags & VM_RWX) == 0) {
+        splock_unlock(&vmsp->lock);
+        return vmsp_fault(PF_ERR"No access to the memory at '%p'\n", address);
     }
 
     errno = 0;

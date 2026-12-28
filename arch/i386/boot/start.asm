@@ -140,7 +140,7 @@ start32:
     mov eax, 0x2000
     mov cr3, eax
     mov eax, cr0
-    or eax, (1 << 31) ; CR0 31b to activate mmu
+    or eax, (1 << 31) | (1 << 16) ; CR0 31b to activate mmu, 16b so the kernel follows read-only pages
     mov cr0, eax
 
     ; Call the kernel startup
@@ -306,7 +306,7 @@ ap_boot:
     mov eax, 0x2000
     mov cr3, eax
     mov eax, cr0
-    or eax, (1 << 31) ; CR0 31b to activate mmu
+    or eax, (1 << 31) | (1 << 16) ; CR0 31b to activate mmu, 16b so the kernel follows read-only pages
     mov cr0, eax
 
     ; Get APIC Id

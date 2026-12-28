@@ -11,7 +11,7 @@
 void vma_resolve_filecpy(vmsp_t *vmsp, vma_t *vma, size_t vaddr, size_t page)
 {
     vmsp->s_size++;
-    int t = mmu_resolve(vaddr, page, VM_RD);
+    int t = mmu_resolve(vaddr, page, vma->flags & VM_RX);
     vmsp->t_size += t;
 }
 
@@ -30,39 +30,38 @@ int vma_shared_filecpy(vmsp_t *vmsp, vma_t *vma, size_t address, size_t page)
 
 void vma_unmap_filecpy(vmsp_t *vmsp, vma_t *vma, size_t address)
 {
-    bool dirty = mmu_dirty(address);
     size_t pg = mmu_drop(address);
-    if (pg != 0) {
-        int status = vma_shared_filecpy(vmsp, vma, address, pg);
-        if (status == VPG_PRIVATE) {
-            vmsp->p_size--;
-            page_release(pg);
-        } else if (status == VPG_SHARED) {
-            vmsp->s_size--;
-            if (page_shared(vmsp->share, pg, -1))
-                page_release(pg);
-        } else {
-            xoff_t offset = vma->offset + (xoff_t)(address - vma->node.value);
-            vmsp->s_size--;
-            vfs_release_page(vma->ino, offset, pg, dirty);
-        }
-    }
+    if (pg == 0)
+        return;
+
+    // Releasing the page might sleep
+    splock_unlock(&vmsp->lock);
+    int status = vma->ops->shared(vmsp, vma, address, pg);
+    if (status == VPG_PRIVATE)
+        page_release(pg);
+    else if (status == VPG_BACKEDUP)
+        vma->ops->release(vmsp, vma, vma->offset + (xoff_t)(address - vma->node.value), pg);
+    else if (page_shared(vmsp->share, pg, -1))
+        page_release(pg);
+    splock_lock(&vmsp->lock);
+
+    if (status == VPG_PRIVATE)
+        vmsp->p_size--;
+    else
+        vmsp->s_size--;
 }
 
 int vma_protect_filecpy(vmsp_t *vmsp, vma_t *vma, int flags)
 {
-    // TODO -- if (flags & VM_WR && !(flags & VM_CAN_WR)) return -1;
     size_t length = vma->length;
     size_t address = vma->node.value;
-    vma->flags = (vma->flags & ~VM_RWX) | (flags & VM_RW);
+    vma->flags = (vma->flags & ~VM_RWX) | (flags & VM_RWX);
     while (length) {
         size_t pg = mmu_read(address);
         if (pg != 0) {
-            int status = vma_shared_filecpy(vmsp, vma, address, pg);
-            if (status == VPG_PRIVATE)
-                mmu_protect(address, flags & VM_RWX);
-            else // if (status == VPG_BACKEDUP)
-                mmu_protect(address, flags & VM_RX);
+            // The others pages are copied on the first write
+            int status = vma->ops->shared(vmsp, vma, address, pg);
+            mmu_protect(address, flags & (status == VPG_PRIVATE ? VM_RWX : VM_RX));
         }
         length -= PAGE_SIZE;
         address += PAGE_SIZE;
@@ -90,7 +89,7 @@ void vma_release_file(vmsp_t *vmsp, vma_t *vma, xoff_t offset, size_t page)
 void vma_resolve_file(vmsp_t *vmsp, vma_t *vma, size_t vaddr, size_t page)
 {
     vmsp->s_size++;
-    int t = mmu_resolve(vaddr, page, vma->flags & VM_RW);
+    int t = mmu_resolve(vaddr, page, vma->flags & VM_RWX);
     vmsp->t_size += t;
 }
 
@@ -100,17 +99,19 @@ void vma_unmap_file(vmsp_t *vmsp, vma_t *vma, size_t address)
     size_t pg = mmu_drop(address);
     if (pg != 0) {
         xoff_t offset = vma->offset + (xoff_t)(address - vma->node.value);
+        // Releasing the page might sleep, the content might be written on the disk
+        splock_unlock(&vmsp->lock);
         vfs_release_page(vma->ino, offset, pg, dirty);
+        splock_lock(&vmsp->lock);
         vmsp->s_size--;
     }
 }
 
 int vma_protect_file(vmsp_t *vmsp, vma_t *vma, int flags)
 {
-    // TODO -- if (flags & VM_WR && !(flags & VM_CAN_WR)) return -1;
     size_t length = vma->length;
     size_t address = vma->node.value;
-    vma->flags = (vma->flags & ~VM_RWX) | (flags & VM_RW);
+    vma->flags = (vma->flags & ~VM_RWX) | (flags & VM_RWX);
     while (length) {
         size_t pg = mmu_read(address);
         if (pg != 0)

@@ -32,6 +32,7 @@ enum {
     SYS_THREAD = 6,
     SYS_MMAP = 7,
     SYS_MUNMAP = 8,
+    SYS_MPROTECT = 9,
     SYS_GINFO = 10,
     SYS_SINFO = 11,
     SYS_OPEN = 12,
@@ -71,8 +72,25 @@ struct resources {
 
 #define E2BIG 7
 #define EBADF 9
+#define ENOMEM 12
+#define EACCES 13
 #define EFAULT 14
+#define ENODEV 19
 #define EINVAL 22
+#define ENOTSUP 95
+
+/* Same as on include/kernel/mman.h */
+#define PROT_NONE 0
+#define PROT_EXEC 1
+#define PROT_WRITE 2
+#define PROT_READ 4
+#define MAP_PRIVATE 0
+#define MAP_SHARED 8
+#define MAP_ANONYMOUS 0x10
+#define MAP_FIXED 0x100
+#define MAP_POPULATE 0x4000
+#define MAP_STACK 0x8000
+#define MAP_HEAP 0x40000
 
 /* Error of the last system call */
 static long sys_errno;
@@ -136,15 +154,25 @@ static inline int opendir(const char *path)
     return syscall(SYS_OPENDIR, (long)path, 0, 0, 0, 0);
 }
 
+static inline void *mmap_at(void *addr, long len, int flags, int fd, long off)
+{
+    return (void *)syscall(SYS_MMAP, (long)addr, len, flags, fd, off);
+}
+
 /* Private memory, which can be read and written */
 static inline void *mmap(int len)
 {
-    return (void *)syscall(SYS_MMAP, 0, len, 0x10 | 4 | 2, -1, 0);
+    return mmap_at(0, len, MAP_ANONYMOUS | PROT_READ | PROT_WRITE, -1, 0);
 }
 
-static inline int munmap(void *ptr, int len)
+static inline int munmap(void *ptr, long len)
 {
     return syscall(SYS_MUNMAP, (long)ptr, len, 0, 0, 0);
+}
+
+static inline int mprotect(void *ptr, long len, int prot)
+{
+    return syscall(SYS_MPROTECT, (long)ptr, len, prot, 0, 0);
 }
 
 static inline int resources(struct resources *res)

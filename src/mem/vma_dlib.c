@@ -8,6 +8,10 @@
 #include <assert.h>
 
 
+void vma_unmap_filecpy(vmsp_t *vmsp, vma_t *vma, size_t address);
+int vma_protect_filecpy(vmsp_t *vmsp, vma_t *vma, int flags);
+
+
 size_t vma_fetch_dlib(vmsp_t *vmsp, vma_t *vma, xoff_t offset, bool blocking)
 {
     if (!blocking)
@@ -26,7 +30,7 @@ void vma_release_dlib(vmsp_t *vmsp, vma_t *vma, xoff_t offset, size_t page)
 void vma_resolve_dlib(vmsp_t *vmsp, vma_t *vma, size_t vaddr, size_t page)
 {
     vmsp->s_size++;
-    int t = mmu_resolve(vaddr, page, VM_RD);
+    int t = mmu_resolve(vaddr, page, vma->flags & VM_RX);
     vmsp->t_size += t;
 }
 
@@ -41,37 +45,6 @@ int vma_shared_dlib(vmsp_t *vmsp, vma_t *vma, size_t address, size_t page)
     if (!page_shared(vmsp->share, page, 0))
         return VPG_SHARED; // This is a shared page
     return VPG_PRIVATE; // This is a private page
-}
-
-void vma_unmap_dlib(vmsp_t *vmsp, vma_t *vma, size_t address)
-{
-    size_t pg = mmu_drop(address);
-    if (pg != 0) {
-        int status = vma_shared_dlib(vmsp, vma, address, pg);
-        if (status == VPG_PRIVATE) {
-            vmsp->p_size--;
-            page_release(pg);
-        } else if (status == VPG_SHARED) {
-            vmsp->s_size--;
-            if (page_shared(vmsp->share, pg, -1))
-                page_release(pg);
-        } else {
-            xoff_t offset = vma->offset + (xoff_t)(address - vma->node.value);
-            vmsp->s_size--;
-            dlib_release_page(vma->lib, offset, pg);
-        }
-    }
-}
-
-
-int vma_protect_dlib(vmsp_t *vmsp, vma_t *vma, int flags)
-{
-    if (vma->flags != 0)
-        return -1;
-    if (flags != VM_RX && flags != VM_RW && flags != VM_RD)
-        return -1;
-    vma->flags = flags | VMA_COW | VMA_BACKEDUP;
-    return 0;
 }
 
 void vma_split_dlib(vma_t *va1, vma_t *va2)
@@ -100,8 +73,8 @@ vma_ops_t vma_ops_dlib = {
     .release = vma_release_dlib,
     .resolve = vma_resolve_dlib,
     .shared = vma_shared_dlib,
-    .unmap = vma_unmap_dlib,
-    .protect = vma_protect_dlib,
+    .unmap = vma_unmap_filecpy,
+    .protect = vma_protect_filecpy,
     .split = vma_split_dlib,
     .clone = vma_clone_dlib,
     .print = vma_print_dlib,

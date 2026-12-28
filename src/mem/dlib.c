@@ -282,7 +282,7 @@ int dlib_rebase(vmsp_t *vmsp, hmap_t *symbols_map, dlib_t *lib)
     dlsection_t *sc;
     for ll_each(&lib->sections, sc, dlsection_t, node) {
         if (sc->length == 0)
-            break;
+            continue;
         vmsp_protect(vmsp, lib->base + sc->offset, sc->length, sc->rights);
     }
 

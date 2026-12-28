@@ -83,7 +83,7 @@ static uint32_t ext2_get_block_direct(ext2_volume_t *vol, uint32_t block, uint32
 	if (block == 0)
 		return 0;
 	struct bkmap km;
-	uint32_t *ptr = bkmap(&km, block, vol->blocksize, 0, vol->blkdev, VM_RD);
+	uint32_t *ptr = bkmap(&km, block, vol->blocksize, 0, vol->blkdev, alloc ? VM_RW : VM_RD);
 	if (ptr == NULL) {
 		errno = EIO;
 		return 0;
@@ -102,7 +102,7 @@ static uint32_t ext2_get_block_indirect(ext2_volume_t *vol, uint32_t block, uint
 	struct bkmap km;
 	unsigned ip = no / blkr;
 	unsigned ix = no % blkr;
-	uint32_t *ptr = bkmap(&km, block, vol->blocksize, 0, vol->blkdev, VM_RD);
+	uint32_t *ptr = bkmap(&km, block, vol->blocksize, 0, vol->blkdev, alloc ? VM_RW : VM_RD);
 	if (ptr == NULL) {
 		errno = EIO;
 		return 0;

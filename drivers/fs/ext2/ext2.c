@@ -671,7 +671,8 @@ inode_t* ext2_mount(inode_t* dev, const char* options)
 {
     ext2_volume_t* vol = kalloc(sizeof(ext2_volume_t));
 
-    uint8_t* ptr = kmap(PAGE_SIZE, dev, 0, VM_RD);
+    // The count of free blocks and inodes are updated there
+    uint8_t* ptr = kmap(PAGE_SIZE, dev, 0, VM_RW);
     if (ptr == NULL) {
         assert(errno != 0);
         return NULL;

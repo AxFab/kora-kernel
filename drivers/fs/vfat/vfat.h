@@ -182,6 +182,7 @@ struct FAT_diterator {
     int index;
     int icount;
     int map_size;
+    int rights;
     inode_t *dev;
 };
 
