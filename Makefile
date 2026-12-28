@@ -156,6 +156,8 @@ SRC_kcore += $(topdir)/tests/stub/stub_common.c
 SRC_kcore += $(topdir)/tests/stub/stub_irq.c
 
 CFLAGS_cli += -D_EMBEDED_FS
+# Each object comes with the list of its headers, to be rebuilt when they change
+CFLAGS_cli += -MMD -MP -MF $$(@:.o=.dep)
 
 SRC_climem += $(wildcard $(topdir)/src/mem/*.c)
 SRC_climem += $(wildcard $(topdir)/tests/mem/*.c)
@@ -193,6 +195,9 @@ $(eval $(call link_bin,cli-net,SRC_clinet,LFLAGS_cli,cli))
 $(eval $(call link_bin,cli-snd,SRC_clisnd,LFLAGS_cli,cli))
 $(eval $(call link_bin,cli-tsk,SRC_clitsk,LFLAGS_cli,cli))
 $(eval $(call link_bin,cli-vfs,SRC_clivfs,LFLAGS_cli,cli))
+
+SRC_cliall = $(SRC_climem) $(SRC_clinet) $(SRC_clisnd) $(SRC_clitsk) $(SRC_clivfs)
+-include $(wildcard $(patsubst $(topdir)/%.c,$(outdir)/cli/%.dep,$(sort $(SRC_cliall))))
 
 
 # -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-

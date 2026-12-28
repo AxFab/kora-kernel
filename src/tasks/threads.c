@@ -298,6 +298,14 @@ void task_stop(int code)
     task_release(task);
     scheduler_switch(TS_ZOMBIE);
 }
+EXPORT_SYMBOL(task_stop, 0);
+
+/* The drivers don't have access to `__current` */
+fs_anchor_t *task_fsa()
+{
+    return __current->fsa;
+}
+EXPORT_SYMBOL(task_fsa, 0);
 
 /* End the current task because of a signal. If the kernel was running, we don't
  * know which locks are held: it's safer to lose the resources than to block. */

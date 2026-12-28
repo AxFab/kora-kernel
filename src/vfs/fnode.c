@@ -135,11 +135,16 @@ int vfs_lookup(fnode_t *node)
         else {
             inode_t *dir = node->parent->ino;
             assert(dir->ops->lookup != NULL);
+            errno = 0;
             inode_t *ino = dir->ops->lookup(dir, node->name, NULL);
             // TODO - Handle error
             if (ino != NULL) {
                 vfs_resolve(node, ino);
                 vfs_close_inode(ino);
+            } else if (errno == EIO) {
+                // The file might exist, look again the next time
+                mtx_unlock(&node->mtx);
+                return -1;
             } else
                 node->mode = FN_NOENTRY;
 
@@ -254,12 +259,14 @@ int vfs_rmdir(fs_anchor_t *fsanchor, const char *name, user_t *user)
     mtx_lock(&node->mtx);
     if (node->mode == FN_NOENTRY) {
         mtx_unlock(&node->mtx);
+        vfs_close_fnode(node);
         errno = ENOENT;
         return -1;
     }
 
     if (node->parent && node->parent->mode == FN_OK && node->ino->dev != node->parent->ino->dev) {
         mtx_unlock(&node->mtx);
+        vfs_close_fnode(node);
         errno = EBUSY;
         return -1;
     }
@@ -268,6 +275,8 @@ int vfs_rmdir(fs_anchor_t *fsanchor, const char *name, user_t *user)
     assert(dir != NULL);
     if (dir->ops->rmdir == NULL) {
         mtx_unlock(&node->mtx);
+        vfs_close_inode(dir);
+        vfs_close_fnode(node);
         errno = ENOSYS;
         return -1;
     }
@@ -520,11 +529,37 @@ err1:
 }
 EXPORT_SYMBOL(vfs_symlink, 0);
 
+/* Once a file is moved, its node takes the place of the destination.
+ * That way, we keep the nodes of its children and those used as working directory. */
+static void vfs_swap_fnode(fnode_t *n1, fnode_t *n2)
+{
+    char *name = kalloc(256);
+    splock_lock(&__vfs_share->fnode_lock);
+    fnode_t *parent = n1->parent;
+    hmp_remove(&n1->parent->map, n1->name, strlen(n1->name));
+    hmp_remove(&n2->parent->map, n2->name, strlen(n2->name));
+    ll_remove(&n1->parent->clist, &n1->cnode);
+    ll_remove(&n2->parent->clist, &n2->cnode);
+
+    strcpy(name, n1->name);
+    strcpy(n1->name, n2->name);
+    strcpy(n2->name, name);
+    n1->parent = n2->parent;
+    n2->parent = parent;
+
+    hmp_put(&n1->parent->map, n1->name, strlen(n1->name), n1);
+    hmp_put(&n2->parent->map, n2->name, strlen(n2->name), n2);
+    ll_append(&n1->parent->clist, &n1->cnode);
+    ll_append(&n2->parent->clist, &n2->cnode);
+    splock_unlock(&__vfs_share->fnode_lock);
+    kfree(name);
+}
+
 int vfs_rename(fs_anchor_t *fsanchor, const char *src, const char *dest, user_t *user)
 {
     int ret = -1;
     errno = 0;
-    fnode_t *fsrc = vfs_search(fsanchor, src, user, true, true);
+    fnode_t *fsrc = vfs_search(fsanchor, src, user, true, false);
     if (fsrc == NULL)
         goto err1;
     fnode_t *fdst = vfs_search(fsanchor, dest, user, false, false);
@@ -538,6 +573,26 @@ int vfs_rename(fs_anchor_t *fsanchor, const char *src, const char *dest, user_t 
         goto err3;
     }
 
+    // The root and the mount points can't be moved
+    if (fsrc->parent == NULL || fdst->parent == NULL || fsrc->is_mount || fdst->is_mount) {
+        errno = EBUSY;
+        goto err3;
+    }
+
+    // Look if there is a file to replace, or if it's another link to the same one
+    if (vfs_lookup(fdst) == 0 && fdst->ino == fsrc->ino) {
+        errno = 0;
+        ret = 0;
+        goto err3;
+    }
+
+    // A directory can't be moved into itself
+    if (fsrc->ino->type == FL_DIR && vfs_fnode_bellow(fsrc, fdst) == 0) {
+        errno = EINVAL;
+        goto err3;
+    }
+
+    errno = 0;
     inode_t *dir_s = vfs_inodeof(fsrc->parent);
     if (dir_s == NULL) {
         errno = ENOENT;
@@ -571,8 +626,10 @@ int vfs_rename(fs_anchor_t *fsanchor, const char *src, const char *dest, user_t 
     ret = dir_d->ops->rename(dir_s, fsrc->name, dir_d, fdst->name);
     might_sleep();
     if (ret == 0) {
-        vfs_resolve(fdst, ino);
-        vfs_clear_fsnode(fsrc, FN_NOENTRY);
+        if (fdst->mode == FN_OK)
+            vfs_clear_fsnode(fdst, FN_NOENTRY);
+        fdst->mode = FN_NOENTRY;
+        vfs_swap_fnode(fsrc, fdst);
     }
     mtx_unlock(&fdst->mtx);
     mtx_unlock(&fsrc->mtx);
@@ -671,16 +728,16 @@ int vfs_mount(fs_anchor_t *fsanchor, const char *dev, const char *fstype, const 
         vfs_close_inode(dev_ino);
     if (ino == NULL) {
         assert(errno != 0);
-        return -1;
-    }
-
-    int ret = vfs_mount_at(node, ino);
-    if (ret != 0) {
         vfs_close_fnode(node);
         return -1;
     }
 
+    int ret = vfs_mount_at(node, ino);
     vfs_close_inode(ino);
+    if (ret != 0) {
+        vfs_close_fnode(node);
+        return -1;
+    }
     return 0;
 }
 EXPORT_SYMBOL(vfs_mount, 0);

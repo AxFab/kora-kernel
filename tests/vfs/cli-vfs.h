@@ -62,6 +62,7 @@ int do_dd(vfs_ctx_t *ctx, size_t *param);
 int do_truncate(vfs_ctx_t *ctx, size_t *param);
 int do_size(vfs_ctx_t *ctx, size_t *param);
 int do_clear_cache(vfs_ctx_t *ctx, size_t *param);
+int do_cache(vfs_ctx_t *ctx, size_t *param);
 int do_mount(vfs_ctx_t *ctx, size_t *param);
 int do_umount(vfs_ctx_t *ctx, size_t *param);
 int do_extract(vfs_ctx_t *ctx, size_t *param);

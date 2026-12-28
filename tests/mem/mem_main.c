@@ -555,6 +555,10 @@ int do_start(void *ctx, size_t *params)
     dlib_add_symbol(proc, lib, "itimer_create", (no++ * 0x40));
     dlib_add_symbol(proc, lib, "vfs_write", (no++ * 0x40));
     dlib_add_symbol(proc, lib, "pci_search", (no++ * 0x40));
+    dlib_add_symbol(proc, lib, "mtx_init", (no++ * 0x40));
+    dlib_add_symbol(proc, lib, "mtx_lock", (no++ * 0x40));
+    dlib_add_symbol(proc, lib, "mtx_unlock", (no++ * 0x40));
+    dlib_add_symbol(proc, lib, "sleep_timer", (no++ * 0x40));
     return 0;
 }
 

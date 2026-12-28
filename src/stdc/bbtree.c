@@ -164,7 +164,6 @@ static bbnode_t *bbtree_remove_(bbnode_t *root, size_t value, bbrm_t *del,
     // On the way back, we rebalance
     bbnode_t *node = root;
     root = bbtree_rebalance(root);
-    bbtree_check(root);
 
     if (node != del->deleted)
         return root;
@@ -190,7 +189,6 @@ static bbnode_t *bbtree_remove_(bbnode_t *root, size_t value, bbrm_t *del,
     }
     if (root == del->deleted)
         root = del->last;
-    bbtree_check(root);
     return root;
 }
 

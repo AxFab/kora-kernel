@@ -20,6 +20,7 @@
 #include "ata.h"
 #include <kernel/irq.h>
 #include <kernel/mods.h>
+#include <kernel/tasks.h>
 #include <kernel/bus/pci.h>
 #include <string.h>
 #include <kernel/errno.h>
@@ -59,52 +60,78 @@ static const char *ata_error_string(uint8_t err)
     return ata_errors[bits];
 }
 
-void ata_wait(ata_drive_t *drive);
-int ata_poll(ata_drive_t *drive, bool check);
-void ata_soft_reset(ata_drive_t *drive);
-void ata_probe();
+/* Number of times we read the status before giving up, each takes at least 1us */
+#define ATA_TIMEOUT 10000000
 
+static mtx_t ata_channels[2];
+
+void ata_lock(ata_drive_t *drive)
+{
+    mtx_lock(&ata_channels[drive->id / 2]);
+}
+
+void ata_unlock(ata_drive_t *drive)
+{
+    mtx_unlock(&ata_channels[drive->id / 2]);
+}
+
+/* Give 400ns to the drive, reading there has no effect on the interrupts */
 void ata_wait(ata_drive_t *drive)
 {
     for (int i = 0; i < 4; ++i)
-        inb(drive->base + ATA_REG_ALTSTATUS);
+        inb(drive->ctrl);
+}
+
+int ata_busy(ata_drive_t *drive)
+{
+    ata_wait(drive);
+    for (int i = 0; i < ATA_TIMEOUT; ++i) {
+        if ((inb(drive->base + ATA_REG_STATUS) & ATA_STATUS_BSY) == 0)
+            return 0;
+    }
+    kprintf(-1, "ata: drive %s doesn't answer\n", drive->name);
+    return -1;
+}
+
+int ata_complete(ata_drive_t *drive)
+{
+    if (ata_busy(drive) != 0)
+        return -1;
+
+    uint8_t state = inb(drive->base + ATA_REG_STATUS);
+    if ((state & (ATA_STATUS_ERR | ATA_STATUS_DF)) == 0)
+        return 0;
+
+    uint8_t err = inb(drive->base + ATA_REG_ERROR);
+    kprintf(-1, "ata: drive %s: %d:%s\n", state & ATA_STATUS_ERR ? "error" : "fault", err, ata_error_string(err));
+    return -1;
 }
 
 int ata_poll(ata_drive_t *drive, bool check)
 {
-    // Delay 400 nanosecond for BSY to be set
-    ata_wait(drive);
-
-    // Wait for BSY to be cleared:
-    while (inb(drive->base + ATA_REG_STATUS) & ATA_STATUS_BSY);
-
     if (!check)
-        return 0;
+        return ata_busy(drive);
 
-    uint8_t state = inb(drive->base + ATA_REG_STATUS);
-    if (state & ATA_STATUS_ERR) {
-        ata_wait(drive);
-        uint8_t err = inb(drive->base + ATA_REG_ERROR);
-        kprintf(-1, "ata: drive error: %d:%s\n", err, ata_error_string(err));
-        return -err;
-    } else if (state & ATA_STATUS_DF) {
-        ata_wait(drive);
-        uint8_t err = inb(drive->base + ATA_REG_ERROR);
-        kprintf(-1, "ata: drive fault: %d:%s\n", err, ata_error_string(err));
-        return -err;
-    } else if (!(state & ATA_STATUS_DRQ)) {
+    if (ata_complete(drive) != 0)
+        return -1;
+
+    if ((inb(drive->base + ATA_REG_STATUS) & ATA_STATUS_DRQ) == 0) {
         kprintf(-1, "ata: drive error: DRQ not set\n");
         return -1;
     }
-
     return 0;
 }
 
+/* Reset both drives of the channel */
 void ata_soft_reset(ata_drive_t *drive)
 {
     outb(drive->ctrl, ATA_CMD_RESET);
-    ata_wait(drive);
+    for (int i = 0; i < 10; ++i)
+        ata_wait(drive);
     outb(drive->ctrl, 0);
+    // The status means nothing during the 2ms after a reset
+    sleep_timer(MSEC_TO_USEC(2));
+    ata_busy(drive);
 }
 
 // static void ata_select_drive(ata_drive_t *drive)
@@ -129,10 +156,12 @@ extern ino_ops_t ata_ops_patapi;
 
 static void ata_detect_drive(ata_drive_t *drive)
 {
-    if (!drive->slave) {
+    // Without any drive on this channel, the ports aren't driven
+    if (inb(drive->base + ATA_REG_STATUS) == 0xff)
+        return;
+
+    if (!drive->slave)
         ata_soft_reset(drive);
-        ata_wait(drive);
-    }
 
     outb(drive->base + ATA_REG_HDDEVSEL, drive->slave ? 0xb0 : 0xa0);
     // ata_select_drive(drive);
@@ -182,8 +211,13 @@ static void ata_detect_drive(ata_drive_t *drive)
         return;
     }
 
-    outb(drive->base + ATA_REG_COMMAND, drive->id_command);
-    ata_poll(drive, true);
+    // The answer of this first command is ready for the disks only
+    if (drive->id_command != ATA_CMD_IDENTIFY)
+        outb(drive->base + ATA_REG_COMMAND, drive->id_command);
+    if (ata_poll(drive, true) != 0) {
+        drive->mode = 0;
+        return;
+    }
 
     // Read Identification Space of the Device:
     uint8_t ptr[512];
@@ -198,11 +232,11 @@ static void ata_detect_drive(ata_drive_t *drive)
 
         if (drive->command_sets & ATA_CAP_LBA48) {
             /* 48-bit LBA */
-            uint32_t high = 0;//*(uint32_t *) (ptr + ATA_IDENT_MAX_LBA_EXT);
-            uint32_t low = *(uint32_t *) (ptr + ATA_IDENT_MAX_LBA);
+            uint32_t high = *(uint32_t *) (ptr + ATA_IDENT_MAX_LBA_EXT + 4) & 0xffff;
+            uint32_t low = *(uint32_t *) (ptr + ATA_IDENT_MAX_LBA_EXT);
             drive->max_lba = ((uint64_t) high << 32) | low;
             drive->mode = ATA_MODE_LBA48;
-        } else if (drive->command_sets & ATA_CAP_LBA) {
+        } else if (drive->capabilities & ATA_CAP_LBA) {
             /* 28-bit LBA */
             drive->max_lba = *(uint32_t *) (ptr + ATA_IDENT_MAX_LBA);
             drive->mode = ATA_MODE_LBA28;
@@ -223,7 +257,7 @@ static void ata_detect_drive(ata_drive_t *drive)
         drive->model[k + 1] = ptr[ATA_IDENT_MODEL + k];
     }
     k = 39;
-    while (drive->model[k] == ' ' || drive->model[k] == -1)
+    while (k >= 0 && (drive->model[k] == ' ' || drive->model[k] == -1))
         drive->model[k--] = '\0';
     drive->model[40] = '\0';
 
@@ -239,8 +273,9 @@ static void ata_detect_drive(ata_drive_t *drive)
     inode_t *blk = vfs_inode(drive->id, FL_BLK, NULL, drive->ops);
     blk->length = (xoff_t)drive->max_lba * drive->block;
     blk->lba = drive->id;
+    blk->mode = drive->mode == ATA_MODE_ATAPI ? 0400 : 0600;
     blk->dev->block = drive->block;
-    blk->dev->flags = FD_RDONLY;
+    blk->dev->flags = drive->mode == ATA_MODE_ATAPI ? FD_RDONLY : 0;
     blk->dev->model = strdup(drive->model);
     blk->dev->devclass = strdup(drive->class);
     blk->drv_data = drive;
@@ -262,21 +297,16 @@ void ata_probe()
     ide = pci_search(ata_match_pci_device, &i);
 
     if (ide != NULL) {
-        if (ide->bar[0].base != 0 && ide->bar[0].base != 1) {
-            drives[0].base = ide->bar[0].base;
-            drives[1].base = ide->bar[0].base;
-        }
-        if (ide->bar[1].base != 0) {
-            drives[0].ctrl = ide->bar[1].base;
-            drives[1].ctrl = ide->bar[1].base;
-        }
-        if (ide->bar[2].base != 0) {
-            drives[2].base = ide->bar[2].base;
-            drives[3].base = ide->bar[2].base;
-        }
-        if (ide->bar[3].base != 0) {
-            drives[2].ctrl = ide->bar[3].base;
-            drives[3].ctrl = ide->bar[3].base;
+        // A controller on compatibility mode uses the default ports
+        for (int i = 0; i < 2; ++i) {
+            uint32_t base = ide->bar[i * 2].base & ~3U;
+            uint32_t ctrl = ide->bar[i * 2 + 1].base & ~3U;
+            if (base == 0 || ctrl == 0)
+                continue;
+            drives[i * 2].base = base;
+            drives[i * 2 + 1].base = base;
+            drives[i * 2].ctrl = ctrl + 2;
+            drives[i * 2 + 1].ctrl = ctrl + 2;
         }
     }
 
@@ -294,6 +324,8 @@ void ata_irq_handler(void *data)
 
 void ata_setup()
 {
+    mtx_init(&ata_channels[0], mtx_plain);
+    mtx_init(&ata_channels[1], mtx_plain);
     irq_register(14, ata_irq_handler, (void*)0);
     irq_register(15, ata_irq_handler, (void*)1);
     ata_probe();

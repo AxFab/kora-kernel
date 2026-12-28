@@ -39,7 +39,7 @@ kora-kernel/
 │   └── aarch64/       # STUB — make.mk + include/bits/atomic.h (macOS/arm64 host builds)
 ├── drivers/
 │   ├── fs/
-│   │   ├── ext2/      # ext2 read/write (mostly complete, known issues)
+│   │   ├── ext2/      # ext2 read/write (checked with e2fsck)
 │   │   ├── isofs/     # ISO 9660 read-only
 │   │   └── vfat/      # FAT12/16/32 (partial write support)
 │   ├── misc/vbox/     # VirtualBox guest additions
@@ -125,6 +125,7 @@ make                   # Build the kernel (freestanding, requires cross-compiler
 make check             # Build and run all hosted unit tests (scripts/check.sh)
 make check TESTS="fs_ext2 net_ip0"  # Only some scenarios
 scripts/test-user.sh   # Run programs on the kernel, under QEMU (needs Docker)
+scripts/test-disk.sh   # Check ata and ext2 on the kernel, under QEMU (needs Docker and e2fsprogs)
 make coverage          # Run tests and generate lcov coverage report
 
 make cli-vfs           # Build the VFS test harness
@@ -415,6 +416,14 @@ from `resx/tests/`, and the tar and ISO images are generated.
 call: add a line there for each new one.  The `leak:` tests repeat an action and compare the free pages,
 heap, kernel mappings, inode references and tasks, read with
 `sys_ginfo(SNFO_RESOURCES)`; nothing must remain.
+
+`scripts/test-disk.sh` checks the ata and ext2 drivers on the kernel, with the
+module of `tests/disk/` and disk images created for the test.
+
+The images written by `fs_ext2` and `fs_ext2img` are checked with `e2fsck`;
+`fs_ext2img` is skipped without e2fsprogs (`brew install e2fsprogs` on macOS).
+`cli-vfs` drops the unused inodes between the commands, `CACHE ON` keeps them
+as the kernel does.
 
 Coverage: `scripts/coverage.sh` uses `lcov` / `genhtml`.
 

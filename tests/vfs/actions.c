@@ -575,6 +575,13 @@ int do_clear_cache(vfs_ctx_t *ctx, size_t *param)
     return 0;
 }
 
+/* Keep the file nodes between the commands, to check the cache of the VFS */
+int do_cache(vfs_ctx_t *ctx, size_t *param)
+{
+    ctx->auto_scavenge = strcmp((char *)param[0], "ON") != 0;
+    return 0;
+}
+
 int do_mount(vfs_ctx_t *ctx, size_t *param)
 {
     if (ctx->auto_scavenge)

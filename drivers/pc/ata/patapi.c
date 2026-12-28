@@ -2,14 +2,12 @@
 #include <kernel/arch.h>
 #include <kernel/errno.h>
 
-splock_t patapi_lock = INIT_SPLOCK;
-
 #define __swap16(s) ((uint16_t)((((s) & 0xFF00) >> 8) | (((s) & 0xFF) << 8)))
 #define __swap32(l) ((uint32_t)((((l) & 0xFF000000) >> 24) | (((l) & 0xFF0000) >> 8) | (((l) & 0xFF00) << 8) | (((l) & 0xFF) << 24)))
 
 static int ata_scsi_packet(ata_drive_t *drive, int command, char* buf, int size)
 {
-    outb(drive->base + ATA_REG_CONTROL, 0x0);
+    outb(drive->ctrl, 0x0);
 
     // Setup SCSI Packet:
     uint8_t packet[12];
@@ -47,7 +45,7 @@ static int ata_scsi_packet(ata_drive_t *drive, int command, char* buf, int size)
 
 static int ata_prepare_patapi_pio(ata_drive_t *drive, size_t lba, int count, int words, int cmd)
 {
-    outb(drive->base + ATA_REG_CONTROL, 0x0);
+    outb(drive->ctrl, 0x0);
 
     // Setup SCSI Packet:
     uint8_t packet[12];
@@ -104,10 +102,10 @@ int ata_read_patapi_pio(inode_t *ino, char *buf, size_t length, xoff_t offset, i
     size_t lba = offset / ino->dev->block;
     int count = length / ino->dev->block;
 
-    splock_lock(&patapi_lock);
+    ata_lock(drive);
     int err = ata_prepare_patapi_pio(drive, lba, count, words, ATAPI_CMD_READ);
     if (err) {
-        splock_unlock(&patapi_lock);
+        ata_unlock(drive);
         return EIO;
     }
 
@@ -115,7 +113,7 @@ int ata_read_patapi_pio(inode_t *ino, char *buf, size_t length, xoff_t offset, i
     for (int i = 0; i < count; i++) {
         err = ata_poll(drive, true); // Or wait for an IRQ.
         if (err != 0) {
-            // splock
+            ata_unlock(drive);
             return EIO;
         }
 
@@ -123,7 +121,7 @@ int ata_read_patapi_pio(inode_t *ino, char *buf, size_t length, xoff_t offset, i
     }
 
     ata_poll(drive, false); // Or wait for an IRQ.
-    splock_unlock(&patapi_lock);
+    ata_unlock(drive);
     return 0;
 }
 

@@ -31,9 +31,10 @@ RESTART
 
 # ---------------------------------------------------------------------------
 
-IMG_RM hdd.img # Format should be enough
-IMG_CREATE hdd.img 24M
-IMG_OPEN hdd.img hdd
+# Both images are checked with e2fsck at the end, see scripts/check.sh
+IMG_RM hdd2.img
+IMG_CREATE hdd2.img 24M
+IMG_OPEN hdd2.img hdd
 FORMAT ext2 /hdd
 MOUNT /hdd ext2 /mnt/ldk
 CHROOT /mnt/ldk
@@ -43,12 +44,13 @@ INCLUDE fs_persist_wr.sh # Create large files hierarchy
 RESTART
 
 # ---------------------------------------------------------------------------
-IMG_OPEN hdd.img hdd
+IMG_OPEN hdd2.img hdd
 MOUNT /hdd ext2 /mnt/ldk
 CHROOT /mnt/ldk
 MOUNT - devfs /dev
 
-# INCLUDE fs_persist_rd.sh
+INCLUDE fs_persist_rd2.sh
+RESTART
 
 # ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------

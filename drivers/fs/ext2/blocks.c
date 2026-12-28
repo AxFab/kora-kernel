@@ -20,253 +20,182 @@
 #include "ext2.h"
 #include <kernel/errno.h>
 
-static inline int math_power(int val, int exp)
+/* Number of blocks of a group, the last one can be shorter */
+static uint32_t ext2_blocks_on_group(ext2_volume_t *vol, unsigned group)
 {
-	int res = val;
-	--exp;
-	while (exp-- > 0)
-		res *= val;
-	return res;
+    uint32_t start = vol->sb->first_data_block + group * vol->sb->blocks_per_group;
+    return MIN(vol->sb->blocks_per_group, vol->sb->blocks_count - start);
 }
 
-uint32_t ext2_alloc_block(ext2_volume_t *vol)
+/* Take a free block of the device, and fill it with zeros */
+static uint32_t ext2_alloc_block(ext2_volume_t *vol, ext2_ino_t *en)
 {
-	unsigned i, j, k;
+    for (unsigned n = 0; n < vol->groupCount; ++n) {
+        unsigned group = (vol->last_group + n) % vol->groupCount;
+        ext2_grp_t *grp = ext2_group(vol, group);
+        if (grp->free_blocks_count == 0)
+            continue;
 
-	for (i = 0; i < vol->groupCount; ++i) {
-		if (vol->grp[i].free_blocks_count != 0)
-			break;
-	}
+        uint8_t *bitmap = ext2_map(vol, grp->block_bitmap, true);
+        if (bitmap == NULL)
+            return 0;
 
-	if (i >= vol->groupCount)
-		return 0;
+        uint32_t count = ext2_blocks_on_group(vol, group);
+        uint32_t bit = 0;
+        while (bit < count && bitmap[bit / 8] == 0xff)
+            bit += 8;
+        while (bit < count && (bitmap[bit / 8] & (1 << (bit % 8))))
+            bit++;
+        if (bit >= count) {
+            // The counter of this group was wrong
+            ext2_unmap(vol, bitmap);
+            continue;
+        }
 
-	struct bkmap bm;
-	uint8_t *bitmap = bkmap(&bm, vol->grp[i].block_bitmap, vol->blocksize, 0, vol->blkdev, VM_WR);
+        uint32_t block = vol->sb->first_data_block + group * vol->sb->blocks_per_group + bit;
+        char *data = ext2_map(vol, block, true);
+        if (data == NULL) {
+            ext2_unmap(vol, bitmap);
+            return 0;
+        }
+        memset(data, 0, vol->blocksize);
+        ext2_unmap(vol, data);
 
-	for (j = 0; j < vol->blocksize; ++j) {
-		if (bitmap[j] == 0xff)
-			continue;
-		k = 0;
-		while (bitmap[j] & (1 << k))
-			k++;
-		bitmap[j] |= (1 << k);
-		vol->grp[i].free_blocks_count--;
-		bkunmap(&bm);
-		return i * vol->sb->blocks_per_group + j * 8 + k;
-	}
-	bkunmap(&bm);
-	errno = ENOSPC;
-	return 0;
+        bitmap[bit / 8] |= 1 << (bit % 8);
+        ext2_unmap(vol, bitmap);
+        grp->free_blocks_count--;
+        vol->sb->free_blocks_count--;
+        ext2_group_dirty(vol, group);
+        vol->last_group = group;
+        en->blocks += vol->blocksize / 512;
+        return block;
+    }
+
+    errno = ENOSPC;
+    return 0;
 }
 
-int ext2_release_block(ext2_volume_t *vol, uint32_t block)
+void ext2_release_block(ext2_volume_t *vol, ext2_ino_t *en, uint32_t block)
 {
-	unsigned i = block / vol->sb->blocks_per_group;
-	unsigned j = (block - i * vol->sb->blocks_per_group) / 8;
-	unsigned k = block % 8;
-	assert(block == i * vol->sb->blocks_per_group + j * 8 + k);
+    if (block <= vol->sb->first_data_block || block >= vol->sb->blocks_count) {
+        kprintf(KL_ERR, "ext2] Can't release the invalid block %u\n", block);
+        return;
+    }
 
-	if (i >= vol->groupCount || j >= vol->blocksize)
-		return -1;
+    unsigned group = (block - vol->sb->first_data_block) / vol->sb->blocks_per_group;
+    unsigned bit = (block - vol->sb->first_data_block) % vol->sb->blocks_per_group;
+    ext2_grp_t *grp = ext2_group(vol, group);
+    uint8_t *bitmap = ext2_map(vol, grp->block_bitmap, true);
+    if (bitmap == NULL)
+        return; // The block is lost until the volume is repaired
 
-	struct bkmap bm;
-	uint8_t *bitmap = bkmap(&bm, vol->grp[i].block_bitmap, vol->blocksize, 0, vol->blkdev, VM_WR);
-	bitmap[j] &= ~(1 << k);
-	vol->grp[i].free_blocks_count++;
-	bkunmap(&bm);
-	return 0;
+    if (bitmap[bit / 8] & (1 << (bit % 8))) {
+        bitmap[bit / 8] &= ~(1 << (bit % 8));
+        grp->free_blocks_count++;
+        vol->sb->free_blocks_count++;
+        ext2_group_dirty(vol, group);
+    } else
+        kprintf(KL_ERR, "ext2] The block %u was already free\n", block);
+    ext2_unmap(vol, bitmap);
+    en->blocks -= MIN(en->blocks, vol->blocksize / 512);
 }
 
-static uint32_t ext2_get_block_direct(ext2_volume_t *vol, uint32_t block, uint32_t no, bool alloc)
+/* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
+
+int ext2_get_block(ext2_volume_t *vol, ext2_ino_t *en, uint32_t blk, bool alloc, uint32_t *blkno)
 {
-	if (block == 0)
-		return 0;
-	struct bkmap km;
-	uint32_t *ptr = bkmap(&km, block, vol->blocksize, 0, vol->blkdev, alloc ? VM_RW : VM_RD);
-	if (ptr == NULL) {
-		errno = EIO;
-		return 0;
-	}
-	uint32_t lba = ptr[no];
-	if (lba == 0 && alloc)
-		lba = ptr[no] = ext2_alloc_block(vol);
-	bkunmap(&km);
-	return lba;
+    // Look for the number of indirections, and the first block of this level
+    uint32_t per_block = vol->blocksize / sizeof(uint32_t);
+    uint32_t span = 1;
+    int depth = 0;
+    *blkno = 0;
+    if (blk >= EXT2_NDIR_BLOCKS) {
+        blk -= EXT2_NDIR_BLOCKS;
+        for (depth = 1; depth <= 3; ++depth) {
+            if (blk / span < per_block)
+                break;
+            blk -= span * per_block;
+            span *= per_block;
+        }
+        if (depth > 3) {
+            errno = EFBIG;
+            return -1;
+        }
+    }
+
+    // Go through the indirect blocks
+    uint32_t *table = NULL;
+    uint32_t *slot = depth == 0 ? &en->block[blk] : &en->block[EXT2_NDIR_BLOCKS + depth - 1];
+    for (;; --depth) {
+        uint32_t no = *slot;
+        if (no == 0 && alloc) {
+            no = ext2_alloc_block(vol, en);
+            if (no != 0)
+                *slot = no;
+        }
+        if (table != NULL)
+            ext2_unmap(vol, table);
+        if (no == 0)
+            return alloc ? -1 : 0;
+        if (depth == 0) {
+            *blkno = no;
+            return 0;
+        }
+
+        table = ext2_map(vol, no, alloc);
+        if (table == NULL)
+            return -1;
+        slot = &table[blk / span];
+        blk %= span;
+        span /= per_block;
+    }
 }
 
-static uint32_t ext2_get_block_indirect(ext2_volume_t *vol, uint32_t block, uint32_t blkr, uint32_t no, int depth, bool alloc)
+/* Release a block and all those reached from it, except the `count` first blocks
+ * of the file. `first` is the position of this block on the file. */
+static int ext2_shrink_slot(ext2_volume_t *vol, ext2_ino_t *en, uint32_t *slot, uint64_t first, int depth, uint32_t count)
 {
-	if (block == 0)
-		return 0;
-	struct bkmap km;
-	unsigned ip = no / blkr;
-	unsigned ix = no % blkr;
-	uint32_t *ptr = bkmap(&km, block, vol->blocksize, 0, vol->blkdev, alloc ? VM_RW : VM_RD);
-	if (ptr == NULL) {
-		errno = EIO;
-		return 0;
-	}
-	uint32_t lba;
-	uint32_t blkno = ptr[ip];
-	if (blkno == 0 && alloc)
-		blkno = ptr[ip] = ext2_alloc_block(vol);
+    uint32_t per_block = vol->blocksize / sizeof(uint32_t);
+    uint64_t span = 1;
+    for (int i = 0; i < depth; ++i)
+        span *= per_block;
+    if (*slot == 0 || first + span <= count)
+        return 0;
 
-	if (depth == 0)
-		lba = ext2_get_block_direct(vol, blkno, ix, alloc);
-	else
-		lba = ext2_get_block_indirect(vol, blkno, ix, blkr, depth - 1, alloc);
-	bkunmap(&km);
-	return lba;
+    if (depth > 0) {
+        uint32_t *table = ext2_map(vol, *slot, true);
+        if (table == NULL)
+            return -1;
+        int ret = 0;
+        span /= per_block;
+        for (uint32_t i = 0; i < per_block; ++i) {
+            if (ext2_shrink_slot(vol, en, &table[i], first + i * span, depth - 1, count) != 0)
+                ret = -1;
+        }
+        ext2_unmap(vol, table);
+        if (ret != 0)
+            return -1;
+    }
+
+    if (first >= count) {
+        ext2_release_block(vol, en, *slot);
+        *slot = 0;
+    }
+    return 0;
 }
 
-uint32_t ext2_get_block(ext2_volume_t *vol, ext2_ino_t *dir, uint32_t blk, bool alloc)
+int ext2_shrink_blocks(ext2_volume_t *vol, ext2_ino_t *en, uint32_t count)
 {
-	uint32_t blkno;
-	if (blk < 12) {
-		blkno = dir->block[blk];
-		if (alloc && blkno == 0)
-			blkno = dir->block[blk] = ext2_alloc_block(vol);
-		return blkno;
-	}
-
-	size_t blkr = vol->blocksize / sizeof(uint32_t);
-	if (blk < 12 + blkr) {
-		blkno = dir->block[12];
-		if (alloc && blkno == 0)
-			blkno = dir->block[12] = ext2_alloc_block(vol);
-		return ext2_get_block_direct(vol, blkno, blk - 12, alloc);
-	}
-
-	blk -= 12 + blkr;
-	if (blk < blkr * blkr) {
-		blkno = dir->block[13];
-		if (alloc && blkno == 0)
-			blkno = dir->block[13] = ext2_alloc_block(vol);
-		return ext2_get_block_indirect(vol, dir->block[13], blkr, blk, 0, alloc);
-	}
-
-	blk -= blkr * blkr;
-	if (blk < blkr * blkr * blkr) {
-		blkno = dir->block[14];
-		if (alloc && blkno)
-			blkno = dir->block[14] = ext2_alloc_block(vol);
-		return ext2_get_block_indirect(vol, dir->block[14], blkr, blk, 1, alloc);
-	}
-
-	return 0;
-}
-
-
-void ext2_truncate_direct(ext2_volume_t *vol, uint32_t *table, int len, int bcount, int offset)
-{
-	for (int i = 0; i < len; ++i) {
-		if (table[i] == 0 && i + offset < bcount) {
-			/* Need a new block */
-			table[i] = ext2_alloc_block(vol);
-			/* Map and reset to zero */
-			struct bkmap bk;
-			char *ptr = bkmap(&bk, table[i], vol->blocksize, 0, vol->blkdev, VM_RW);
-			memset(ptr, 0, vol->blocksize);
-			bkunmap(&bk);
-		} else if (table[i] != 0 && i + offset >= bcount) {
-			/* Need to release block */
-			ext2_release_block(vol, table[i]);
-			table[i] = 0;
-		}
-	}
-}
-
-uint32_t ext2_truncate_indirect(ext2_volume_t *vol, uint32_t block, int bcount, int offset, int depth)
-{
-	depth--;
-	/* indirect block number */
-	if (block == 0 && offset < bcount) {
-		block = ext2_alloc_block(vol);
-		struct bkmap bk;
-		uint32_t *table = bkmap(&bk, block, vol->blocksize, 0, vol->blkdev, VM_RW);
-		memset(table, 0, vol->blocksize);
-		bkunmap(&bk);
-	}
-	if (block != 0) {
-		struct bkmap bk;
-		uint32_t *table = bkmap(&bk, block, vol->blocksize, 0, vol->blkdev, VM_RW);
-		if (depth == 0)
-			ext2_truncate_direct(vol, table, vol->blocksize / 4, bcount, offset);
-		else {
-			int subCount = math_power(vol->blocksize / 4, depth);
-			for (int i = 0, n = vol->blocksize / 4; i < n; ++i)
-				table[i] = ext2_truncate_indirect(vol, table[i], bcount, offset + i * subCount, depth);
-		}
-		bkunmap(&bk);
-	}
-	if (block != 0 && offset >= bcount) {
-		ext2_release_block(vol, block);
-		block = 0;
-	}
-	return block;
-}
-
-
-static int ext2_free_blocks_direct(ext2_volume_t *vol, uint32_t block, size_t blkr)
-{
-	int ret = 0;
-	struct bkmap km;
-	uint32_t *ptr = bkmap(&km, block, vol->blocksize, 0, vol->blkdev, VM_RD);
-	if (ptr == NULL)
-		ret = -1;
-	else {
-		for (unsigned i = 0; i < blkr; ++i) {
-			if (ptr[i] != 0)
-				ret |= ext2_release_block(vol, ptr[i]);
-			// ptr[i] = 0;
-		}
-	}
-	ret |= ext2_release_block(vol, block);
-	bkunmap(&km);
-	return ret;
-}
-
-static int ext2_free_blocks_indirect(ext2_volume_t *vol, uint32_t block, size_t blkr, int depth)
-{
-	int ret = 0;
-	struct bkmap km;
-	uint32_t *ptr = bkmap(&km, block, vol->blocksize, 0, vol->blkdev, VM_RD);
-	if (ptr == NULL)
-		ret = -1;
-	else {
-		for (unsigned i = 0; i < blkr; ++i) {
-			if (ptr[i] == 0)
-				continue;
-			if (depth == 0)
-				ret |= ext2_free_blocks_direct(vol, ptr[i], blkr);
-			else
-				ret |= ext2_free_blocks_indirect(vol, ptr[i], blkr, depth - 1);
-			// ptr[i] = 0;
-		}
-	}
-	ret |= ext2_release_block(vol, block);
-	bkunmap(&km);
-	return ret;
-}
-
-int ext2_free_blocks(ext2_volume_t *vol, uint32_t *blocks)
-{
-	int ret = 0;
-	for (unsigned i = 0; i < 12; ++i) {
-		if (blocks[i] != 0)
-			ret |= ext2_release_block(vol, blocks[i]);
-	}
-
-	size_t blkr = vol->blocksize / sizeof(uint32_t);
-
-	if (blocks[12] != 0)
-		ret |= ext2_free_blocks_direct(vol, blocks[12], blkr);
-
-	if (blocks[13] != 0)
-		ret |= ext2_free_blocks_indirect(vol, blocks[13], blkr, 0);
-
-	if (blocks[14] != 0)
-		ret |= ext2_free_blocks_indirect(vol, blocks[14], blkr, 1);
-	return ret;
+    int ret = 0;
+    uint64_t per_block = vol->blocksize / sizeof(uint32_t);
+    uint64_t first = EXT2_NDIR_BLOCKS;
+    uint64_t span = per_block;
+    for (int i = 0; i < EXT2_NDIR_BLOCKS; ++i)
+        ret |= ext2_shrink_slot(vol, en, &en->block[i], i, 0, count);
+    for (int i = 0; i < 3; ++i) {
+        ret |= ext2_shrink_slot(vol, en, &en->block[EXT2_NDIR_BLOCKS + i], first, i + 1, count);
+        first += span;
+        span *= per_block;
+    }
+    return ret;
 }

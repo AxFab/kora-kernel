@@ -68,6 +68,94 @@ LINKS Blaz 2
 RMDIR Blaz
 
 # ---------------------------------------------------------------------------
+# rename changes the directory of a file, the content of a directory follows it
+CACHE ON
+MKDIR Kah
+MKDIR Kah/Zig
+MKDIR Kah/Zig/Sto
+CREATE Kah/Zig/Sto/Blaz
+MKDIR Dru
+LINKS Kah 3
+LINKS Dru 2
+RENAME Kah/Zig Dru/Goz
+LINKS Kah 2
+LINKS Dru 3
+STAT Dru/Goz/Sto/Blaz REG
+STAT Dru/Goz/../../Kah DIR
+ERROR ENOENT
+STAT Kah/Zig/Sto/Blaz
+ERROR ON
+MKDIR Kah/Zig
+ERROR ENOENT
+STAT Kah/Zig/Sto
+ERROR ON
+
+# The working directory can be moved
+CD Dru/Goz/Sto
+RENAME ../../../Dru ../../../Lrz
+STAT Blaz REG
+CREATE Poo
+CD ../../..
+STAT Lrz/Goz/Sto/Poo REG
+UNLINK Lrz/Goz/Sto/Poo
+
+# ---------------------------------------------------------------------------
+# rename replaces an existing file
+CREATE Kah/Tbz
+CREATE Lrz/Gnee
+LINK Lrz/Gnee Lrz/Bnz
+RENAME Kah/Tbz Lrz/Gnee
+LINKS Lrz/Bnz 1
+ERROR ENOENT
+STAT Kah/Tbz
+ERROR ON
+UNLINK Lrz/Gnee
+
+# rename does nothing if both names are links to the same file
+LINK Lrz/Bnz Kah/Tbz
+RENAME Kah/Tbz Lrz/Bnz
+LINKS Kah/Tbz 2
+UNLINK Kah/Tbz
+
+# rename a symlink, not its target
+SYMLINK Lrz/Bnz Tbz
+RENAME Tbz Glap
+LSTAT Glap LNK
+STAT Glap REG
+LINKS Lrz/Bnz 1
+UNLINK Glap
+
+# rename returns ENOTDIR when the 'from' argument is a directory, but 'to' is not a directory
+ERROR ENOTDIR
+RENAME Kah Lrz/Bnz
+
+# rename returns EISDIR when the 'to' argument is a directory, but 'from' is not a directory
+ERROR EISDIR
+RENAME Lrz/Bnz Kah
+
+# rename returns EINVAL when the 'from' argument is a parent directory of 'to'
+ERROR EINVAL
+RENAME Lrz Lrz/Goz/Zig
+
+# rename returns EEXIST or ENOTEMPTY if the 'to' argument is a directory and is not empty
+ERROR ENOTEMPTY
+RENAME Kah Lrz/Goz
+ERROR ON
+
+# rename replaces an empty directory
+RMDIR Kah/Zig
+RENAME Lrz/Goz Kah
+LINKS Lrz 2
+LINKS Kah 3
+STAT Kah/Sto/Blaz REG
+UNLINK Kah/Sto/Blaz
+RMDIR Kah/Sto
+RMDIR Kah
+UNLINK Lrz/Bnz
+RMDIR Lrz
+CACHE OFF
+
+# ---------------------------------------------------------------------------
 # rename returns ENAMETOOLONG if a component of either pathname exceeded {NAME_MAX} characters
 # rename returns ENOENT if a component of the 'from' path does not exist, or a path prefix of 'to' does not exist
 # rename returns EACCES when a component of either path prefix denies search permission
@@ -79,16 +167,11 @@ RMDIR Blaz
 # rename returns EACCES or EPERM if the file pointed at by the 'to' argument exists, the directory containing 'to' is marked sticky, and neither the containing directory nor 'to' are owned by the effective user ID
 # rename returns ELOOP if too many symbolic links were encountered in translating one of the pathnames
 # rename returns ENOTDIR if a component of either path prefix is not a directory
-# rename returns ENOTDIR when the 'from' argument is a directory, but 'to' is not a directory
-# rename returns EISDIR when the 'to' argument is a directory, but 'from' is not a directory
 # rename returns EXDEV if the link named by 'to' and the file named by 'from' are on different file systems
-# rename returns EINVAL when the 'from' argument is a parent directory of 'to'
 # rename returns EINVAL/EBUSY when an attempt is made to rename '.' or '..'
-# rename returns EEXIST or ENOTEMPTY if the 'to' argument is a directory and is not empty
 # write access to subdirectory is required to move it to another directory
 # rename changes file ctime
 # unsuccefull rename does not changes file ctime
 # rename succeeds when to is multiply linked
-# rename of a directory updates its .. link
 
 # ---------------------------------------------------------------------------

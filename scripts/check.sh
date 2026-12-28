@@ -30,7 +30,7 @@ DELAY=180
 
 # The scenarios to run. Others files of tests/ are parts, included by those.
 SCENARIOS="mm_start mm_elf net_ip0 net_ping0 net_udp0 tsk_main"
-SCENARIOS="$SCENARIOS fs_main fs_ext2 fs_fat12 fs_tarfs fs_isofs"
+SCENARIOS="$SCENARIOS fs_main fs_ext2 fs_ext2img fs_fat12 fs_tarfs fs_isofs"
 
 while getopts "b:o:m:t:h" opt; do
     case "$opt" in
@@ -46,6 +46,11 @@ shift $((OPTIND - 1))
 
 VALGRIND="valgrind --error-exitcode=9 --leak-check=full
     --show-leak-kinds=definite,indirect,possible --suppressions=threads.supp"
+
+# With homebrew, those tools aren't on the PATH
+for dir in /opt/homebrew/opt/e2fsprogs/sbin /usr/local/opt/e2fsprogs/sbin; do
+    [ -d "$dir" ] && PATH="$PATH:$dir"
+done
 
 # -- Data ----------------------------------------------------------------------
 # The scenarios use the files of the current directory: work on a copy, to never
@@ -89,6 +94,41 @@ make_tree() {
     find tree -type f -exec chmod 644 {} +
 }
 
+# Volumes for ext2 written by the Linux tools: large directories (with an index),
+# holes, long and short symlinks, a pipe...
+make_ext2() {
+    local i
+    make_tree
+    mkdir tree/Links tree/Many
+    chmod 444 tree/Kah/Lorem.txt
+    chmod 640 tree/Kah/Foo.blank
+    for ((i = 0; i < 300; ++i)); do
+        echo "$i" >"tree/Many/a_file_with_a_long_name_$i"
+    done
+    ln -s ../Kah/Bar.txt tree/Links/short
+    ln -s "$(printf './%.0s' $(seq 40))../Kah/Bar.txt" tree/Links/long
+    mkfifo tree/Links/pipe
+    cp lorem_sm.txt tree/Hole
+    dd if=lorem_sm.txt of=tree/Hole bs=1024 seek=2000 conv=notrunc 2>/dev/null
+    chmod 644 tree/Hole
+
+    rm -f ./*.img
+    for i in ext1k:80 ext2k:24 ext4k:24 ext4:24 extro:24; do
+        dd if=/dev/zero of="${i%:*}.img" bs=1048576 count=0 seek="${i#*:}" 2>/dev/null
+    done
+    mke2fs -q -t ext2 -b 2048 -I 256 -d tree ext2k.img \
+        && mke2fs -q -t ext2 -b 4096 -I 256 -d tree ext4k.img \
+        && mke2fs -q -t ext4 -d tree ext4.img \
+        && mke2fs -q -t ext2 -O metadata_csum -d tree extro.img || return 1
+    head -c 400000 lorem_md.txt >tree/Large
+    mke2fs -q -t ext2 -b 1024 -I 128 -d tree ext1k.img || return 1
+    # Create the index of the directories
+    for i in ext1k ext2k ext4k; do
+        e2fsck -fyD "$i.img" >/dev/null
+        [ $? -le 1 ] || return 1
+    done
+}
+
 # Fill MISSING with the reason when a scenario can't run
 prepare() {
     MISSING=
@@ -101,6 +141,12 @@ prepare() {
                 cp "$REPO_ROOT/lib/ata.ko" bootrd/
             else
                 MISSING="lib/ata.ko is missing, build the i386 kernel first"
+            fi ;;
+        fs_ext2img)
+            if ! command -v mke2fs >/dev/null || ! command -v e2fsck >/dev/null; then
+                MISSING="needs mke2fs and e2fsck, from e2fsprogs"
+            else
+                make_ext2 >ext2.log 2>&1 || MISSING="mke2fs failed, see $OUT/ext2.log"
             fi ;;
         fs_main | fs_tarfs)
             make_tree
@@ -143,6 +189,16 @@ show() {
     sed -e "s/$(printf '\033')\[[0-9;]*m//g" -e 's/^/         /'
 }
 
+# Check the volumes that the scenario has written, if the tool is available
+check_images() {
+    local img
+    case "$1" in fs_ext2*) ;; *) return 0 ;; esac
+    command -v e2fsck >/dev/null || return 0
+    for img in ./*.img; do
+        e2fsck -fn "$img" >>"$1.log" 2>&1 || return 1
+    done
+}
+
 FAILS=0
 for name in $SCENARIOS; do
     name="$(basename "$name" .sh)"
@@ -169,6 +225,12 @@ for name in $SCENARIOS; do
     fi
     ret=$?
 
+    if [ $ret -eq 0 ] && ! check_images "$name"; then
+        FAILS=$((FAILS + 1))
+        echo "[FAIL] $name: e2fsck found errors on the volume"
+        tail -n 6 "$name.log" | show
+        continue
+    fi
     if [ $ret -eq 0 ]; then
         echo "[ OK ] $name ($((SECONDS - start))s)"
         continue

@@ -128,6 +128,8 @@ int ext2_format(inode_t* dev, const char* options)
         uint32_t overhead = (ext2_has_super(ngroup - 1) ? (1 + grp_desc_blocks) : 0) + 2 + inode_table_blocks; // TODO -- explain !
         uint32_t remainder = (nbr_blocks - dc) % blocks_per_group;
         if (remainder && (remainder < overhead + 50)) {
+            if (ngroup == 1)
+                return -1; // The device is too small
             nbr_blocks -= remainder;
             continue;
         }
@@ -194,33 +196,40 @@ int ext2_format(inode_t* dev, const char* options)
         sb->uuid[i] = rand8();
 
 
-    uint32_t grp_full_size = grp_desc_blocks * block_size;
-    ext2_grp_t* gd = kalloc(grp_full_size);
+    // Group descriptors, one allocation for each block
+    if (grp_desc_blocks > PAGE_SIZE / sizeof(void*)) {
+        kfree(sb);
+        return -1;
+    }
+    ext2_grp_t** gd = kalloc(PAGE_SIZE);
+    for (i = 0; i < grp_desc_blocks; ++i)
+        gd[i] = kalloc(block_size);
+#define GROUP(i)  gd[(i) / grp_desc_per_block][(i) % grp_desc_per_block]
     uint32_t free_blocks_count = 0;
-    for (i = 0, pos = dc, n = nbr_blocks; i < ngroup; ++i, pos += blocks_per_group, n -= blocks_per_group) {
+    for (i = 0, pos = dc, n = nbr_blocks - dc; i < ngroup; ++i, pos += blocks_per_group, n -= blocks_per_group) {
 
         uint32_t overhead = pos + (ext2_has_super(i) ? (1 + grp_desc_blocks) : 0);
         uint32_t free_blocks, free_inodes;
-        gd[i].block_bitmap = overhead + 0;
-        gd[i].inode_bitmap = overhead + 1;
-        gd[i].inode_table = overhead + 2;
+        GROUP(i).block_bitmap = overhead + 0;
+        GROUP(i).inode_bitmap = overhead + 1;
+        GROUP(i).inode_table = overhead + 2;
         kprintf(-1, "Group %d :: %d block bitmap, %d inodes bitmap, %d inodes tables, %d data blocks\n", i, overhead, overhead + 1, overhead + 2, sb->blocks_per_group - 3);
         overhead = overhead - pos + 2 + inode_table_blocks;
         free_inodes = inodes_per_group;
         if (i == 0) {
             overhead += 1 + lost_and_found_block;
-            gd[i].used_dirs_count = 2;
-            // gd[i].free_inodes_count -= EXT2_GOOD_OLD_FIRST_INO;
+            GROUP(i).used_dirs_count = 2;
+            // GROUP(i).free_inodes_count -= EXT2_GOOD_OLD_FIRST_INO;
             free_inodes -= EXT2_GOOD_OLD_FIRST_INO;
         }
         free_blocks = (n < blocks_per_group ? n : blocks_per_group) - overhead;
-        gd[i].free_inodes_count = free_inodes;
-        gd[i].free_blocks_count = free_blocks;
+        GROUP(i).free_inodes_count = free_inodes;
+        GROUP(i).free_blocks_count = free_blocks;
 
         // Blocks bitmap
-        ext2_format_allocate_grp(dev, gd[i].block_bitmap, block_size, overhead, blocks_per_group - free_blocks - overhead);
+        ext2_format_allocate_grp(dev, GROUP(i).block_bitmap, block_size, overhead, blocks_per_group - free_blocks - overhead);
         // Inodes bitmap
-        ext2_format_allocate_grp(dev, gd[i].inode_bitmap, block_size, inodes_per_group - free_inodes, blocks_per_group - inodes_per_group);
+        ext2_format_allocate_grp(dev, GROUP(i).inode_bitmap, block_size, inodes_per_group - free_inodes, blocks_per_group - inodes_per_group);
 
         free_blocks_count += free_blocks;
     }
@@ -235,12 +244,16 @@ int ext2_format(inode_t* dev, const char* options)
         if (!ext2_has_super(i))
             continue;
         ptr = bkmap(&bm, pos, block_size, 0, dev, VM_WR);
-        memcpy(ptr, sb, 1024);
+        sb->block_group_nr = i;
+        // The super block is always 1 Kb after the start of the device
+        memcpy(&ptr[pos == 0 ? 1024 : 0], sb, 1024);
         bkunmap(&bm);
 
-        ptr = bkmap(&bm, pos + 1, block_size, grp_full_size, dev, VM_WR);
-        memcpy(ptr, gd, grp_full_size);
-        bkunmap(&bm);
+        for (n = 0; n < grp_desc_blocks; ++n) {
+            ptr = bkmap(&bm, pos + 1 + n, block_size, 0, dev, VM_WR);
+            memcpy(ptr, gd[n], block_size);
+            bkunmap(&bm);
+        }
     }
 
     // Boot sector
@@ -251,14 +264,14 @@ int ext2_format(inode_t* dev, const char* options)
     // Inodes tables
     for (i = 0; i < ngroup; ++i) {
         for (n = 0; n < inode_table_blocks; ++n) {
-            ptr = bkmap(&bm, gd[i].inode_table + n, block_size, 0, dev, VM_RW);
+            ptr = bkmap(&bm, GROUP(i).inode_table + n, block_size, 0, dev, VM_RW);
             memset(ptr, 0, block_size);
             bkunmap(&bm);
         }
     }
 
     // Root directory
-    ext2_ino_t* ino = kalloc(sizeof(ext2_ino_t));
+    ext2_ino_t* ino = kalloc(inode_size);
     ino->mode = EXT2_S_IFDIR | 0755;
     ino->mtime = timestamp;
     ino->atime = timestamp;
@@ -266,8 +279,8 @@ int ext2_format(inode_t* dev, const char* options)
     ino->size = block_size;
     ino->blocks = block_size / 512;
     ino->links = 3; // /.  /..  /lost+found/..
-    ino->block[0] = gd[0].inode_table + inode_table_blocks;
-    ptr = bkmap(&bm, gd[0].inode_table, block_size, 0, dev, VM_RW);
+    ino->block[0] = GROUP(0).inode_table + inode_table_blocks;
+    ptr = bkmap(&bm, GROUP(0).inode_table, block_size, 0, dev, VM_RW);
     memcpy(&ptr[(EXT2_ROOT_INO - 1) * inode_size], ino, inode_size);
     bkunmap(&bm);
 
@@ -278,7 +291,7 @@ int ext2_format(inode_t* dev, const char* options)
     n = ino->block[0] + 1;
     for (i = 0; i < lost_and_found_block; ++i)
         ino->block[i] = n + i;
-    ptr = bkmap(&bm, gd[0].inode_table, block_size, 0, dev, VM_RW);
+    ptr = bkmap(&bm, GROUP(0).inode_table, block_size, 0, dev, VM_RW);
     memcpy(&ptr[(EXT2_GOOD_OLD_FIRST_INO - 1) * inode_size], ino, inode_size);
     bkunmap(&bm);
 
@@ -287,7 +300,7 @@ int ext2_format(inode_t* dev, const char* options)
     ext2_dir_hack_t* dir = kalloc(block_size);
     dir->rec_len1 = block_size;
     for (i = 1; i < lost_and_found_block; ++i) {
-        ptr = bkmap(&bm, gd[0].inode_table + inode_table_blocks + 1 + i, block_size, 0, dev, VM_RW);
+        ptr = bkmap(&bm, GROUP(0).inode_table + inode_table_blocks + 1 + i, block_size, 0, dev, VM_RW);
         memcpy(ptr, dir, block_size);
         bkunmap(&bm);
     }
@@ -305,7 +318,7 @@ int ext2_format(inode_t* dev, const char* options)
     dir->file_type2 = EXT2_FT_DIR;
     dir->name2[0] = '.';
     dir->name2[1] = '.';
-    ptr = bkmap(&bm, gd[0].inode_table + inode_table_blocks + 1, block_size, 0, dev, VM_RW);
+    ptr = bkmap(&bm, GROUP(0).inode_table + inode_table_blocks + 1, block_size, 0, dev, VM_RW);
     memcpy(ptr, dir, block_size);
     bkunmap(&bm);
 
@@ -317,11 +330,13 @@ int ext2_format(inode_t* dev, const char* options)
     dir->name_len3 = 10;
     dir->file_type3 = EXT2_FT_DIR;
     strcpy(dir->name3, "lost+found");
-    ptr = bkmap(&bm, gd[0].inode_table + inode_table_blocks + 0, block_size, 0, dev, VM_RW);
+    ptr = bkmap(&bm, GROUP(0).inode_table + inode_table_blocks + 0, block_size, 0, dev, VM_RW);
     memcpy(ptr, dir, block_size);
     bkunmap(&bm);
 
     kfree(sb);
+    for (i = 0; i < grp_desc_blocks; ++i)
+        kfree(gd[i]);
     kfree(gd);
     kfree(ino);
     kfree(dir);

@@ -13,9 +13,12 @@ Here is a list of all ways I used to run and test some part of the kernel.
 make check                      # All scenarios of tests/*.sh, on the host
 make check TESTS="fs_ext2"      # Only one
 scripts/test-user.sh            # Programs of tests/user, on the kernel with QEMU
+scripts/test-disk.sh            # Drivers ata and ext2 with disk images, on the kernel with QEMU
 ```
 
 `make check` uses valgrind when it's available, so any memory leak is an error. The logs are on `build/check/`.
+
+The ext2 images are checked by `e2fsck`, which comes with e2fsprogs (`brew install e2fsprogs` on macOS). Without it, `fs_ext2img` is skipped.
 
 ## Run the kernel image
 

@@ -29,6 +29,7 @@
 # SUCH DAMAGE.
 # ---------------------------------------------------------------------------
 ERROR ON
+IMG_OPEN lorem_sm.txt lorem_sm
 
 # ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
@@ -185,20 +186,37 @@ RMDIR Tbz
 
 # ---------------------------------------------------------------------------
 # An open file will not be immediately freed by unlink
-# MKDIR Goz
-# CREATE Goz/Lrz 0644
-# FOPEN Fd0 Goz/Lrz WRONLY
-# UNLINK Goz/Lrz
-# ERROR ENOENT
-# STAT Goz/Lrz
-# ERROR ON
-# FLINKS Fd0 0
-# TXT Bf0 Hello
-# FWRITE Fd0 Bf0
-# FCLOSE Fd0
-# ERROR ENOENT
-# STAT Goz/Lrz
-# ERROR ON
+MKDIR Goz
+CREATE Goz/Lrz 0644
+CREATE Goz/Poo
+OPEN Goz/Lrz RDWR 0 @fd
+UNLINK Goz/Lrz
+ERROR ENOENT
+STAT Goz/Lrz
+ERROR ON
+CREATE Goz/Tbz
+READ @bf0 /dev/lorem_sm 6000
+WRITE @bf0 @fd 6000
+READ @bf1 @fd 6000
+SIZE Goz/Tbz 0
+CLOSE @fd
+RMBUF @bf0
+RMBUF @bf1
+ERROR ENOENT
+STAT Goz/Lrz
+ERROR ON
+UNLINK Goz/Tbz
+UNLINK Goz/Poo
+RMDIR Goz
+
+# A removed directory can't be used
+MKDIR Goz
+CD Goz
+RMDIR ../Goz
+ERROR ENOENT
+CREATE Lrz
+ERROR ON
+CD /
 
 
 # ---------------------------------------------------------------------------

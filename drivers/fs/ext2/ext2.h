@@ -31,6 +31,24 @@
 #define EXT2_MAX_BLOCK_SIZE 4096
 #define EXT2_GOOD_OLD_FIRST_INO 11 // first non-reserved inode for legacy ext2
 #define EXT2_NDIR_BLOCKS 12
+#define EXT2_LINK_MAX 32000
+#define EXT2_FAST_SYMLINK 60 // Shorter links are stored on the inode itself
+
+/* super_block: state */
+#define EXT2_VALID_FS 0x0001 // Unmounted cleanly
+
+/* super_block: features that this driver knows */
+#define EXT2_INCOMPAT_FILETYPE 0x0002 // The type of a file is on directories
+#define EXT2_INCOMPAT_SUPPORTED EXT2_INCOMPAT_FILETYPE
+#define EXT2_RO_COMPAT_SPARSE_SUPER 0x0001
+#define EXT2_RO_COMPAT_LARGE_FILE 0x0002 // Files over 2 Gb
+#define EXT2_RO_COMPAT_SUPPORTED (EXT2_RO_COMPAT_SPARSE_SUPER | EXT2_RO_COMPAT_LARGE_FILE)
+
+/* inode: flags */
+#define EXT2_INDEX_FL 0x1000 // Hash-indexed directory
+
+/* extended attributes */
+#define EXT2_XATTR_MAGIC 0xEA020000
 
 
 
@@ -84,16 +102,6 @@ PACK(struct ext2_sb {
     uint8_t padding[788];
 });
 
-PACK(struct ext2_disk {
-    struct ext2_sb *sb;
-    struct ext2_grp *gd;
-    size_t sb_size;
-    size_t gd_size;
-    uint32_t blocksize;
-    uint16_t groups;           /* Total number of groups */
-    char volume_name[18];      /* Volume name */
-});
-
 PACK(struct ext2_grp {
     uint32_t block_bitmap;    /* Id of the first block of the "block bitmap" */
     uint32_t inode_bitmap;    /* Id of the first block of the "inode bitmap" */
@@ -145,54 +153,60 @@ PACK(struct ext2_ino {
 typedef struct ext2_volume ext2_volume_t;
 typedef struct ext2_dir_iter ext2_dir_iter_t;
 typedef struct ext2_dir_en ext2_dir_en_t;
+typedef struct ext2_page ext2_page_t;
 
+/* An operation maps few pages: at most one per inode (4 on a rename) plus those
+ * for the directory, the bitmap and the indirect blocks. */
+#define EXT2_MAPS 16
+#define EXT2_GRP_PER_PAGE (PAGE_SIZE / sizeof(ext2_grp_t))
+
+/* Page of the device used by the current operation */
+struct ext2_page {
+    xoff_t off;
+    size_t phys;
+    char *ptr;
+    int usage;
+    unsigned age;
+    bool dirty;
+};
 
 struct ext2_volume {
     size_t blocksize;
-    ext2_sb_t *sb;
-    ext2_grp_t *grp;
+    size_t inodesize;
+    ext2_sb_t *sb;          /* Copy of the super block, written by `ext2_unlock` */
+    ext2_grp_t **grps;      /* Copy of the group descriptors, by pages */
     inode_t *blkdev;
     device_t *dev;
     unsigned groupCount;
-    size_t groupSize;
+    unsigned last_group;    /* Where the last block was found */
+    bool rdonly;
+    bool filetype;          /* Directories hold the type of the files */
+    uint16_t state;         /* State to restore once unmounted */
     atomic_int rcu;
+
+    mtx_t lock;             /* Only one operation at the time */
+    bool dirty;             /* The counters have changed */
+    unsigned dirty_first;   /* Range of modified group descriptors */
+    unsigned dirty_last;
+    unsigned age;
+    bool failed;            /* Some data were not written */
+    ext2_page_t maps[EXT2_MAPS];
 };
 
+/* Look over the entries of a directory */
 typedef struct
 {
-    xoff_t off;
-    int lba;
-    unsigned blocks;
-    struct bkmap km;
-    ext2_dir_en_t *previous;
-    ext2_dir_en_t *entry;
-    uint8_t *ptr;
+    ext2_volume_t *vol;
     ext2_ino_t *dir;
-    bool create;
-    int flags;
+    bool write;
+    xoff_t off;                 /* Offset of the next entry */
+    uint8_t *ptr;               /* The mapped block, if any */
+    ext2_dir_en_t *entry;
+    ext2_dir_en_t *previous;    /* Previous entry, if it's on the same block */
 } ext2_diterator_t;
 
-
 struct ext2_dir_iter {
-    ext2_diterator_t it;
-    struct bkmap bk;
-    ext2_ino_t *entry;
-
-    //ext2_volume_t *vol;
-    //// ext2_ino_t *entry;
-    //// uint32_t blk;
-    //int idx;
-    //// int last;
-    //// uint8_t *cur_block;
-
-    ////void *emap;
-    //struct bkmap bki;
-    //ext2_ino_t *entry;
-
-    //// size_t off;
-    //size_t lba;
-    //struct bkmap bkm;
-    //void *cmap;
+    xoff_t off;
 };
 
 
@@ -265,7 +279,9 @@ struct ext2_dir_hack {
 #define EXT2_S_IXOTH    0x0001  /* execute */
 
 
+#define EXT2_FT_REG  1
 #define EXT2_FT_DIR  2
+#define EXT2_FT_LNK  7
 
 int ext2_format(inode_t* dev, const char* options);
 
@@ -284,43 +300,62 @@ int ext2_truncate(inode_t* ino, xoff_t offset);
 // Directory operations
 /* Open a directory context for browsing files */
 ext2_dir_iter_t *ext2_opendir(inode_t *dir);
-/* Find the next inode on a directory context */
-uint32_t ext2_nextdir(inode_t *dir, char *name, ext2_dir_iter_t *it);
 /* Look for the next entry on a directoy context */
 inode_t *ext2_readdir(inode_t *dir, char *name, ext2_dir_iter_t *it);
 /* Close a directory context */
 int ext2_closedir(inode_t *dir, ext2_dir_iter_t *it);
 
+// Volume, see super.c
+/* Start an operation on the volume, fails with EROFS if it can't be written */
+int ext2_lock(ext2_volume_t *vol, bool write);
+/* Complete an operation, and write everything that has been changed */
+int ext2_unlock(ext2_volume_t *vol);
+/* Get a block of the device, it stays mapped until `ext2_unmap` */
+void *ext2_map(ext2_volume_t *vol, uint32_t blkno, bool write);
+void ext2_unmap(ext2_volume_t *vol, void *ptr);
+ext2_grp_t *ext2_group(ext2_volume_t *vol, unsigned no);
+/* Mark a group descriptor and the super block as modified */
+void ext2_group_dirty(ext2_volume_t *vol, unsigned no);
+
+inode_t *ext2_mount(inode_t *dev, const char *options);
+/* Release the volume, once the last inode is closed */
+void ext2_umount(ext2_volume_t *vol);
+
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
-// Symlink operations
+// The volume must be locked for all of those
 
+// Blocks
+/* Find the block `blk` of a file, `blkno` is zero for a hole */
+int ext2_get_block(ext2_volume_t *vol, ext2_ino_t *en, uint32_t blk, bool alloc, uint32_t *blkno);
+/* Release all the blocks of a file after the `count` first ones */
+int ext2_shrink_blocks(ext2_volume_t *vol, ext2_ino_t *en, uint32_t count);
+void ext2_release_block(ext2_volume_t *vol, ext2_ino_t *en, uint32_t block);
 
-
-// -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
-
-
-void ext2_iterator_open(ext2_volume_t *vol, ext2_ino_t *dir, ext2_diterator_t *iter, bool create, int flags);
-void ext2_iterator_close(ext2_volume_t *vol, ext2_diterator_t *iter);
-int ext2_iterator_next(ext2_volume_t *vol, ext2_diterator_t *iter);
-ext2_dir_en_t *ext_iterator_find(ext2_volume_t *vol, ext2_diterator_t *iter, const char *name);
-
-uint32_t ext2_alloc_block(ext2_volume_t *vol);
-int ext2_release_block(ext2_volume_t *vol, uint32_t block);
-uint32_t ext2_get_block(ext2_volume_t *vol, ext2_ino_t *dir, uint32_t blk, bool alloc);
-void ext2_truncate_direct(ext2_volume_t *vol, uint32_t *table, int len, int bcount, int offset);
-uint32_t ext2_truncate_indirect(ext2_volume_t *vol, uint32_t block, int bcount, int offset, int depth);
-
-int ext2_free_blocks(ext2_volume_t *vol, uint32_t *blocks);
-
-
+// Inodes
+ext2_ino_t *ext2_entry(ext2_volume_t *vol, uint32_t no, bool write);
+uint32_t ext2_alloc_inode(ext2_volume_t *vol, uint32_t near, bool is_dir);
+/* Find a free inode, on the same group than `near` if possible */
+/* Release the blocks and the inode of a removed file */
+void ext2_destroy_inode(ext2_volume_t *vol, uint32_t no, ext2_ino_t *en);
+bool ext2_is_fast_symlink(ext2_volume_t *vol, ext2_ino_t *en);
+xoff_t ext2_get_size(ext2_ino_t *en);
+void ext2_set_size(ext2_volume_t *vol, ext2_ino_t *en, xoff_t size);
+void ext2_update_times(inode_t *ino, ext2_ino_t *en, xtime_t now, int flags);
 inode_t *ext2_inode(ext2_volume_t *vol, uint32_t no);
 
-
-ext2_ino_t* ext2_entry(struct bkmap* bk, ext2_volume_t* vol, unsigned no, int flg);
-
-
+// Directories
+void ext2_iterator_open(ext2_volume_t *vol, ext2_ino_t *dir, ext2_diterator_t *iter, bool write);
+void ext2_iterator_close(ext2_diterator_t *iter);
+/* Returns 1 with the next entry, 0 at the end of the directory or -1 on error */
+int ext2_iterator_next(ext2_diterator_t *iter);
+/* Returns 1 if the directory is empty, 0 if it's not or -1 on error */
 int ext2_dir_is_empty(ext2_volume_t *vol, ext2_ino_t *dir);
-
-
+/* Returns 1 with the inode number if the name exists, 0 if not or -1 on error */
+int ext2_search_inode(ext2_volume_t *vol, ext2_ino_t *dir, const char *name, uint32_t *no);
+int ext2_add_link(ext2_volume_t *vol, ext2_ino_t *dir, uint32_t no, const char *name, int mode);
+int ext2_rm_link(ext2_volume_t *vol, ext2_ino_t *dir, const char *name);
+/* Change the inode of an existing entry */
+int ext2_set_link(ext2_volume_t *vol, ext2_ino_t *dir, const char *name, uint32_t no, int mode);
 
 int ext2_chmod(inode_t *ino, int mode);
+int ext2_utimes(inode_t *ino, xtime_t time, int flags);

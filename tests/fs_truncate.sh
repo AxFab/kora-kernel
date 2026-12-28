@@ -49,6 +49,14 @@ TRUNCATE Kah/Sto 1
 SIZE Kah/Sto 1
 UNLINK Kah/Sto
 
+# The previous data don't come back
+IMG_OPEN lorem_sm.txt lorem_sm
+DD /dev/lorem_sm Kah/Sto
+TRUNCATE Kah/Sto 5
+TRUNCATE Kah/Sto 18309
+CRC32 Kah/Sto f5ae86f8
+UNLINK Kah/Sto
+
 # ---------------------------------------------------------------------------
 # Successful truncate updates ctime
 CREATE Kah/Blaz 0644

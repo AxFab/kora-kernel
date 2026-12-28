@@ -24,613 +24,475 @@
 #include <kernel/errno.h>
 #include "ext2.h"
 
+#define EXT2_IS_DIR(e)  (((e)->mode & EXT2_S_IFMT) == EXT2_S_IFDIR)
 
-extern ino_ops_t ext2_dir_ops;
-extern ino_ops_t ext2_reg_ops;
-extern ino_ops_t ext2_lnk_ops;
-
-
-ext2_ino_t* ext2_entry(struct bkmap* bk, ext2_volume_t* vol, unsigned no, int flg)
+/* Open the inode of a directory that we want to modify */
+static ext2_ino_t *ext2_open_dir(ext2_volume_t *vol, inode_t *dir)
 {
-    uint32_t group = (no - 1) / vol->sb->inodes_per_group;
-    uint32_t index = (no - 1) % vol->sb->inodes_per_group;
-    uint32_t blk = vol->grp[group].inode_table;
-    int ino_per_block = vol->blocksize / sizeof(ext2_ino_t);
-    blk += index / ino_per_block;
-    index = index % ino_per_block;
-    ext2_ino_t* ptr = bkmap(bk, blk, vol->blocksize, 0, vol->blkdev, flg);
-    return &ptr[index];
-}
-
-inode_t* ext2_inode_from(ext2_volume_t* vol, ext2_ino_t* entry, unsigned no)
-{
-    inode_t* ino;
-    if ((entry->mode & EXT2_S_IFMT) == EXT2_S_IFDIR)
-        ino = vfs_inode(no, FL_DIR, vol->dev, &ext2_dir_ops);
-    else if ((entry->mode & EXT2_S_IFMT) == EXT2_S_IFREG)
-        ino = vfs_inode(no, FL_REG, vol->dev, &ext2_reg_ops);
-    else if ((entry->mode & EXT2_S_IFMT) == EXT2_S_IFLNK)
-        ino = vfs_inode(no, FL_LNK, vol->dev, &ext2_lnk_ops);
-    else
-        return NULL;
-
-    if (ino->rcu == 1) {
-        char tmp[16];
-        kprintf(KL_FSA, "ext2] Open volume (%s)\n", vfs_inokey(ino, tmp));
-        atomic_inc(&vol->rcu);
-    }
-    ino->length = entry->size;
-    ino->mode = entry->mode & 0xFFF;
-    ino->btime = (uint64_t)entry->ctime * _PwMicro_;
-    ino->ctime = (uint64_t)entry->ctime * _PwMicro_;
-    ino->mtime = (uint64_t)entry->mtime * _PwMicro_;
-    ino->atime = (uint64_t)entry->atime * _PwMicro_;
-    ino->links = entry->links;
-    ino->drv_data = vol;
-    return ino;
-}
-
-inode_t* ext2_inode(ext2_volume_t* vol, uint32_t no)
-{
-    struct bkmap bk;
-    ext2_ino_t* en = ext2_entry(&bk, vol, no, VM_RD);
-    inode_t* ino = ext2_inode_from(vol, en, no);
-    bkunmap(&bk);
-    return ino;
-}
-
-/* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
-
-uint32_t ext2_alloc_inode(ext2_volume_t* vol)
-{
-    unsigned i, j, k;
-
-    for (i = 0; i < vol->groupCount; ++i) {
-        if (vol->grp[i].free_inodes_count != 0)
-            break;
-    }
-
-    if (i >= vol->groupCount)
-        return 0;
-
-
-    struct bkmap bm;
-    uint8_t* bitmap = bkmap(&bm, vol->grp[i].inode_bitmap, vol->blocksize, 0, vol->blkdev, VM_WR);
-
-    for (j = 0; j < vol->blocksize; ++j) {
-        if (bitmap[j] == 0xff)
-            continue;
-        k = 0;
-        while (bitmap[j] & (1 << k))
-            k++;
-        bitmap[j] |= (1 << k);
-        vol->grp[i].free_inodes_count--;
-        bkunmap(&bm);
-        return i * vol->sb->inodes_per_group + j * 8 + k + 1;
-    }
-    bkunmap(&bm);
-    return 0;
-}
-
-
-void ext2_free_inode(ext2_volume_t *vol, uint32_t ino)
-{
-    unsigned i = (ino - 1) / vol->sb->inodes_per_group;
-    unsigned j = (ino - 1 - i * vol->sb->inodes_per_group) / 8;
-    unsigned k = (ino - 1 - i * vol->sb->inodes_per_group) % 8;
-    //uint32_t no = i * vol->sb->inodes_per_group + j * 8 + k + 1;
-    if (i >= vol->groupCount || j >= vol->blocksize)
-        return; // TODO -- ERROR
-
-    struct bkmap bm;
-    uint8_t *bitmap = bkmap(&bm, vol->grp[i].inode_bitmap, vol->blocksize, 0, vol->blkdev, VM_WR);
-
-    bitmap[j] &= ~(1 << k);
-    bkunmap(&bm);
-}
-
-
-/* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
-
-static void ext2_make_empty_dir(ext2_volume_t* vol, uint32_t blkno, int no, int dir_no)
-{
-    // Add . and ..
-    struct bkmap bkd;
-    char* data = bkmap(&bkd, blkno, vol->blocksize, 0, vol->blkdev, VM_RW);
-    memset(data, 0, vol->blocksize);
-    ext2_dir_hack_t* dir = (ext2_dir_hack_t*)data;
-
-    // Create '.' entry
-    dir->ino1 = no;
-    dir->rec_len1 = 12;
-    dir->name_len1 = 1;
-    dir->file_type1 = EXT2_FT_DIR;
-    dir->name1[0] = '.';
-
-    // Create '..' entry
-    dir->ino2 = dir_no;
-    dir->rec_len2 = vol->blocksize - 12;
-    dir->name_len2 = 2;
-    dir->file_type2 = EXT2_FT_DIR;
-    dir->name2[0] = '.';
-    dir->name2[1] = '.';
-
-    bkunmap(&bkd);
-}
-
-static void ext2_write_symlink_on_block(ext2_volume_t *vol, uint32_t blkno, const char *buf, size_t len)
-{
-    struct bkmap bkd;
-    char *data = bkmap(&bkd, blkno, vol->blocksize, 0, vol->blkdev, VM_RW);
-    memset(data, 0, vol->blocksize);
-    assert(len < vol->blocksize);
-    memcpy(data, buf, len);
-    bkunmap(&bkd);
-}
-
-static void ext2_read_symlink_on_block(ext2_volume_t *vol, uint32_t blkno, char *buf, size_t len)
-{
-    struct bkmap bkd;
-    char *data = bkmap(&bkd, blkno, vol->blocksize, 0, vol->blkdev, VM_RD);
-    memcpy(buf, data, len);
-    bkunmap(&bkd);
-}
-
-
-
-int ext2_search_inode(inode_t* dir, const char* name)
-{
-    ext2_diterator_t iter;
-    ext2_volume_t *vol = (ext2_volume_t *)dir->drv_data;
-    struct bkmap bk;
-    ext2_ino_t *dir_ino = ext2_entry(&bk, vol, dir->no, VM_RD);
-
-    ext2_iterator_open(vol, dir_ino, &iter, false, VM_RD);
-    ext2_dir_en_t *entry = ext_iterator_find(vol, &iter, name);
-    if (entry == NULL) {
-        bkunmap(&bk);
-        return 0;
-    }
-
-    int ino = entry->ino;
-    ext2_iterator_close(vol, &iter);
-    bkunmap(&bk);
-    return ino;
-
-}
-
-
-int ext2_add_link(ext2_volume_t* vol, ext2_ino_t* dir, unsigned no, const char* name)
-{
-    unsigned name_len = strnlen(name, 255);
-    unsigned rec_len = ALIGN_UP(sizeof(ext2_dir_en_t) + name_len, 4);
-    ext2_diterator_t iter;
-
-    ext2_iterator_open(vol, dir, &iter, true, VM_WR);
-    for (;;) {
-        int ret = ext2_iterator_next(vol, &iter);
-        if (ret != 0) {
-            ext2_iterator_close(vol, &iter);
-            return -1;
-        }
-
-        assert(iter.entry != NULL);
-        ext2_dir_en_t *entry = iter.entry;
-        if (entry->type != 0) {
-            unsigned elen = ALIGN_UP(sizeof(ext2_dir_en_t) + entry->name_len, 4);
-            if (entry->rec_len < rec_len + elen)
-                continue;
-            ext2_dir_en_t *next = ADDR_OFF(entry, elen);
-            next->rec_len = entry->rec_len - elen;
-            entry->rec_len = elen;
-            entry = next;
-        }
-        if (entry->rec_len >= rec_len) {
-            memset(entry->name, 0, entry->rec_len - sizeof(ext2_dir_en_t));
-            entry->ino = no;
-            entry->type = 2;
-            entry->name_len = name_len;
-            memcpy(entry->name, name, name_len);
-            ext2_iterator_close(vol, &iter);
-            return 0;
-        }
-    }
-}
-
-int ext2_rm_link(ext2_volume_t *vol, ext2_ino_t *dir, const char *name, unsigned no)
-{
-    ext2_diterator_t iter;
-    ext2_iterator_open(vol, dir, &iter, false, VM_WR);
-    ext2_dir_en_t *entry = ext_iterator_find(vol, &iter, name);
-    if (entry == NULL)
-        return 0;
-
-    // Found it !!
-    entry->ino = 0;
-    entry->type = 0;
-    if (iter.previous && iter.previous->type == 0) {
-        iter.previous->rec_len += entry->rec_len;
-        entry = iter.previous;
-    }
-
-    if (ext2_iterator_next(vol, &iter) == 0 && iter.previous == entry && iter.entry && iter.entry->type == 0) {
-        entry->rec_len += iter.entry->rec_len;
-    }
-    ext2_iterator_close(vol, &iter);
-    return 0;
-}
-
-
-inode_t* ext2_lookup(inode_t* dir, const char* name, void* acl)
-{
-    int ino_no = ext2_search_inode(dir, name);
-    if (ino_no == 0) {
+    ext2_ino_t *en = ext2_entry(vol, dir->no, true);
+    if (en != NULL && en->links == 0) {
+        // Removed, but someone is still using it
+        ext2_unmap(vol, en);
         errno = ENOENT;
         return NULL;
     }
+    return en;
+}
 
-    inode_t* ino = ext2_inode(dir->drv_data, ino_no);
-    errno = 0;
+/* Write the first block of a directory, with the entries `.` and `..` */
+static int ext2_make_empty_dir(ext2_volume_t *vol, ext2_ino_t *en, uint32_t no, uint32_t parent)
+{
+    uint32_t blkno;
+    if (ext2_get_block(vol, en, 0, true, &blkno) != 0)
+        return -1;
+    ext2_dir_en_t *entry = ext2_map(vol, blkno, true);
+    if (entry == NULL)
+        return -1;
+    entry->rec_len = vol->blocksize;
+    ext2_unmap(vol, entry);
+    en->size = vol->blocksize;
+    if (ext2_add_link(vol, en, no, ".", EXT2_S_IFDIR) != 0)
+        return -1;
+    return ext2_add_link(vol, en, parent, "..", EXT2_S_IFDIR);
+}
+
+static int ext2_write_symlink(ext2_volume_t *vol, ext2_ino_t *en, const char *path)
+{
+    size_t len = strlen(path);
+    if (len < EXT2_FAST_SYMLINK)
+        memcpy(en->block, path, len);
+    else {
+        uint32_t blkno;
+        if (ext2_get_block(vol, en, 0, true, &blkno) != 0)
+            return -1;
+        char *data = ext2_map(vol, blkno, true);
+        if (data == NULL)
+            return -1;
+        memcpy(data, path, len);
+        ext2_unmap(vol, data);
+    }
+    en->size = len;
+    return 0;
+}
+
+/* Unlink an inode, it's destroyed once nobody use it anymore.
+ * Returns the inode to close once the volume is unlocked. */
+static inode_t *ext2_remove_inode(ext2_volume_t *vol, uint32_t no, ext2_ino_t *en, xtime_t now)
+{
+    inode_t *ino = ext2_inode(vol, no);
+    if (EXT2_IS_DIR(en))
+        en->links = 0;
+    else
+        en->links--;
+    if (ino != NULL)
+        ext2_update_times(ino, en, now, FT_CREATED);
+    else if (en->links == 0)
+        ext2_destroy_inode(vol, no, en); // Device or pipe, those can't be open
     return ino;
 }
 
-static inode_t *ext2_mknod_generic(ext2_volume_t *vol, inode_t *dir, const char *name, void *acl, int mode, const char *data)
+/* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
+
+inode_t *ext2_lookup(inode_t *dir, const char *name, void *acl)
 {
-    int ino_no = ext2_search_inode(dir, name);
+    ext2_volume_t *vol = dir->drv_data;
+    uint32_t no;
+    inode_t *ino = NULL;
+    ext2_lock(vol, false);
+    ext2_ino_t *en = ext2_entry(vol, dir->no, false);
+    if (en != NULL) {
+        int ret = ext2_search_inode(vol, en, name, &no);
+        if (ret == 1)
+            ino = ext2_inode(vol, no);
+        else if (ret == 0)
+            errno = ENOENT;
+        ext2_unmap(vol, en);
+    }
+    ext2_unlock(vol);
+    if (ino != NULL)
+        errno = 0;
+    return ino;
+}
 
-    if (ino_no != 0) {
-        errno = EEXIST;
+static inode_t *ext2_mknod(inode_t *dir, const char *name, int mode, const char *data)
+{
+    ext2_volume_t *vol = dir->drv_data;
+    if (ext2_lock(vol, true) != 0)
         return NULL;
+
+    uint32_t no;
+    inode_t *ino = NULL;
+    ext2_ino_t *en_dir = ext2_open_dir(vol, dir);
+    if (en_dir == NULL)
+        goto err1;
+
+    int ret = ext2_search_inode(vol, en_dir, name, &no);
+    if (ret != 0) {
+        if (ret == 1)
+            errno = EEXIST;
+        goto err2;
     }
 
-    int links = 1;
-    uint32_t size = 0;
-    uint32_t blkno = 0;
-    uint32_t no = ext2_alloc_inode(vol);
-
-    if ((mode & EXT2_S_IFMT) == EXT2_S_IFDIR) {
-        blkno = ext2_alloc_block(vol);
-        links = 2;
-        size = vol->blocksize;
-        ext2_make_empty_dir(vol, blkno, no, dir->no);
-    } else if ((mode & EXT2_S_IFMT) == EXT2_S_IFLNK) {
-        int len = strlen(data);
-        blkno = ext2_alloc_block(vol);
-        ext2_write_symlink_on_block(vol, blkno, data, len);
-        size = len;
+    bool is_dir = (mode & EXT2_S_IFMT) == EXT2_S_IFDIR;
+    if (is_dir && en_dir->links >= EXT2_LINK_MAX) {
+        errno = EMLINK;
+        goto err2;
     }
 
-
-    xtime_t now = xtime_read(XTIME_CLOCK);
-
-    // Update parent inode
-    struct bkmap bk_dir;
-    ext2_ino_t *ino_dir = ext2_entry(&bk_dir, vol, dir->no, VM_WR);
-    if ((mode & EXT2_S_IFMT) == EXT2_S_IFDIR)
-        ino_dir->links++;
-    ino_dir->ctime = now / _PwMicro_;
-    ino_dir->mtime = now / _PwMicro_;
-    dir->ctime = ino_dir->ctime * _PwMicro_;
-    dir->mtime = ino_dir->mtime * _PwMicro_;
-    dir->links = ino_dir->links;
+    no = ext2_alloc_inode(vol, dir->no, is_dir);
+    if (no == 0)
+        goto err2;
 
     // Create a new inode
-    struct bkmap bk_new;
-    ext2_ino_t *ino_new = ext2_entry(&bk_new, vol, no, VM_WR);
-    memset(ino_new, 0, sizeof(ext2_ino_t));
-    ino_new->ctime = now / _PwMicro_;
-    ino_new->atime = now / _PwMicro_;
-    ino_new->mtime = now / _PwMicro_;
-    ino_new->links = links;
-    ino_new->mode = mode;
+    xtime_t now = xtime_read(XTIME_CLOCK);
+    ext2_ino_t *en = ext2_entry(vol, no, true);
+    if (en == NULL)
+        goto err2;
+    memset(en, 0, vol->inodesize);
+    en->ctime = now / _PwMicro_;
+    en->atime = now / _PwMicro_;
+    en->mtime = now / _PwMicro_;
+    en->mode = mode;
+    en->links = is_dir ? 2 : 1;
 
-    ino_new->block[0] = blkno;
-    ino_new->size = size;
-    ino_new->blocks = ALIGN_UP(size, vol->blocksize) / 512;
-
-    inode_t *ino = ext2_inode_from(vol, ino_new, no);
-    assert(ino != NULL);
-
-    // Add the new entry
-    int ret = ext2_add_link(vol, ino_dir, no, name);
-    if (ret != 0) {
-        // TODO -- Rollback !
+    ret = 0;
+    if (is_dir)
+        ret = ext2_make_empty_dir(vol, en, no, dir->no);
+    else if (data != NULL)
+        ret = ext2_write_symlink(vol, en, data);
+    if (ret == 0)
+        ret = ext2_add_link(vol, en_dir, no, name, mode);
+    if (ret == 0) {
+        if (is_dir)
+            en_dir->links++;
+        dir->length = en_dir->size;
+        ext2_update_times(dir, en_dir, now, FT_CREATED | FT_MODIFIED);
+        ino = ext2_inode(vol, no);
+    } else {
+        int err = errno;
+        ext2_destroy_inode(vol, no, en);
+        errno = err;
     }
-
-    bkunmap(&bk_dir);
-    bkunmap(&bk_new);
+    ext2_unmap(vol, en);
+err2:
+    ext2_unmap(vol, en_dir);
+err1:
+    ext2_unlock(vol);
     return ino;
 }
 
-inode_t *ext2_create(inode_t* dir, const char* name, void* acl, int mode)
+inode_t *ext2_create(inode_t *dir, const char *name, void *acl, int mode)
 {
-    ext2_volume_t* vol = (ext2_volume_t*)dir->drv_data;
-    return ext2_mknod_generic(vol, dir, name, acl, (mode & 0xFFFF) | EXT2_S_IFREG, NULL);
+    return ext2_mknod(dir, name, (mode & 0xFFF) | EXT2_S_IFREG, NULL);
 }
 
-
-inode_t *ext2_mkdir(inode_t* dir, const char* name, int mode, void* acl)
+inode_t *ext2_mkdir(inode_t *dir, const char *name, int mode, void *acl)
 {
-    ext2_volume_t* vol = (ext2_volume_t*)dir->drv_data;
-    return ext2_mknod_generic(vol, dir, name, acl, (mode & 0xFFFF) | EXT2_S_IFDIR, NULL);
+    return ext2_mknod(dir, name, (mode & 0xFFF) | EXT2_S_IFDIR, NULL);
 }
 
 inode_t *ext2_symlink(inode_t *dir, const char *name, void *acl, const char *content)
 {
-    ext2_volume_t *vol = (ext2_volume_t *)dir->drv_data;
-    unsigned len = strlen(content);
-    if (len > vol->blocksize) {
+    ext2_volume_t *vol = dir->drv_data;
+    if (strlen(content) >= vol->blocksize) {
         errno = ENAMETOOLONG;
         return NULL;
     }
-
-    return ext2_mknod_generic(vol, dir, name, acl, 0777 | EXT2_S_IFLNK, content);
-}
-
-static void ext2_update_times(inode_t* ino, ext2_ino_t* eino, xtime_t now, int flags)
-{
-    if (flags & FT_CREATED)
-        eino->ctime = now / _PwMicro_;
-    if (flags & FT_MODIFIED)
-        eino->mtime = now / _PwMicro_;
-    if (flags & FT_ACCESSED)
-        eino->atime = now / _PwMicro_;
-
-    ino->ctime = (xtime_t)eino->ctime * _PwMicro_;
-    ino->mtime = (xtime_t)eino->mtime * _PwMicro_;
-    ino->atime = (xtime_t)eino->atime * _PwMicro_;
-    ino->btime = ino->ctime;
-    ino->links = eino->links;
+    return ext2_mknod(dir, name, 0777 | EXT2_S_IFLNK, content);
 }
 
 int ext2_link(inode_t *dir, const char *name, inode_t *ino)
 {
-    ext2_volume_t *vol = (ext2_volume_t *)dir->drv_data;
-    struct bkmap bk_new;
-    ext2_ino_t *eino = ext2_entry(&bk_new, vol, ino->no, VM_WR);
-    if ((eino->mode & EXT2_S_IFMT) == EXT2_S_IFDIR) {
-        bkunmap(&bk_new);
+    ext2_volume_t *vol = dir->drv_data;
+    if (ext2_lock(vol, true) != 0)
+        return -1;
+
+    int ret = -1;
+    uint32_t no;
+    ext2_ino_t *en_dir = ext2_open_dir(vol, dir);
+    ext2_ino_t *en = ext2_entry(vol, ino->no, true);
+    if (en_dir == NULL || en == NULL)
+        goto err;
+
+    if (EXT2_IS_DIR(en)) {
         errno = EPERM;
-        return -1;
+        goto err;
+    } else if (en->links == 0) {
+        errno = ENOENT;
+        goto err;
+    } else if (en->links >= EXT2_LINK_MAX) {
+        errno = EMLINK;
+        goto err;
     }
 
-    int ino_no = ext2_search_inode(dir, name);
-    if (ino_no != 0) {
-        bkunmap(&bk_new);
-        errno = EEXIST;
-        return -1;
-    }
-
-    xtime_t now = xtime_read(XTIME_CLOCK);
-
-    struct bkmap bk_dir;
-    ext2_ino_t *ino_dir = ext2_entry(&bk_dir, vol, dir->no, VM_WR);\
-
-    // Add the new entry
-    int ret = ext2_add_link(vol, ino_dir, ino->no, name);
+    ret = ext2_search_inode(vol, en_dir, name, &no);
     if (ret != 0) {
-        bkunmap(&bk_dir);
-        bkunmap(&bk_new);
-        return ret;
+        if (ret == 1)
+            errno = EEXIST;
+        ret = -1;
+        goto err;
     }
 
-    // Update parent inode
-    ext2_update_times(dir, ino_dir, now, FT_CREATED | FT_MODIFIED);
-    // Update the target inode
-    eino->links++;
-    ext2_update_times(ino, eino, now, FT_CREATED | FT_MODIFIED);
+    ret = ext2_add_link(vol, en_dir, ino->no, name, en->mode);
+    if (ret == 0) {
+        xtime_t now = xtime_read(XTIME_CLOCK);
+        en->links++;
+        dir->length = en_dir->size;
+        ext2_update_times(dir, en_dir, now, FT_CREATED | FT_MODIFIED);
+        ext2_update_times(ino, en, now, FT_CREATED);
+    }
+err:
+    if (en != NULL)
+        ext2_unmap(vol, en);
+    if (en_dir != NULL)
+        ext2_unmap(vol, en_dir);
+    return ext2_unlock(vol) != 0 ? -1 : ret;
+}
 
-    bkunmap(&bk_dir);
-    bkunmap(&bk_new);
+static int ext2_remove(inode_t *dir, const char *name, bool is_dir)
+{
+    ext2_volume_t *vol = dir->drv_data;
+    if (ext2_lock(vol, true) != 0)
+        return -1;
+
+    int ret = -1;
+    uint32_t no;
+    inode_t *ino = NULL;
+    ext2_ino_t *en = NULL;
+    ext2_ino_t *en_dir = ext2_open_dir(vol, dir);
+    if (en_dir == NULL)
+        goto err;
+
+    int found = ext2_search_inode(vol, en_dir, name, &no);
+    if (found != 1) {
+        if (found == 0)
+            errno = ENOENT;
+        goto err;
+    }
+
+    en = ext2_entry(vol, no, true);
+    if (en == NULL)
+        goto err;
+
+    if (en->links == 0) {
+        errno = EIO;
+        goto err;
+    } else if (!is_dir && EXT2_IS_DIR(en)) {
+        errno = EPERM;
+        goto err;
+    } else if (is_dir && !EXT2_IS_DIR(en)) {
+        errno = ENOTDIR;
+        goto err;
+    } else if (is_dir) {
+        int empty = ext2_dir_is_empty(vol, en);
+        if (empty != 1) {
+            if (empty == 0)
+                errno = ENOTEMPTY;
+            goto err;
+        }
+    }
+
+    ret = ext2_rm_link(vol, en_dir, name);
+    if (ret == 0) {
+        xtime_t now = xtime_read(XTIME_CLOCK);
+        if (is_dir)
+            en_dir->links--;
+        ext2_update_times(dir, en_dir, now, FT_CREATED | FT_MODIFIED);
+        ino = ext2_remove_inode(vol, no, en, now);
+    }
+
+err:
+    if (en != NULL)
+        ext2_unmap(vol, en);
+    if (en_dir != NULL)
+        ext2_unmap(vol, en_dir);
+    if (ext2_unlock(vol) != 0)
+        ret = -1;
+    int err = errno;
+    vfs_close_inode(ino);
+    errno = ret == 0 ? 0 : err;
     return ret;
 }
 
-
 int ext2_rmdir(inode_t *dir, const char *name)
 {
-    ext2_volume_t *vol = (ext2_volume_t *)dir->drv_data;
-    int ino_no = ext2_search_inode(dir, name);
-    if (ino_no == 0) {
-        errno = ENOENT;
-        return -1;
-    }
-
-    struct bkmap bk_new;
-    ext2_ino_t *ino_new = ext2_entry(&bk_new, vol, ino_no, VM_WR);
-    if ((ino_new->mode & EXT2_S_IFMT) != EXT2_S_IFDIR) {
-        bkunmap(&bk_new);
-        errno = ENOTDIR;
-        return -1;
-    }
-
-    // TODO - Check directory is null
-    if (ext2_dir_is_empty(vol, ino_new) != 0 || ino_new->links != 2) {
-        bkunmap(&bk_new);
-        errno = ENOTEMPTY;
-        return -1;
-    }
-
-    // Unlink the inode
-    struct bkmap bk_dir;
-    ext2_ino_t *ino_dir = ext2_entry(&bk_dir, vol, dir->no, VM_WR);
-    if (ext2_rm_link(vol, ino_dir, name, ino_no) != 0) {
-        bkunmap(&bk_new);
-        assert(errno != 0);
-        return -1;
-    }
-
-
-    // Update parent
-    xtime_t now = xtime_read(XTIME_CLOCK);
-    ino_dir->links--;
-    ext2_update_times(dir, ino_dir, now, FT_CREATED | FT_MODIFIED);
-
-
-    // Copy blocks
-    uint32_t blocks[15];
-    memcpy(blocks, ino_new->block, sizeof(ino_new->block));
-
-    // Free inodes
-    ext2_free_inode(vol, ino_no);
-    // Free blocks
-    ext2_free_blocks(vol, blocks);
-
-
-    bkunmap(&bk_dir);
-    bkunmap(&bk_new);
-    return 0;
+    return ext2_remove(dir, name, true);
 }
 
 int ext2_unlink(inode_t *dir, const char *name)
 {
-    ext2_volume_t *vol = (ext2_volume_t *)dir->drv_data;
-    int ino_no = ext2_search_inode(dir, name);
-    if (ino_no == 0) {
-        errno = ENOENT;
-        return -1;
-    }
-
-    struct bkmap bk_new;
-    ext2_ino_t *ino_new = ext2_entry(&bk_new, vol, ino_no, VM_WR);
-    if ((ino_new->mode & EXT2_S_IFMT) == EXT2_S_IFDIR) {
-        bkunmap(&bk_new);
-        errno = EPERM;
-        return -1;
-    }
-
-    // Unlink the inode
-    struct bkmap bk_dir;
-    ext2_ino_t *ino_dir = ext2_entry(&bk_dir, vol, dir->no, VM_WR);
-    if (ext2_rm_link(vol, ino_dir, name, ino_no) != 0) {
-        bkunmap(&bk_new);
-        assert(errno != 0);
-        return -1;
-    }
-
-    // Update parent
-    xtime_t now = xtime_read(XTIME_CLOCK);
-    ino_new->links--;
-    ext2_update_times(dir, ino_dir, now, FT_CREATED | FT_MODIFIED);
-
-    if (ino_new->links == 0) {
-        // Copy blocks
-        uint32_t blocks[15];
-        memcpy(blocks, ino_new->block, sizeof(ino_new->block));
-
-        // Free inodes
-        ext2_free_inode(vol, ino_no);
-        // Free blocks
-        ext2_free_blocks(vol, blocks);
-
-    } else {
-        inode_t *ino = ext2_inode(vol, ino_no);
-        ext2_update_times(ino, ino_new, now, FT_CREATED | FT_MODIFIED);
-        vfs_close_inode(ino); // TODO -- Ino != ino_new !?
-    }
-
-    bkunmap(&bk_dir);
-    bkunmap(&bk_new);
-    return 0;
-}
-
-
-/* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
-int ext2_utimes(inode_t* ino, xtime_t time, int flags)
-{
-    ext2_volume_t* vol = (ext2_volume_t*)ino->drv_data;
-    struct bkmap bk_ino;
-    ext2_ino_t* eino = ext2_entry(&bk_ino, vol, ino->no, VM_WR);
-    ext2_update_times(ino, eino, time, flags);
-    bkunmap(&bk_ino);
-    return 0;
+    return ext2_remove(dir, name, false);
 }
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
 int ext2_readlink(inode_t *ino, char *buf, size_t len)
 {
-    struct bkmap bk_new;
-    ext2_volume_t *vol = (ext2_volume_t *)ino->drv_data;
-    ext2_ino_t *ino_new = ext2_entry(&bk_new, vol, ino->no, VM_RD);
-    if (len < ino_new->size + 1) {
-        bkunmap(&bk_new);
+    int ret = -1;
+    ext2_volume_t *vol = ino->drv_data;
+    ext2_lock(vol, false);
+    ext2_ino_t *en = ext2_entry(vol, ino->no, false);
+    if (en == NULL)
+        goto err;
+
+    bool fast = ext2_is_fast_symlink(vol, en);
+    size_t size = en->size;
+    if (size >= (fast ? EXT2_FAST_SYMLINK : vol->blocksize)) {
+        errno = EIO;
+        goto err;
+    } else if (len < size + 1) {
         errno = EAGAIN;
-        return -1;
+        goto err;
     }
-    ext2_read_symlink_on_block(vol, ino_new->block[0], buf, MIN(ino_new->size, len));
-    buf[ino_new->size] = '\0';
-    bkunmap(&bk_new);
-    return 0;
+
+    if (fast)
+        memcpy(buf, en->block, size);
+    else {
+        char *data = ext2_map(vol, en->block[0], false);
+        if (data == NULL)
+            goto err;
+        memcpy(buf, data, size);
+        ext2_unmap(vol, data);
+    }
+    buf[size] = '\0';
+    ret = 0;
+err:
+    if (en != NULL)
+        ext2_unmap(vol, en);
+    ext2_unlock(vol);
+    return ret;
 }
 
-int ext2_rename(inode_t* dir_src, const char* name_src, inode_t* dir_dst, const char* name_dst)
+/* Check if the inode `no` can be replaced by the one we are moving */
+static int ext2_check_replace(ext2_volume_t *vol, ext2_ino_t *en, ext2_ino_t *en_old)
 {
-    ext2_volume_t* vol = (ext2_volume_t*)dir_src->drv_data;
-    struct bkmap bk_new;
+    if (EXT2_IS_DIR(en) && !EXT2_IS_DIR(en_old))
+        errno = ENOTDIR;
+    else if (!EXT2_IS_DIR(en) && EXT2_IS_DIR(en_old))
+        errno = EISDIR;
+    else if (EXT2_IS_DIR(en_old)) {
+        int empty = ext2_dir_is_empty(vol, en_old);
+        if (empty == 1)
+            return 0;
+        if (empty == 0)
+            errno = ENOTEMPTY;
+    } else
+        return 0;
+    return -1;
+}
 
-    int ino_no = ext2_search_inode(dir_src, name_src);
-    if (ino_no == 0) {
-        errno = ENOENT;
+/* Move an entry. The new name can exist, in that case the old file is removed.
+ * The VFS checks that a directory isn't moved into itself. */
+int ext2_rename(inode_t *dir_src, const char *name_src, inode_t *dir_dst, const char *name_dst)
+{
+    ext2_volume_t *vol = dir_src->drv_data;
+    if (ext2_lock(vol, true) != 0)
         return -1;
+
+    int ret = -1;
+    uint32_t no, no_old;
+    inode_t *old = NULL;
+    ext2_ino_t *en = NULL;
+    ext2_ino_t *en_old = NULL;
+    ext2_ino_t *en_src = ext2_open_dir(vol, dir_src);
+    ext2_ino_t *en_dst = ext2_open_dir(vol, dir_dst);
+    if (en_src == NULL || en_dst == NULL)
+        goto err;
+
+    int found = ext2_search_inode(vol, en_src, name_src, &no);
+    if (found != 1) {
+        if (found == 0)
+            errno = ENOENT;
+        goto err;
+    }
+    found = ext2_search_inode(vol, en_dst, name_dst, &no_old);
+    if (found < 0)
+        goto err;
+    if (found == 1 && no == no_old) {
+        ret = 0; // Two links to the same file, there is nothing to do
+        goto err;
     }
 
+    en = ext2_entry(vol, no, true);
+    if (en == NULL)
+        goto err;
+    bool move_dir = EXT2_IS_DIR(en) && dir_src != dir_dst;
+    if (found == 1) {
+        en_old = ext2_entry(vol, no_old, true);
+        if (en_old == NULL || ext2_check_replace(vol, en, en_old) != 0)
+            goto err;
+        ret = ext2_set_link(vol, en_dst, name_dst, no, en->mode);
+    } else if (move_dir && en_dst->links >= EXT2_LINK_MAX)
+        errno = EMLINK;
+    else
+        ret = ext2_add_link(vol, en_dst, no, name_dst, en->mode);
+    if (ret != 0)
+        goto err;
+
+    ret = ext2_rm_link(vol, en_src, name_src);
+    if (ret != 0) {
+        // Go back to the previous state
+        int err = errno;
+        if (found == 1)
+            ext2_set_link(vol, en_dst, name_dst, no_old, en_old->mode);
+        else
+            ext2_rm_link(vol, en_dst, name_dst);
+        errno = err;
+        goto err;
+    }
+
+    // Update the links between directories
     xtime_t now = xtime_read(XTIME_CLOCK);
-    ext2_ino_t* eino = ext2_entry(&bk_new, vol, ino_no, VM_WR);
-
-    struct bkmap bk_dir_dst;
-    ext2_ino_t* ino_dir_dst = ext2_entry(&bk_dir_dst, vol, dir_dst->no, VM_WR);
-
-    struct bkmap bk_dir_src;
-    ext2_ino_t* ino_dir_src = ext2_entry(&bk_dir_src, vol, dir_src->no, VM_WR);
-
-    // Add the new entry
-    int ret = ext2_add_link(vol, ino_dir_dst, ino_no, name_dst);
-    if (ret != 0) {
-        bkunmap(&bk_new);
-        bkunmap(&bk_dir_dst);
-        bkunmap(&bk_dir_src);
-        return ret;
+    if (move_dir && ext2_set_link(vol, en, "..", dir_dst->no, EXT2_S_IFDIR) == 0) {
+        en_src->links--;
+        en_dst->links++;
+    }
+    if (en_old != NULL) {
+        if (EXT2_IS_DIR(en_old))
+            en_dst->links--;
+        old = ext2_remove_inode(vol, no_old, en_old, now);
     }
 
-    // Remove the old entry
-    ret = ext2_rm_link(vol, ino_dir_src, name_src, ino_no);
-    if (ret != 0) {
-        // TODO -- Rollback add_link !?
-        ext2_rm_link(vol, ino_dir_dst, name_dst, ino_no);
-        bkunmap(&bk_new);
-        bkunmap(&bk_dir_dst);
-        bkunmap(&bk_dir_src);
-        return ret;
-    }
+    dir_dst->length = en_dst->size;
+    en->ctime = now / _PwMicro_;
+    ext2_update_times(dir_dst, en_dst, now, FT_CREATED | FT_MODIFIED);
+    ext2_update_times(dir_src, en_src, now, FT_CREATED | FT_MODIFIED);
 
-    // Update dirs and ino times
-    ext2_update_times(dir_dst, ino_dir_dst, now, FT_CREATED | FT_MODIFIED);
-    ext2_update_times(dir_src, ino_dir_src, now, FT_CREATED | FT_MODIFIED);
-    inode_t* ino = ext2_inode(vol, ino_no);
-    ext2_update_times(ino, eino, now, FT_CREATED | FT_MODIFIED);
-    vfs_close_inode(ino);
-
-    bkunmap(&bk_new);
-    bkunmap(&bk_dir_dst);
-    bkunmap(&bk_dir_src);
-    return 0;
+err:
+    if (en_old != NULL)
+        ext2_unmap(vol, en_old);
+    if (en != NULL)
+        ext2_unmap(vol, en);
+    if (en_dst != NULL)
+        ext2_unmap(vol, en_dst);
+    if (en_src != NULL)
+        ext2_unmap(vol, en_src);
+    if (ext2_unlock(vol) != 0)
+        ret = -1;
+    int err = errno;
+    vfs_close_inode(old);
+    errno = ret == 0 ? 0 : err;
+    return ret;
 }
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
 void ext2_close(inode_t *ino)
 {
-    char tmp[16];
     ext2_volume_t *vol = ino->drv_data;
-    kprintf(KL_FSA, "ext2] Close volume (%s)\n", vfs_inokey(ino, tmp));
-    if (atomic_xadd(&vol->rcu, -1) != 1)
-        return;
-    kprintf(KL_FSA, "ext2] Release volume data %s\n", vol->sb->volume_name); // TODO - Uuid to string
-    vfs_close_inode(vol->blkdev);
-    vfs_close_inode(vol->dev->underlying);
-    void *ptr = &((char *)vol->sb)[-1024];
-    kunmap(ptr, PAGE_SIZE);
-    kfree(vol);
+
+    // The file has been removed and this was the last user
+    if (ino->links == 0 && ext2_lock(vol, true) == 0) {
+        ext2_ino_t *en = ext2_entry(vol, ino->no, true);
+        if (en != NULL) {
+            ext2_destroy_inode(vol, ino->no, en);
+            ext2_unmap(vol, en);
+        }
+        ext2_unlock(vol);
+    }
+
+    if (atomic_xadd(&vol->rcu, -1) == 1)
+        ext2_umount(vol);
 }
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
@@ -667,76 +529,6 @@ ino_ops_t ext2_lnk_ops = {
     .readlink = (void *)ext2_readlink,
 };
 
-inode_t* ext2_mount(inode_t* dev, const char* options)
-{
-    ext2_volume_t* vol = kalloc(sizeof(ext2_volume_t));
-
-    // The count of free blocks and inodes are updated there
-    uint8_t* ptr = kmap(PAGE_SIZE, dev, 0, VM_RW);
-    if (ptr == NULL) {
-        assert(errno != 0);
-        return NULL;
-    }
-    ext2_sb_t* sb = (ext2_sb_t*)&ptr[1024];
-    vol->sb = sb;
-
-    if (sb->magic != 0xEF53 || sb->blocks_per_group == 0) {
-        kunmap(ptr, PAGE_SIZE);
-        errno = EBADF;
-        return NULL;
-    }
-
-    kprintf(-1, "File system label = %s\n", sb->volume_name);
-    kprintf(-1, "Block size = %d\n", (1024 << sb->log_block_size));
-    kprintf(-1, "Fragment size = %d\n", (1024 << sb->log_frag_size));
-    kprintf(-1, "%d inodes, %d blocks\n", sb->inodes_count, sb->blocks_count);
-    kprintf(-1, "%d blocks reserved for super user\n", sb->rsvd_blocks_count);
-    kprintf(-1, "First data block = %d\n", sb->first_data_block);
-    kprintf(-1, "Maximum filesystem blocks = %d\n", 0);
-    kprintf(-1, "%d block groups\n", sb->blocks_count / sb->blocks_per_group);
-    kprintf(-1, "%d blocks per group\n", sb->blocks_per_group);
-    kprintf(-1, "%d frags per group\n", sb->frags_per_group);
-    kprintf(-1, "%d inodes per group\n", sb->inodes_per_group);
-    kprintf(-1, "Superblock backup on blocks: %d\n", 0);
-
-    vol->blocksize = 1024 << sb->log_block_size;
-    assert(POW2(vol->blocksize));
-
-    vol->grp = (ext2_grp_t*)&ptr[MAX(2048, vol->blocksize)];
-    vol->groupCount = sb->blocks_count / sb->blocks_per_group;
-    vol->groupSize = vol->groupCount * sizeof(ext2_grp_t);
-
-    unsigned i;
-    for (i = 0; i < vol->groupCount; ++i) {
-        int bb = vol->grp[i].block_bitmap;
-        int ib = vol->grp[i].inode_bitmap;
-        int it = vol->grp[i].inode_table;
-        kprintf(-1, "Group %d :: %d blocks bitmap, %d inodes bitmap, %d inodes table\n", i, bb, ib, it);
-    }
-
-    vol->blkdev = vfs_open_inode(dev);
-    inode_t* ino = ext2_inode(vol, 2);
-    if (ino == NULL) {
-        vfs_close_inode(dev);
-        kunmap(ptr, PAGE_SIZE);
-        kfree(vol);
-        errno = EBADF;
-        return NULL;
-    }
-
-    kprintf(KL_FSA, "ext2] Create volume data %s\n", vol->sb->volume_name);
-    memcpy(ino->dev->uuid, vol->sb->uuid, 16);
-    vol->dev = ino->dev;
-    ino->dev->devname = kstrdup(sb->volume_name);
-    ino->dev->devclass = kstrdup("ext2");
-    ino->dev->underlying = vfs_open_inode(dev);
-    // kunmap(ptr, PAGE_SIZE);
-    errno = 0;
-    return ino;
-}
-
-
-int ext2_format(inode_t* dev, const char* options);
 
 void ext2_setup()
 {

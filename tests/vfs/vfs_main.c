@@ -142,6 +142,7 @@ cli_cmd_t __commands[] = {
 	{ "TRUNCATE", "", { ARG_STR, ARG_INT, 0, 0, 0 }, (void *)do_truncate, 2 },
 	{ "SIZE", "", { ARG_STR, ARG_INT, 0, 0, 0 }, (void *)do_size, 1 },
 	{ "CLEAR_CACHE", "", { ARG_STR, 0, 0, 0, 0 }, (void *)do_clear_cache, 1 },
+	{ "CACHE", "", { ARG_STR, 0, 0, 0, 0 }, (void *)do_cache, 1 },
 
 
 	{ "MOUNT", "", { ARG_STR, ARG_STR, ARG_STR, 0, 0 }, (void *)do_mount, 3 },

@@ -184,6 +184,8 @@ task_t *task_next(size_t pid);
 size_t task_start(const char *name, void *func, void *arg);
 void task_raise(task_t *task, unsigned signum);
 void task_stop(int code);
+/* Root and working directory of the current task */
+fs_anchor_t *task_fsa();
 void task_abort(unsigned signum, bool clean);
 void task_ended(task_t *task);
 long task_wait(long pid, struct exitinfo *info, int flags);

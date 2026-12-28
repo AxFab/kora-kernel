@@ -109,7 +109,7 @@
 #define ATA_IDENT_COMMANDSETS  164
 #define ATA_IDENT_MAX_LBA_EXT  200
 
-/* ATA registers */
+/* ATA registers, the control register is at `drive->ctrl` */
 #define ATA_REG_DATA       0x00
 #define ATA_REG_ERROR      0x01
 #define ATA_REG_FEATURES   0x01
@@ -120,13 +120,6 @@
 #define ATA_REG_HDDEVSEL   0x06
 #define ATA_REG_COMMAND    0x07
 #define ATA_REG_STATUS     0x07
-#define ATA_REG_SECCOUNT1  0x08
-#define ATA_REG_LBA3       0x09
-#define ATA_REG_LBA4       0x0A
-#define ATA_REG_LBA5       0x0B
-#define ATA_REG_CONTROL    0x0C
-#define ATA_REG_ALTSTATUS  0x0C
-#define ATA_REG_DEVADDRESS 0x0D
 
 /* ATA devices */
 #define ATADEV_PATA  0x0000
@@ -137,8 +130,8 @@
 #define ATADEV_UNKOWN  0xFFFF
 
 /* ATA capabilities */
-#define ATA_CAP_LBA 0x200
-#define ATA_CAP_LBA48  0x4000000
+#define ATA_CAP_LBA 0x200 // On capabilities
+#define ATA_CAP_LBA48  0x4000000 // On command sets
 
 
 
@@ -174,8 +167,17 @@ struct ata_drive {
 extern ino_ops_t ata_ops_pata;
 extern ino_ops_t ata_ops_patapi;
 
+/* The two drives of a channel share the same registers */
+void ata_lock(ata_drive_t *drive);
+void ata_unlock(ata_drive_t *drive);
 void ata_wait(ata_drive_t *drive);
+/* Wait until the drive isn't busy, returns -1 if it doesn't answer */
+int ata_busy(ata_drive_t *drive);
+/* Wait for the drive, and look for errors if `check` is set. In that case the
+ * drive must be ready to transfer data. */
 int ata_poll(ata_drive_t *drive, bool check);
+/* Wait for the end of a command, and look for errors */
+int ata_complete(ata_drive_t *drive);
 void ata_soft_reset(ata_drive_t *drive);
 void ata_probe();
 

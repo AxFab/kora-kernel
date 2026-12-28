@@ -62,8 +62,10 @@ static path_t *vfs_breakup_path(fs_anchor_t *fsanchor, const char *path)
             path += s;
             continue;
         } else if (s == 2 && path[0] == '.' && path[1] == '.') {
-            el = itemof(ll_pop_back(&pl->list), pelmt_t, node);
-            if (el != NULL) {
+            // This cancels the previous name, but not another `..`
+            el = ll_last(&pl->list, pelmt_t, node);
+            if (el != NULL && strcmp(el->name, "..") != 0) {
+                ll_remove(&pl->list, &el->node);
                 kfree(el);
                 path += s;
                 continue;

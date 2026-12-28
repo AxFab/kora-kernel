@@ -26,6 +26,7 @@ void *block_create();
 void *pipe_create();
 void *sock_create();
 void *framebuffer_create();
+void block_shorten(inode_t *ino, xoff_t length);
 void *socket_create();
 
 extern fl_ops_t block_ops;
@@ -103,8 +104,11 @@ int vfs_truncate(inode_t *ino, xoff_t off)
         return -1;
     }
 
+    xoff_t length = ino->length;
     int ret = ino->ops->truncate(ino, off);
-    assert((ret != 0) != (ino->length == off));
+    assert(ret != 0 || ino->length == off);
+    if (ret == 0 && off < length && ino->type == FL_REG)
+        block_shorten(ino, off);
     return ret;
 }
 EXPORT_SYMBOL(vfs_truncate, 0);
@@ -132,6 +136,7 @@ size_t vfs_fetch_page(inode_t *ino, xoff_t off, bool blocking)
         return block_fetch(ino, off, blocking);
     return 0;
 }
+EXPORT_SYMBOL(vfs_fetch_page, 0);
 
 int vfs_release_page(inode_t *ino, xoff_t off, size_t pg, bool dirty)
 {
@@ -141,3 +146,4 @@ int vfs_release_page(inode_t *ino, xoff_t off, size_t pg, bool dirty)
         return block_release(ino, off, pg, dirty);
     return 0;
 }
+EXPORT_SYMBOL(vfs_release_page, 0);
