@@ -19,6 +19,8 @@
  */
 #include <kernel/stdc.h>
 #include <kernel/vfs.h>
+#include <kernel/memory.h>
+#include <kernel/errno.h>
 #include <kora/splock.h>
 #include <kora/llist.h>
 #include <kora/bbtree.h>
@@ -30,213 +32,222 @@
 
 typedef struct ftx ftx_t;
 
-//struct advent {
-//    llnode_t tm_node;
-//    xtime_t until;
-//    unsigned repeat;
-//    bool did_timeout;
-//    task_t *task;
-//
-//    void *object;
-//    llnode_t node;
-//
-//    void (*wake)(masterclock_t *, advent_t *);
-//    void (*dtor)(masterclock_t *, advent_t *);
-//};
-
+/* The tasks waiting on the same address, that exists as long as there is one */
 struct ftx {
-    splock_t lock;
-    llhead_t queue;
     bbnode_t bnode;
-    int *pointer;
-    int rcu;
-    int flags;
+    bbtree_t *tree;
+    llhead_t queue; // By order of arrival
 };
 
+/* Time between two updates of the clock */
+#define CLOCK_TICK 10000
+
+/* All timers and all futexes are protected by `__clock.lock` */
 masterclock_t __clock;
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
-static void advent_register(masterclock_t *clock, advent_t *advent, long timeout, long interval)
+/* Ask to be called later. The clock must be locked.
+ * Zero, a negative or an endless delay doesn't use any timer. */
+static void advent_register(masterclock_t *clock, advent_t *advent, xtime_t timeout)
 {
+    assert(splock_locked(&clock->lock));
     assert(__current != NULL);
     advent->task = __current;
-    if (timeout > 0) {
-        // ll_append(&advent.task->alist, &advent.anode);
-        advent->repeat = MAX(0, interval);
-        advent->until = clock->monotonic + timeout;
-        if (advent->until < clock->next_advent)
-            clock->next_advent = advent->until;
-        splock_lock(&clock->lock);
-        ll_append(&clock->list, &advent->tm_node);
-        splock_unlock(&clock->lock);
-    } else {
-        advent->repeat = 0;
-        advent->until = 0;
-    }
-    // TODO -- Register inside the task, to close on exit
+    advent->until = 0;
+    if (timeout <= 0)
+        return;
+
+    // The current tick already started, so it can't count
+    xtime_t until = (xtime_t)((uint64_t)clock->monotonic + CLOCK_TICK + (uint64_t)timeout);
+    if (until < clock->monotonic)
+        return;
+    advent->until = until;
+    if (clock->next_advent == 0 || until < clock->next_advent)
+        clock->next_advent = until;
+    ll_append(&clock->list, &advent->tm_node);
 }
 
 static void advent_unregister(masterclock_t *clock, advent_t *advent)
 {
+    assert(splock_locked(&clock->lock));
     if (advent->until != 0) {
-        // assert(splock_locked(&clock->lock));
         ll_remove(&clock->list, &advent->tm_node);
         advent->until = 0;
     }
 }
 
-void advent_pause_task(masterclock_t *clock, advent_t *advent, long timeout)
+/* Wake up the task. Once the clock is unlocked, `advent` can't be used anymore */
+static void advent_wake_task(masterclock_t *clock, advent_t *advent)
+{
+    advent_unregister(clock, advent);
+    scheduler_add(&__scheduler, advent->task);
+}
+
+/* Block the current task until the delay, or a call to advent_resume_task() */
+void advent_pause_task(masterclock_t *clock, advent_t *advent, xtime_t timeout)
 {
     might_sleep();
-    advent_register(clock, advent, timeout, 0);
+    splock_lock(&clock->lock);
+    advent_register(clock, advent, timeout);
+    splock_unlock(&clock->lock);
     scheduler_switch(TS_BLOCKED);
     might_sleep();
+#ifdef KORA_KRN
+    // Someone else might have woken us up
+    splock_lock(&clock->lock);
+    advent_unregister(clock, advent);
+    splock_unlock(&clock->lock);
+#endif
 }
 
 void advent_resume_task(masterclock_t *clock, advent_t *advent)
 {
-    advent_unregister(clock, advent);
-    scheduler_add(&__scheduler, advent->task);
-    // ll_remove(&advent->task->alist, &advent->anode);
+    splock_lock(&clock->lock);
+    advent_wake_task(clock, advent);
+    splock_unlock(&clock->lock);
 }
-
-//void advent_cleanup(masterclock_t* clock, task_t* task)
-//{
-//ll_remove(&advent->task->alist, &advent->anode);
-//}
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
-static ftx_t *futex_open(masterclock_t *clock, int *addr, int flags)
+/* A futex is known by its address, on the memory space of the process or on the
+ * kernel. If it's on a shared mapping, that's the physical address. */
+static int futex_resolve(int *addr, bbtree_t **tree, size_t *key)
 {
-    size_t phys = (size_t)addr; // TODO resolve physical address
-    splock_lock(&clock->tree_lock);
-    ftx_t *futex = bbtree_search_eq(&clock->tree, phys, ftx_t, bnode);
-    if (futex == NULL && (flags & FUTEX_CREATE)) {
-        futex = (ftx_t *)kalloc(sizeof(ftx_t));
-        memset(futex, 0, sizeof(ftx_t));
-        futex->flags = flags;
-        if (flags & FUTEX_SHARED) {
-            // futex->pointer = ADDR_OFF(kmap(PAGE_SIZE, NULL, ALIGN_DOWN(phys), VMA_PHYSIQ), phys & (PAGE_SIZE-1));
-        } else
-            futex->pointer = addr;
-        futex->bnode.value = phys;
-        bbtree_insert(&clock->tree, &futex->bnode);
-        splock_init(&futex->lock);
-        llist_init(&futex->queue);
-    }
+    vmsp_t *vmsp = __current != NULL ? __current->vmsp : NULL;
+    *key = (size_t)addr;
+    *tree = &__clock.tree;
+    if (vmsp == NULL || *key < vmsp->lower_bound || *key >= vmsp->upper_bound)
+        return 0;
+
+    *tree = &vmsp->futexes;
+    if (!vmsp_is_shared(vmsp, *key))
+        return 0;
+
+    size_t page = mmu_read(*key);
+    if (page == 0)
+        return EFAULT;
+    *tree = &__clock.shared;
+    *key = page | (*key & (PAGE_SIZE - 1));
+    return 0;
+}
+
+static ftx_t *futex_open(bbtree_t *tree, size_t key)
+{
+    ftx_t *futex = bbtree_search_eq(tree, key, ftx_t, bnode);
     if (futex != NULL)
-        futex->rcu++;
-    splock_unlock(&clock->tree_lock);
+        return futex;
+    futex = kalloc(sizeof(ftx_t));
+    futex->bnode.value = key;
+    futex->tree = tree;
+    llist_init(&futex->queue);
+    bbtree_insert(tree, &futex->bnode);
     return futex;
 }
 
-static void futex_close(masterclock_t *clock, ftx_t *futex)
+/* The task doesn't wait on this futex anymore */
+static void futex_leave(advent_t *advent)
 {
-    splock_lock(&clock->tree_lock);
-    if (--futex->rcu != 0) {
-        splock_unlock(&futex->lock);
-        splock_unlock(&clock->tree_lock);
+    ftx_t *futex = advent->object;
+    if (futex == NULL)
         return;
+    advent->object = NULL;
+    ll_remove(&futex->queue, &advent->node);
+    if (futex->queue.count_ == 0) {
+        bbtree_remove(futex->tree, futex->bnode.value);
+        kfree(futex);
     }
-
-    assert(futex->queue.count_ == 0);
-    bbtree_remove(&clock->tree, futex->bnode.value);
-    if (futex->flags & FUTEX_SHARED) {
-        // kunmap(PAGE_SIZE, ALIGN_DOWN(futex->pointer, PAGE_SIZE));
-    }
-
-    splock_unlock(&futex->lock);
-    kfree(futex);
-    splock_unlock(&clock->tree_lock);
 }
 
 static void futex_wake_advent(masterclock_t *clock, advent_t *advent)
 {
-    ftx_t *futex = advent->object;
-    // splock_lock(&futex->lock);
-    /* wake up the thread */
-    ll_remove(&futex->queue, &advent->node);
-    advent_resume_task(clock, advent);
-    // splock_unlock(&futex->lock);
+    futex_leave(advent);
+    advent_wake_task(clock, advent);
 }
 
-static void futex_dtor_advent(masterclock_t *clock, advent_t *advent)
+/* Block the current task while the value at this address is `val`. A negative
+ * timeout is endless. Returns zero, or the code of an error: EAGAIN if the value
+ * is not the same, or ETIMEDOUT. The task might be awake without any reason. */
+int futex_wait(int *addr, int val, xtime_t timeout, int flags)
 {
-    ftx_t *futex = advent->object;
-    splock_lock(&futex->lock);
-    // assert(advent.task->advent == NULL);
-    // assert(advent.node.next_ == NULL && advent.node.prev_ == NULL);
-    futex_close(clock, futex);
-}
+    (void)flags;
+    size_t key;
+    bbtree_t *tree;
+    might_sleep();
+    int ret = futex_resolve(addr, &tree, &key);
+    if (ret != 0)
+        return ret;
 
-int futex_wait(int *addr, int val, long timeout, int flags)
-{
-    ftx_t *futex = futex_open(&__clock, addr, flags | FUTEX_CREATE);
     advent_t advent;
     memset(&advent, 0, sizeof(advent));
-    advent.object = futex;
     advent.wake = futex_wake_advent;
-    advent.dtor = futex_dtor_advent;
 
-    splock_lock(&futex->lock);
-    if (*futex->pointer == val) {
-        ll_enqueue(&futex->queue, &advent.node);
-        splock_unlock(&futex->lock);
-        advent_pause_task(&__clock, &advent, timeout);
-        __asm_mb;
-        futex = advent.object;
-        splock_lock(&futex->lock);
+    splock_lock(&__clock.lock);
+    if (*(volatile int *)addr != val)
+        ret = EAGAIN;
+    else if (timeout == 0)
+        ret = ETIMEDOUT;
+    if (ret != 0) {
+        splock_unlock(&__clock.lock);
+        return ret;
     }
 
-    // assert(advent.task->advent == NULL);
-    assert(advent.node.next_ == NULL && advent.node.prev_ == NULL);
-    futex_close(&__clock, futex);
-    return 0;
+    ftx_t *futex = futex_open(tree, key);
+    advent.object = futex;
+    ll_append(&futex->queue, &advent.node);
+    advent_register(&__clock, &advent, timeout);
+    splock_unlock(&__clock.lock);
+    scheduler_switch(TS_BLOCKED);
+
+    // Nothing remains here, unless someone else woke us up
+    splock_lock(&__clock.lock);
+    futex_leave(&advent);
+    advent_unregister(&__clock, &advent);
+    splock_unlock(&__clock.lock);
+    return advent.did_timeout ? ETIMEDOUT : 0;
 }
 
+/* Wake up to `val` tasks, then move up to `val2` others to the second futex.
+ * Returns the number of tasks which are awake, or -1 with errno. */
 int futex_requeue(int *addr, int val, int val2, int *addr2, int flags)
 {
-    ftx_t *origin = futex_open(&__clock, addr, 0);
-    if (origin == NULL)
-        return 0;
-    splock_lock(&origin->lock);
-    advent_t *it = ll_first(&origin->queue, advent_t, node);
-    while (it && val-- > 0) {
-        advent_t *advent = it;
-        it = ll_next(&it->node, advent_t, node);
-        assert(advent->object == origin);
-        futex_wake_advent(&__clock, advent);
+    (void)flags;
+    int count = 0;
+    size_t key, key2;
+    bbtree_t *tree, *tree2 = NULL;
+    int ret = futex_resolve(addr, &tree, &key);
+    if (ret == 0 && addr2 != NULL && val2 > 0)
+        ret = futex_resolve(addr2, &tree2, &key2);
+    if (ret != 0) {
+        errno = ret;
+        return -1;
     }
 
-    if (val2 == 0 || addr2 == NULL) {
-        futex_close(&__clock, origin);
-        return 0;
+    splock_lock(&__clock.lock);
+    ftx_t *origin = bbtree_search_eq(tree, key, ftx_t, bnode);
+    int waiters = origin != NULL ? origin->queue.count_ : 0;
+    while (waiters > 0 && val-- > 0) {
+        futex_wake_advent(&__clock, ll_first(&origin->queue, advent_t, node));
+        waiters--;
+        count++;
     }
 
-    ftx_t *target = futex_open(&__clock, addr2, flags | FUTEX_CREATE);
-    splock_lock(&target->lock);
-    while (it && val2-- > 0) {
-        advent_t *advent = it;
-        it = ll_next(&it->node, advent_t, node);
-        /* move to next futex */
-        assert(advent->object == origin);
-        ll_remove(&origin->queue, &advent->node);
-        ll_enqueue(&target->queue, &advent->node);
-        origin->rcu--;
-        target->rcu++;
-        advent->object = target;
+    if (tree2 != NULL && waiters > 0 && (tree != tree2 || key != key2)) {
+        ftx_t *target = futex_open(tree2, key2);
+        while (waiters-- > 0 && val2-- > 0) {
+            advent_t *advent = ll_first(&origin->queue, advent_t, node);
+            futex_leave(advent);
+            advent->object = target;
+            ll_append(&target->queue, &advent->node);
+        }
     }
-
-    futex_close(&__clock, target);
-    futex_close(&__clock, origin);
-    return 0;
+    splock_unlock(&__clock.lock);
+    return count;
 }
 
 int futex_wake(int *addr, int val, int flags)
 {
-    return futex_requeue(addr, val, 0, NULL, 0);
+    return futex_requeue(addr, val, 0, NULL, flags);
 }
 
 
@@ -248,40 +259,65 @@ static void itimer_wake_advent(masterclock_t *clock, advent_t *advent)
     memset(&msg, 0, sizeof(evmsg_t));
     msg.message = GFX_EV_TIMER;
     inode_t *ino = advent->object;
+
+    // This might wake up a task, which needs the lock
+    splock_unlock(&clock->lock);
     vfs_write(ino, (void *)&msg, sizeof(msg), 0, IO_ATOMIC | IO_NOBLOCK);
+    if (advent->repeat == 0) {
+        vfs_close_inode(ino);
+        kfree(advent);
+    }
+    splock_lock(&clock->lock);
 }
 
-static void itimer_dtor_advent(masterclock_t *clock, advent_t *advent)
-{
-    advent_unregister(clock, advent);
-    kfree(advent);
-}
-
+/* Send a message to this inode after a delay, then at each interval. Without any
+ * interval it's sent only once, without any delay it starts by the interval. */
 void itimer_create(inode_t *ino, long delay, long interval)
 {
+    interval = MAX(0, interval);
+    if (delay <= 0)
+        delay = interval;
+    if (delay <= 0)
+        return;
+
     advent_t *advent = kalloc(sizeof(advent_t));
-    advent->object = ino;
+    advent->object = vfs_open_inode(ino);
     advent->wake = itimer_wake_advent;
-    advent->dtor = itimer_dtor_advent;
+    advent->repeat = interval;
 
-    // advent->task = kCPU.running;
-    // ll_append(&advent->task->alist, &advent->anode);
-
-    advent_register(&__clock, advent, delay, interval);
+    splock_lock(&__clock.lock);
+    advent_register(&__clock, advent, delay);
+    splock_unlock(&__clock.lock);
 }
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
-xtime_t sleep_timer(long timeout)
+/* The clock is updated by an interruption, and a 32 bits cpu needs two reads */
+static xtime_t clock_load(const xtime_t *time)
 {
+    xtime_t value;
+    do {
+        value = *(const volatile xtime_t *)time;
+    } while (value != *(const volatile xtime_t *)time);
+    return value;
+}
+
+/* Block the current task, returns the remaining time if it's awake before */
+xtime_t sleep_timer(xtime_t timeout)
+{
+    if (timeout <= 0) {
+        scheduler_switch(TS_READY);
+        return 0;
+    }
     advent_t advent;
     memset(&advent, 0, sizeof(advent));
-    advent.wake = advent_resume_task;
-    advent.dtor = NULL;
-    xtime_t until = __clock.monotonic + timeout;
+    advent.wake = advent_wake_task;
+    xtime_t start = clock_load(&__clock.monotonic);
     advent_pause_task(&__clock, &advent, timeout);
-    __asm_mb;
-    return advent.did_timeout ? 0 : until - __clock.monotonic;
+    if (advent.did_timeout)
+        return 0;
+    xtime_t elapsed = clock_load(&__clock.monotonic) - start;
+    return MAX(0, timeout - elapsed);
 }
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
@@ -290,8 +326,8 @@ masterclock_t *clock_init(xtime_t now)
 {
     // masterclock_t*clock = kalloc(sizeof(masterclock_t));
     splock_init(&__clock.lock);
-    splock_init(&__clock.tree_lock);
     bbtree_init(&__clock.tree);
+    bbtree_init(&__clock.shared);
     llist_init(&__clock.list);
     __clock.wall = now;
 
@@ -310,37 +346,48 @@ xtime_t clock_read(masterclock_t *clock, xtime_name_t name)
 {
     // TODO -- Replace by xtime_read
     if (name == XTIME_CLOCK)
-        return clock->wall;
+        return clock_load(&clock->wall);
     return 0;
+}
+
+/* Find a timer to run now, or update the time of the next one */
+static advent_t *clock_expired(masterclock_t *clock)
+{
+    advent_t *advent;
+    xtime_t next = 0;
+    for ll_each(&clock->list, advent, advent_t, tm_node) {
+        if (advent->until <= clock->monotonic)
+            return advent;
+        if (next == 0 || advent->until < next)
+            next = advent->until;
+    }
+    clock->next_advent = next;
+    return NULL;
 }
 
 void clock_ticks(masterclock_t *clock, unsigned elapsed)
 {
+    splock_lock(&clock->lock);
     clock->wall += elapsed;
     clock->boot += elapsed;
     clock->monotonic += elapsed;
 
-    if (clock->next_advent <= clock->monotonic) {
-        splock_lock(&clock->lock);
-        advent_t *it = ll_first(&clock->list, advent_t, tm_node);
-        while (it) {
-            advent_t *advent = it;
-            it = ll_next(&it->tm_node, advent_t, tm_node);
-            if (advent->until == 0 || advent->wake == NULL)
-                continue;
-            if (advent->until < clock->monotonic) {
-                advent->did_timeout = true;
-                advent->wake(clock, advent);
-                if (advent->repeat > 0) {
-                    advent->until += advent->repeat;
-                    if (advent->until < clock->next_advent)
-                        clock->next_advent = advent->until;
-                }
-            } else if (advent->until < clock->next_advent)
-                clock->next_advent = advent->until;
+    if (clock->next_advent != 0 && clock->next_advent <= clock->monotonic) {
+        // The list can change each time, so start again from the first one
+        advent_t *advent;
+        while ((advent = clock_expired(clock)) != NULL) {
+            advent->did_timeout = true;
+            if (advent->repeat == 0)
+                advent_unregister(clock, advent);
+            else {
+                advent->until += advent->repeat;
+                if (advent->until <= clock->monotonic) // Don't try to catch up
+                    advent->until = clock->monotonic + advent->repeat;
+            }
+            advent->wake(clock, advent);
         }
-        splock_unlock(&clock->lock);
     }
+    splock_unlock(&clock->lock);
 }
 
 
@@ -375,7 +422,7 @@ void clock_handler(masterclock_t *clock)
 {
     if (clock == NULL)
         clock = &__clock;
-    clock_ticks(clock, 10000);
+    clock_ticks(clock, CLOCK_TICK);
     scheduler_switch(TS_READY);
 }
 

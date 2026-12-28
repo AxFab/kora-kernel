@@ -71,6 +71,13 @@ SHOW 0
 
 # ----------------------------------------------------------------------------
 # System time
+# A timer, with its delay, its interval, the ticks to do, and the messages expected
+ITIMER 50 0 5 0
+# The previous one also ends during this time
+ITIMER 50 0 20 2
+ITIMER 0 0 20 0
+# Once each 40 ms, this one never stops
+ITIMER 0 40 20 4
 
 # ----------------------------------------------------------------------------
 # Adjust time

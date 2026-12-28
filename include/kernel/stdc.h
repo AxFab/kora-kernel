@@ -109,7 +109,7 @@ void kwrite(const char *buf);
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
-int futex_wait(int *addr, int val, long timeout, int flags);
+int futex_wait(int *addr, int val, xtime_t timeout, int flags);
 int futex_requeue(int *addr, int val, int val2, int *addr2, int flags);
 int futex_wake(int *addr, int val, int flags);
 

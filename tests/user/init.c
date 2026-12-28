@@ -342,6 +342,196 @@ static void test_threads()
     report("thread: is not a process", success);
 }
 
+/* -- Futex and timers ------------------------------------------------------ */
+static volatile int futexes[2] = { 0, 0 };
+static volatile int awake[8];
+static volatile int awake_count = 0;
+
+/* Remember the order of the tasks which are woken up */
+static void futex_thread(long value)
+{
+    long ret = futex_wait(&futexes[0], 0, 2000 * MSEC);
+    if (ret == 0)
+        awake[atomic_add(&awake_count, 1)] = value;
+    exit(ret == 0 ? 0 : 1);
+}
+
+/* Start threads which are waiting on the first futex, one after the other */
+static int start_waiters(long *pids, int count)
+{
+    int success = 1;
+    awake_count = 0;
+    for (int i = 0; i < count; ++i) {
+        pids[i] = thread(futex_thread, i + 1);
+        success = success && pids[i] > 0;
+        sleep_us(20 * MSEC);
+    }
+    return success && awake_count == 0;
+}
+
+static int wait_all(long *pids, int count)
+{
+    int success = 1;
+    for (int i = 0; i < count; ++i) {
+        struct exitinfo info = { -1, -1 };
+        success = wait(pids[i], &info, 0) == pids[i] && info.code == 0 && success;
+    }
+    return success;
+}
+
+/* Is the child woken up by our own futex ? */
+static int wake_child(const char *mode, volatile int *futex, long *ret)
+{
+    int fds[2];
+    struct exitinfo info = { -1, -1 };
+    long pid = start_child(0, fds, "futex", mode);
+    char ch = 0;
+    int success = pid > 0 && read(fds[0], &ch, 1) == 1 && ch == 'r';
+    sleep_us(50 * MSEC);
+    *ret = futex_wake(futex, 1);
+    success = success && wait(pid, &info, 0) == pid && info.signum == 0;
+    close_pipe(fds);
+    return success ? info.code : -1;
+}
+
+static void test_futex()
+{
+    long pids[4], ret;
+    xtime_t start = now();
+    int success = futex_wait(&futexes[0], 1, 1000 * MSEC) == -1 && sys_errno == EAGAIN;
+    report("futex: don't wait if the value has changed", success && now() - start < 100 * MSEC);
+
+    start = now();
+    success = futex_wait(&futexes[0], 0, 50 * MSEC) == -1 && sys_errno == ETIMEDOUT;
+    xtime_t elapsed = now() - start;
+    report("futex: timeout", success && elapsed >= 50 * MSEC && elapsed < 200 * MSEC);
+
+    success = futex_wake(&futexes[0], 1) == 0;
+    success = start_waiters(pids, 3) && success;
+    success = futex_wake(&futexes[0], 2) == 2 && success;
+    sleep_us(50 * MSEC);
+    success = success && awake_count == 2;
+    success = futex_wake(&futexes[0], 5) == 1 && success;
+    success = wait_all(pids, 3) && success && awake_count == 3;
+    report("futex: wake up the number of tasks asked", success);
+    success = success && awake[0] == 1 && awake[1] == 2 && awake[2] == 3;
+    report("futex: the first to wait is the first to wake up", success);
+
+    success = start_waiters(pids, 4);
+    success = futex_requeue(&futexes[0], 1, 2, &futexes[1]) == 1 && success;
+    success = futex_wake(&futexes[0], 9) == 1 && success;
+    sleep_us(50 * MSEC);
+    success = success && awake_count == 2;
+    success = futex_wake(&futexes[1], 9) == 2 && success;
+    success = wait_all(pids, 4) && success;
+    report("futex: move tasks to another futex", success && awake_count == 4);
+
+    int *page = mmap_at(FUTEX_PAGE, 4096, MAP_ANONYMOUS | MAP_FIXED | PROT_READ | PROT_WRITE, -1, 0);
+    page[0] = 0;
+    success = wake_child("private", page, &ret) == 0 && ret == 0;
+    report("futex: another process with the same address", success);
+    munmap(page, 4096);
+
+    int fd = open(child_path, O_RDONLY);
+    page = mmap_at(0, 4096, MAP_SHARED | PROT_READ, fd, 0);
+    success = wake_child("shared", page, &ret) == 1 && ret == 1;
+    report("futex: on a file shared by two processes", success);
+    munmap(page, 4096);
+    close(fd);
+
+    success = syscall(SYS_FUTEX_WAIT, (long)&futexes[0] + 1, 0, (long)&elapsed, 0, 0) == -1;
+    report("futex: wrong alignment", success && sys_errno == EINVAL);
+}
+
+/* The next ones block an older kernel */
+static void test_futex_limits()
+{
+    long pids[1];
+    int success = futex_wait(&futexes[0], 0, 0) == -1 && sys_errno == ETIMEDOUT;
+    report("futex: no time to wait", success);
+
+    success = start_waiters(pids, 1);
+    success = futex_requeue(&futexes[0], 0, 1, &futexes[0]) == 0 && success;
+    success = futex_wake(&futexes[0], 1) == 1 && success;
+    report("futex: move tasks to the same futex", wait_all(pids, 1) && success);
+}
+
+static volatile int mutex = 0;
+static volatile int counter = 0;
+#define LOCKERS 4
+#define LOCKS 400
+
+/* Same algorithm as the C library */
+static void lock()
+{
+    int value = atomic_replace(&mutex, 0, 1);
+    if (value == 1)
+        value = atomic_swap(&mutex, 2);
+    while (value != 0) {
+        futex_wait(&mutex, 2, -1);
+        value = atomic_swap(&mutex, 2);
+    }
+}
+
+static void unlock()
+{
+    if (atomic_swap(&mutex, 0) == 2)
+        futex_wake(&mutex, 1);
+}
+
+static void lock_thread(long value)
+{
+    for (int i = 0; i < LOCKS; ++i) {
+        lock();
+        int read = counter;
+        if (i % 16 == value)
+            sleep_us(0); /* Let the others try to get the lock */
+        counter = read + 1;
+        unlock();
+    }
+    exit(0);
+}
+
+static void test_locks()
+{
+    long pids[LOCKERS];
+    int success = 1;
+    for (int i = 0; i < LOCKERS; ++i) {
+        pids[i] = thread(lock_thread, i);
+        success = success && pids[i] > 0;
+    }
+    success = wait_all(pids, LOCKERS) && success;
+    report("futex: a lock used by many threads", success && counter == LOCKERS * LOCKS);
+}
+
+static void long_thread(long value)
+{
+    /* On 32 bits, that would be 20 ms */
+    futex_wait(&futexes[0], 0, (1LL << 32) + 20 * MSEC);
+    awake_count++;
+    exit(value);
+}
+
+static void test_timers()
+{
+    /* The clock changes every 10 ms, so look for the worst case */
+    int success = 1;
+    for (int i = 1; i <= 25 && success; ++i) {
+        for (volatile int j = 0; j < i * 20000; ++j);
+        xtime_t start = now();
+        sleep_us(i * 1700);
+        success = now() - start >= i * 1700;
+    }
+    report("timer: never sleep less than asked", success);
+
+    awake_count = 0;
+    long pid = thread(long_thread, 0);
+    sleep_us(150 * MSEC);
+    success = pid > 0 && awake_count == 0;
+    futex_wake(&futexes[0], 1);
+    report("timer: more than 32 bits", wait_all(&pid, 1) && success);
+}
+
 static int put_text(char *line, int len, const char *text)
 {
     while (*text)
@@ -891,6 +1081,15 @@ static int leak_sleep()
     return 0;
 }
 
+static int leak_futex()
+{
+    long pids[2];
+    int success = start_waiters(pids, 2);
+    success = futex_requeue(&futexes[0], 1, 1, &futexes[1]) == 1 && success;
+    success = futex_wake(&futexes[1], 1) == 1 && success;
+    return wait_all(pids, 2) && success && futex_wait(&futexes[0], 0, 1) == -1 ? 0 : -1;
+}
+
 static int leak_spawn()
 {
     int fds[2];
@@ -944,6 +1143,7 @@ static int leak_thread()
 static void test_leaks()
 {
     test_leak("sleep", leak_sleep);
+    test_leak("wait on a futex", leak_futex);
     test_leak("open a pipe", leak_pipe);
     test_leak("map memory", leak_memory);
     test_leak("change the access of memory", leak_mprotect);
@@ -1010,6 +1210,10 @@ int main(int argc, char **argv)
     test_orphans();
     test_pipe_end();
     test_threads();
+    test_futex();
+    test_locks();
+    test_timers();
+    test_futex_limits();
     test_leaks();
 
     print(failures == 0 ? "[DONE] success" : "[DONE] failure");

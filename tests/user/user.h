@@ -86,6 +86,7 @@ struct exitinfo {
 #define ENOEXEC 8
 #define EBADF 9
 #define ECHILD 10
+#define EAGAIN 11
 #define ENOMEM 12
 #define EACCES 13
 #define EFAULT 14
@@ -93,6 +94,7 @@ struct exitinfo {
 #define EINVAL 22
 #define EPIPE 32
 #define ENOTSUP 95
+#define ETIMEDOUT 110
 
 /* Same as on include/kernel/mman.h */
 #define PROT_NONE 0
@@ -106,6 +108,9 @@ struct exitinfo {
 #define MAP_POPULATE 0x4000
 #define MAP_STACK 0x8000
 #define MAP_HEAP 0x40000
+
+/* Where two processes have a futex at the same address */
+#define FUTEX_PAGE ((void *)0x60000000)
 
 /* Error of the last system call */
 static long sys_errno;
@@ -148,6 +153,23 @@ static inline long thread(void (*entry)(long), long param)
 static inline long wait(long pid, struct exitinfo *info, int flags)
 {
     return syscall(SYS_WAIT, pid, (long)info, flags, 0, 0);
+}
+
+/* Wait if `*addr` is still `val`, forever with a negative timeout */
+static inline long futex_wait(volatile int *addr, int val, xtime_t timeout)
+{
+    return syscall(SYS_FUTEX_WAIT, (long)addr, val, (long)&timeout, 0, 0);
+}
+
+static inline long futex_wake(volatile int *addr, int count)
+{
+    return syscall(SYS_FUTEX_WAKE, (long)addr, count, 0, 0, 0);
+}
+
+/* Wake up `count` tasks, the `others` ones will wait on another futex */
+static inline long futex_requeue(volatile int *addr, int count, int others, volatile int *target)
+{
+    return syscall(SYS_FUTEX_REQUEUE, (long)addr, count, others, (long)target, 0);
 }
 
 static inline long read(int fd, void *buf, int len)
@@ -211,6 +233,25 @@ static inline xtime_t now()
     xtime_t time = 0;
     syscall(SYS_XTIME, 0, (long)&time, 0, 0, 0);
     return time;
+}
+
+/* Those give the previous value (the compiler has none of them for i386) */
+static inline int atomic_swap(volatile int *ptr, int value)
+{
+    __asm__ volatile("xchg %0, %1" : "+r"(value), "+m"(*ptr) : : "memory");
+    return value;
+}
+
+static inline int atomic_add(volatile int *ptr, int value)
+{
+    __asm__ volatile("lock; xadd %0, %1" : "+r"(value), "+m"(*ptr) : : "memory");
+    return value;
+}
+
+static inline int atomic_replace(volatile int *ptr, int expected, int value)
+{
+    __asm__ volatile("lock; cmpxchg %2, %1" : "+a"(expected), "+m"(*ptr) : "r"(value) : "memory");
+    return expected;
 }
 
 static inline int length(const char *str)

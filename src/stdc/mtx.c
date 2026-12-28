@@ -44,7 +44,7 @@ int mtx_lock(mtx_t *mutex)
 int mtx_timedlock(mtx_t *restrict mutex, const struct timespec *restrict time_point)
 {
     int i, s = 0;
-    long timeout = time_point->tv_sec < 0 ? -1 : TMSPEC_TO_USEC(*time_point);
+    xtime_t timeout = time_point->tv_sec < 0 ? -1 : TMSPEC_TO_USEC(*time_point);
 
     /* spin and try to take lock */
     for (i = 0; i < 100; i++) {
@@ -70,12 +70,13 @@ int mtx_timedlock(mtx_t *restrict mutex, const struct timespec *restrict time_po
         futex_wait((int *)&mutex->value, 2, timeout, mutex->flags);
         s = atomic_xchg(&mutex->value, 2);
 
-        if (time_point->tv_sec >= 0) {
+        /* even late, once we have the lock we must keep it */
+        if (s != 0 && time_point->tv_sec >= 0) {
             xtime_t now = xtime_read(XTIME_CLOCK);
             xtime_t elapsed = now - start;
             start = now;
-            timeout -= (long)elapsed;
-            if (timeout <= 0 || elapsed >= LONG_MAX)
+            timeout -= elapsed;
+            if (timeout <= 0)
                 return thrd_timedout;
         }
     }

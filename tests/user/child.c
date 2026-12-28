@@ -187,6 +187,23 @@ static int do_threads()
     return 0;
 }
 
+/* Wait on a futex at the address chosen by our parent, on private memory or on
+ * the file of this program. Returns 1 if someone wakes us up. */
+static int do_futex(const char *program, int shared)
+{
+    int *futex;
+    if (shared)
+        futex = mmap_at(0, 4096, MAP_SHARED | PROT_READ, open(program, O_RDONLY), 0);
+    else
+        futex = mmap_at(FUTEX_PAGE, 4096, MAP_ANONYMOUS | MAP_FIXED | PROT_READ | PROT_WRITE, -1, 0);
+    if ((long)futex == -1)
+        return 2;
+    write(1, "r", 1);
+    if (futex_wait(futex, *futex, 300 * MSEC) == 0)
+        return 1;
+    return sys_errno == ETIMEDOUT ? 0 : 3;
+}
+
 static int number(const char *text)
 {
     int value = 0;
@@ -221,6 +238,8 @@ int main(int argc, char **argv)
         return do_orphans(argv[0]);
     else if (equals(mode, "threads"))
         return do_threads();
+    else if (equals(mode, "futex"))
+        return do_futex(argv[0], equals(argv[2], "shared"));
     else
         answer(equals(mode, "hello"));
     return 0;

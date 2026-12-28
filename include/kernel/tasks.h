@@ -29,9 +29,6 @@
 #include <kernel/arch.h>
 #include <kernel/dlib.h>
 
-#define FUTEX_CREATE 1
-#define FUTEX_SHARED 2
-
 #define KEEP_FS 1
 #define KEEP_FSET 2
 #define KEEP_VM 4
@@ -89,12 +86,12 @@ struct scheduler {
 struct masterclock {
     llhead_t list;
     splock_t lock;
-    splock_t tree_lock;
-    bbtree_t tree;
+    bbtree_t tree; /* Futexes of the kernel */
+    bbtree_t shared; /* Futexes on shared memory */
     xtime_t wall;
     xtime_t boot;
     xtime_t monotonic;
-    xtime_t next_advent;
+    xtime_t next_advent; /* Time of the next timer, or zero */
 
     int last_state;
     xtime_t last_time;
@@ -161,8 +158,7 @@ struct advent
     void *object;
     llnode_t node;
 
-    void (*wake)(masterclock_t *, advent_t *);
-    void (*dtor)(masterclock_t *, advent_t *);
+    void (*wake)(masterclock_t *, advent_t *); /* Called with the clock locked */
 };
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
@@ -218,12 +214,12 @@ void *resx_get(streamset_t *strms, int type, int handle);
 int resx_remove(streamset_t *strms, int handle);
 
 
-int futex_wait(int *addr, int val, long timeout, int flags);
+int futex_wait(int *addr, int val, xtime_t timeout, int flags);
 int futex_requeue(int *addr, int val, int val2, int *addr2, int flags);
 int futex_wake(int *addr, int val, int flags);
 
 void itimer_create(inode_t *ino, long delay, long interval);
-xtime_t sleep_timer(long timeout);
+xtime_t sleep_timer(xtime_t timeout);
 
 
 masterclock_t *clock_init(xtime_t now);

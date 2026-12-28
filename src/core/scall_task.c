@@ -84,6 +84,10 @@ static int check_futex(int *addr)
 {
     if (vmsp_check(__current->vmsp, addr, sizeof(int), VM_RD) != 0)
         return -1;
+    if ((size_t)addr % sizeof(int) != 0) {
+        errno = EINVAL;
+        return -1;
+    }
     (void)*(volatile int *)addr;
     return 0;
 }
@@ -94,7 +98,11 @@ long sys_futex_wait(int *addr, int val, xtime_t *timeout, int flags)
         return -1;
     if (vmsp_check(__current->vmsp, timeout, sizeof(xtime_t), VM_RD) != 0)
         return -1;
-    return futex_wait(addr, val, *timeout, flags);
+    int ret = futex_wait(addr, val, *timeout, flags);
+    if (ret == 0)
+        return 0;
+    errno = ret;
+    return -1;
 }
 
 long sys_futex_requeue(int *addr, int val, int val2, int *addr2, int flags)

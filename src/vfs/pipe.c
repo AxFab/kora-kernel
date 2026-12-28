@@ -133,6 +133,18 @@ static void pipe_break(pipe_t *pipe)
     mtx_unlock(&pipe->mutex);
 }
 
+/* An interruption can't wait for the task it has interrupted, so it must give up
+ * when the pipe is already in use. */
+static int pipe_lock(pipe_t *pipe, int flags)
+{
+    if ((flags & IO_NOBLOCK) == 0)
+        return mtx_lock(&pipe->mutex);
+    if (mtx_trylock(&pipe->mutex) == thrd_success)
+        return 0;
+    errno = EWOULDBLOCK;
+    return -1;
+}
+
 int pipe_write(inode_t *ino, const char *buf, size_t len, xoff_t off, int flags)
 {
     pipe_t *pipe = ino->fl_data;
@@ -142,7 +154,8 @@ int pipe_write(inode_t *ino, const char *buf, size_t len, xoff_t off, int flags)
         return -1;
     }
     int bytes = 0;
-    mtx_lock(&pipe->mutex);
+    if (pipe_lock(pipe, flags) != 0)
+        return -1;
     if (flags & IO_NOBLOCK && len > pipe->size - pipe->avail) {
         while (len > pipe->size - pipe->avail && pipe->size * 2 <= pipe->max_size)
             pipe_resize_unlock_(pipe, MIN(pipe->size * 2, pipe->max_size));
@@ -207,7 +220,8 @@ int pipe_read(inode_t *ino, char *buf, size_t len, xoff_t off, int flags)
     pipe_t *pipe = ino->fl_data;
     (void)off;
     int bytes = 0;
-    mtx_lock(&pipe->mutex);
+    if (pipe_lock(pipe, flags) != 0)
+        return -1;
     if (flags & IO_NOBLOCK && len > pipe->avail) {
         mtx_unlock(&pipe->mutex);
         errno = EWOULDBLOCK;

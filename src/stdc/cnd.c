@@ -39,7 +39,7 @@ int cnd_init(cnd_t *cond)
 int cnd_signal(cnd_t *cond)
 {
     /* we are waking someone up */
-    cond->seq++;
+    atomic_inc(&cond->seq);
     futex_wake((int *)&cond->seq, 1, 0);
     return 0;
 }
@@ -53,7 +53,7 @@ int cnd_broadcast(cnd_t *cond)
         return 0;
 
     /* we are waking everyone up */
-    cond->seq++;
+    atomic_inc(&cond->seq);
     futex_requeue((int *)&cond->seq, 1, INT_MAX, (int *)&mutex->value, cond->flags);
     return 0;
 }
@@ -70,7 +70,7 @@ int cnd_wait(cnd_t *cond, mtx_t *mutex)
 /* blocks on a condition variable, with a timeout */
 int cnd_timedwait(cnd_t *restrict cond, mtx_t *restrict mutex, const struct timespec *restrict time_point)
 {
-    long timeout = time_point->tv_sec < 0 ? -1 : TMSPEC_TO_USEC(*time_point);
+    xtime_t timeout = time_point->tv_sec < 0 ? -1 : TMSPEC_TO_USEC(*time_point);
     int seq = cond->seq;
     if (cond->mtx != mutex) {
         if (cond->mtx)

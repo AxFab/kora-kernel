@@ -40,7 +40,13 @@ struct
 } _;
 
 
-int vfs_write(inode_t *ino, const char *buf, size_t size, xoff_t off, int flags) { return -1; }
+static int timer_events = 0; // Count what the timers send
+
+int vfs_write(inode_t *ino, const char *buf, size_t size, xoff_t off, int flags)
+{
+    timer_events++;
+    return size;
+}
 void vfs_usage(inode_t *ino, int access, int count) {}
 void vfs_close_vfs(fs_anchor_t *fsanchor) { }
 inode_t *vfs_open_inode(inode_t *ino) { return  ino; }
@@ -104,6 +110,10 @@ int vmsp_unmap(vmsp_t *vmsp, size_t base, size_t length) { return 0; }
 
 size_t vmsp_map(vmsp_t *vmsp, size_t address, size_t length, void *ptr, xoff_t offset, int flags) { return 0; }
 
+bool vmsp_is_shared(vmsp_t *vmsp, size_t address) { return false; }
+
+size_t mmu_read(size_t vaddr) { return 0; }
+
 void mmu_context(vmsp_t *mspace) {}
 // void mmu_context() {}
 
@@ -150,15 +160,11 @@ bool __is_userspace(task_t *task)
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
 
-void advent_register(masterclock_t *clock, advent_t *advent, long timeout, long interval);
-
-void advent_unregister(masterclock_t *clock, advent_t *advent);
-
-void advent_pause_task(masterclock_t *clock, advent_t *advent, long timeout);
+void advent_pause_task(masterclock_t *clock, advent_t *advent, xtime_t timeout);
 
 void advent_resume_task(masterclock_t *clock, advent_t *advent);
 
-int futex_wait(int *addr, int val, long timeout, int flags);
+int futex_wait(int *addr, int val, xtime_t timeout, int flags);
 
 int futex_requeue(int *addr, int val, int val2, int *addr2, int flags);
 
@@ -166,7 +172,7 @@ int futex_wake(int *addr, int val, int flags);
 
 void itimer_create(inode_t *ino, long delay, long interval);
 
-xtime_t sleep_timer(long timeout);
+xtime_t sleep_timer(xtime_t timeout);
 
 masterclock_t *clock_init(xtime_t now);
 
@@ -428,18 +434,37 @@ void __dtor_advent(masterclock_t *clock, advent_t *advent)
     kfree(advent);
 }
 
+/* The clock is already locked */
+void __wake_advent(masterclock_t *clock, advent_t *advent)
+{
+    scheduler_add(&__scheduler, advent->task);
+    __dtor_advent(clock, advent);
+}
+
 int do_wait(void *ctx, size_t *params)
 {
     char *store = (char *)params[0];
     size_t timeout = params[1];
 
     advent_t *advent = kalloc(sizeof(advent_t));
-    advent->wake = advent_resume_task;
-    advent->dtor = __dtor_advent;
+    advent->wake = __wake_advent;
     advent->object = strdup(store);
 
     cli_store(store, advent, ST_ADVENT);
     advent_pause_task(_.mclock, advent, timeout);
+    return 0;
+}
+
+/* Create a timer, and count its messages after some ticks of 10 ms */
+int do_itimer(void *ctx, size_t *params)
+{
+    int expected = params[3];
+    timer_events = 0;
+    itimer_create((inode_t *)0x1000, params[0] * 1000, params[1] * 1000);
+    for (size_t i = 0; i < params[2]; ++i)
+        clock_ticks(_.mclock, 10000);
+    if (timer_events != expected)
+        return cli_error("Got %d messages, expected %d", timer_events, expected);
     return 0;
 }
 
@@ -450,7 +475,7 @@ int do_awake(void *ctx, size_t *params)
     if (advent == NULL)
         return cli_error("Unable to find the element");
     advent_resume_task(_.mclock, advent);
-    advent->dtor(_.mclock, advent);
+    __dtor_advent(_.mclock, advent);
     return 0;
 }
 
@@ -488,6 +513,11 @@ int teardown()
         task_stop(0);
     }
 
+    // The timers which never stop
+    advent_t *advent;
+    while ((advent = ll_dequeue(&_.mclock->list, advent_t, tm_node)) != NULL)
+        kfree(advent);
+
     // The tasks without parent
     __current = NULL;
     while (task_wait(-1, NULL, TWAIT_ALL | WAIT_NOHANG) > 0);
@@ -516,6 +546,7 @@ cli_cmd_t __commands[] = {
     { "KILL", "", { ARG_INT, ARG_STR, 0, 0, 0 }, (void *)do_kill, 2 },
 
     { "WAIT", "", { ARG_STR, ARG_INT, 0, 0, 0 }, (void *)do_wait, 1 },
+    { "ITIMER", "", { ARG_INT, ARG_INT, ARG_INT, ARG_INT, 0 }, (void *)do_itimer, 4 },
     { "AWAKE", "", { ARG_STR, 0, 0, 0, 0 }, (void *)do_awake, 1 },
 
     CLI_END_OF_COMMANDS,

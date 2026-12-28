@@ -245,26 +245,6 @@ int e1000_irq_handler(e1000_device_t *ifnet)
 //     PCI_rd32(pci, 0, REG_STATUS); /* Flush */
 // }
 
-static uint32_t e1000_eeprom_read(struct PCI_device *pci, uint8_t addr)
-{
-    bool has_eeprom = false;
-    uint16_t data = 0;
-    uint32_t tmp = 0;
-    if (has_eeprom)
-    {
-        PCI_wr32(pci, 0, REG_EERD, ((uint32_t)addr << 8) | 1);
-        while(!((tmp = PCI_rd32(pci, 0, REG_EERD)) & (1 << 4)));
-    }
-    else
-    {
-        PCI_wr32(pci, 0, REG_EERD, ((uint32_t)addr << 2) | 1);
-        while(!((tmp = PCI_rd32(pci, 0, REG_EERD)) & (1 << 1)));
-    }
-    data = (uint16_t)(tmp >> 16) & 0xFFFF;
-    return data;
-}
-
-
 static int e1000_read_mac(struct PCI_device *pci, uint8_t *mac)
 {
     int i;

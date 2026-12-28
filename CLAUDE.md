@@ -351,7 +351,11 @@ IPv4 and higher protocols live in `drivers/net/ip4/`:
   typed resources (`RESX_FILE`, `RESX_DIR`).
 - **`clock.c`** — Master clock (`masterclock_t`).  Tracks wall time,
   boot time, monotonic time.  `clock_ticks()` drives the scheduler
-  quantum.  `sleep_timer()` / `itimer_create()` for timed waits.
+  quantum.  `sleep_timer()` / `itimer_create()` for timed waits.  The
+  timers and the futexes share `masterclock_t::lock`.  A futex exists only
+  while a task waits on it, and is known by its address: per process
+  (`vmsp_t::futexes`), for the kernel, or by the physical address for a
+  shared file mapping.  Waiters wake up in order of arrival.
 - **`elf.c`** — ELF32 userspace program loader (parses PT_LOAD segments,
   sets up VM mappings).
 - **`dlib.c`** — Per-process dynamic library context (symbol table,
@@ -497,6 +501,8 @@ The `.ksymbols` ELF section holds pointers to all `kapi_t` records;
 - **Process end**: `exit` only ends the calling task, the other threads of
   the process continue.  A thread nobody waits for stays a zombie until its
   creator ends.  A fault inside the kernel loses the resources of the task.
+- **Interrupt handlers**: They must write on a pipe with `IO_NOBLOCK`.  The
+  message is lost if the interrupted task was using the same pipe.
 - **Multi-user / ACL**: `user_t` exists but is always `NULL` in practice;
   no permission checks.
 - **Swap**: Not implemented.

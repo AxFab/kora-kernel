@@ -73,6 +73,7 @@ typedef struct page_sharing page_sharing_t;
 
 ///* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 vma_t *vmsp_find_area(vmsp_t *vmsp, size_t address);
+bool vmsp_is_shared(vmsp_t *vmsp, size_t address);
 size_t vmsp_map(vmsp_t *vmsp, size_t address, size_t length, void *ptr, xoff_t offset, int flags);
 int vmsp_unmap(vmsp_t *vmsp, size_t base, size_t length);
 int vmsp_protect(vmsp_t *vmsp, size_t base, size_t length, int flags);
@@ -211,6 +212,7 @@ struct vmsp
     atomic_int usage;  /* Usage counter */
     atomic_int holders;  /* Who might still use the directory, see vmsp_leave() */
     bbtree_t tree;  /* Binary tree of VMAs sorted by addresses */
+    bbtree_t futexes;  /* Futexes of the process, protected by the clock */
     size_t directory;  /* Page global directory */
     size_t lower_bound;  /* Lower bound of the address space */
     size_t upper_bound;  /* Upper bound of the address space */

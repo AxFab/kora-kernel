@@ -361,6 +361,16 @@ vma_t *vmsp_find_area(vmsp_t *vmsp, size_t address)
     return vma;
 }
 
+/* Is this address the same memory for all the processes which map it ? */
+bool vmsp_is_shared(vmsp_t *vmsp, size_t address)
+{
+    splock_lock(&vmsp->lock);
+    vma_t *vma = vmsp_find_area(vmsp, address);
+    bool shared = vma != NULL && vma->ops == &vma_ops_file;
+    splock_unlock(&vmsp->lock);
+    return shared;
+}
+
 /* Cut a VMA in two parts, returns the second one which starts at `address` */
 static vma_t *vma_split(vmsp_t *vmsp, vma_t *vma, size_t address)
 {
@@ -544,6 +554,7 @@ static vmsp_t *vmsp_build()
 {
     vmsp_t *vmsp = kalloc(sizeof(vmsp_t));
     bbtree_init(&vmsp->tree);
+    bbtree_init(&vmsp->futexes);
     splock_init(&vmsp->lock);
     vmsp->usage = 1;
     vmsp->holders = 1;
