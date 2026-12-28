@@ -40,6 +40,7 @@ struct mboot_module {
     void *start;
     void *end;
     char *string;
+    uint32_t rsvd;
 };
 
 #define GRUB_MEM_BOUND  (1 << 0)
@@ -74,7 +75,7 @@ void mboot_modules()
 {
     if (mboot_table->flags & GRUB_MODULES) {
         struct mboot_module *mods = (struct mboot_module *)mboot_table->mods_addr;
-        for (int i = 0; i < (int)mboot_table->mods_count; ++i) {
+        for (int i = 0; i < (int)mboot_table->mods_count; ++i, ++mods) {
             char tmp [12];
             size_t len = (size_t)(((char *)mods->end) - ((char *)mods->start));
             kprintf(-1, "Module preloaded [%s] '%s'\n", sztoa(len), mods->string);

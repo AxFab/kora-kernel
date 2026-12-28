@@ -51,7 +51,7 @@ long sys_close(int fd)
         errno = EBADF;
         return -1;
     }
-    file_close(file);
+    resx_remove(__current->fset, fd);
     return 0;
 }
 
@@ -147,7 +147,8 @@ long sys_write(int fd, const char *buf, int len)
         return -1;
 
     if (fd == 1 || fd == 2) {
-        kprintf(-1, "Task%d] %s\n", __current->pid, buf);
+        /* The text of an application might not be terminated */
+        kprintf(-1, "Task%d] %.*s\n", __current->pid, len, buf);
     }
 
     file_t *file = resx_get(__current->fset, RESX_FILE, fd);

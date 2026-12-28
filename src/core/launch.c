@@ -124,6 +124,30 @@ static int kloader_open_module(const char *name, inode_t *ino)
 }
 
 
+/* Look for a program 'bin/init' on the ramdisks, to run it instead of the system */
+static int kloader_start_init(int volumes)
+{
+    char path[32];
+    const char *args[] = { NULL, };
+    for (int i = 0; i < volumes; ++i) {
+        snprintf(path, 32, "/mnt/boot%d/bin/init", i);
+        inode_t *ino = vfs_search_ino(__current->fsa, path, __current->user, true);
+        if (ino == NULL)
+            continue;
+        vfs_close_inode(ino);
+
+        inode_t *null = vfs_search_ino(__current->fsa, "/null", __current->user, true);
+        if (null == NULL)
+            return -1;
+        inode_t *nodes[3] = { null, null, null };
+        kprintf(KL_MSG, "Start program %s\n", path);
+        size_t pid = task_spawn(path, args, nodes);
+        vfs_close_inode(null);
+        return pid != 0 ? 0 : -1;
+    }
+    return -1;
+}
+
 _Noreturn void kloader()
 {
     char *buffer = kalloc(256);
@@ -135,6 +159,7 @@ _Noreturn void kloader()
     __current->user = NULL;
 
     // Look for bootstrap drives (ramdisk-tar)
+    int volumes = 0;
     for (int i = 0; ; ++i) {
         snprintf(buffer, 256, "/mnt/boot%d", i);
         inode_t *ino = vfs_search_ino(__current->fsa, buffer, __current->user, true);
@@ -143,6 +168,7 @@ _Noreturn void kloader()
             break;
         }
 
+        volumes = i + 1;
         kprintf(KL_MSG, "Read dir %s\n", buffer);
         // Read directory
         void *ctx = vfs_opendir(__current->fsa, buffer, __current->user);
@@ -160,6 +186,12 @@ _Noreturn void kloader()
         }
 
         vfs_closedir(ctx);
+    }
+
+    // Without system, a ramdisk can provide the program to run
+    if (kloader_start_init(volumes) == 0) {
+        for (;;)
+            sleep_timer(SEC_TO_USEC(2));
     }
 
     // Look for main drive

@@ -56,7 +56,7 @@ long sys_sleep(xtime_t *timeout, xtime_t *remain)
         scheduler_switch(TS_READY);
     else {
         xtime_t rest = sleep_timer(*timeout);
-        if (*remain)
+        if (remain)
             *remain = rest;
     }
     errno = 0;
@@ -101,8 +101,13 @@ long sys_spawn(const char *program, const char **args, const char **envs, int *s
     // Lock fset..
     for (int i = 0; i < 3; ++i) {
         file = resx_get(__current->fset, RESX_FILE, streams[i]);
-        if (file != NULL)
-            inodes[i] = vfs_open_inode(file->ino);
+        if (file == NULL) {
+            while (i-- > 0)
+                vfs_close_inode(inodes[i]);
+            errno = EBADF;
+            return -1;
+        }
+        inodes[i] = vfs_open_inode(file->ino);
     }
     // Unlock fset
 

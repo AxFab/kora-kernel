@@ -135,8 +135,6 @@ void irq_unregister(int no, irq_handler_t func, void *data)
 
 void irq_enter(int no)
 {
-    if (no != 0)
-        kprintf(-1, "irq.%d\n", no);
     assert(no >= 0 && no < IRQ_COUNT);
     might_sleep();
     irq_disable();
@@ -169,8 +167,12 @@ void irq_fault(const char *name, unsigned signum)
     }
 
     kprintf(KL_ERR, "Task.%d] Failure on CPU%d: %s\n", __current->pid, cpu_no(), name);
-    if (signum != 0)
+    if (signum != 0) {
         task_raise(__current, signum);
+        // TODO -- Deliver the signal. Until then, the faulty instruction would
+        // be executed again forever.
+        task_stop(-(int)signum);
+    }
     scheduler_switch(TS_READY);
 }
 

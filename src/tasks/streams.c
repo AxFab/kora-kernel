@@ -62,7 +62,7 @@ void *resx_get(streamset_t *strms, int type, int handle)
     splock_lock(&strms->lock);
     resx_t *resx = bbtree_search_eq(&strms->tree, handle, resx_t, node);
     splock_unlock(&strms->lock);
-    return resx->type == type ? resx : NULL;
+    return resx != NULL && resx->type == type ? resx->data : NULL;
 }
 
 void resx_remove(streamset_t *strms, int handle)

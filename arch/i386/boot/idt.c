@@ -182,7 +182,7 @@ void x86_idt()
     x86_write_idesc(0x3F, 0x08, (uint32_t)int_irq31, INTGATE);
 
     // Syscalls entry
-    x86_write_idesc(0x40, 0x08, (uint32_t)int_syscall, INTGATE);
+    x86_write_idesc(0x40, 0x08, (uint32_t)int_syscall, INTGATE_USER);
 
     // APIC ISR
     x86_write_idesc(0x7B, 0x08, (uint32_t)int_isr123, INTGATE);

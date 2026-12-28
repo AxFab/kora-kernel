@@ -85,12 +85,13 @@ int vmsp_check_strarray(vmsp_t *vmsp, const char **str)
     splock_unlock(&vmsp->lock);
 
     size_t len = sizeof(char *);
-    for (int i = 0; len < max; ++i, len += sizeof(char*)) {
-        if (*str == NULL)
-            break;
-        if (vmsp_check_str(vmsp, *str, 4096) != 0)
+    for (int i = 0; len <= max; ++i, len += sizeof(char *)) {
+        if (str[i] == NULL)
+            return 0;
+        if (vmsp_check_str(vmsp, str[i], 4096) != 0)
             return -1;
     }
 
-    return len < max ? 0 : -1;
+    errno = EINVAL;
+    return -1;
 }

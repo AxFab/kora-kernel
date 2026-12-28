@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# scripts/test-user.sh
+#
+# Run the programs of tests/user on the kernel, under QEMU.
+#
+# The kernel and the programs are built inside the axfab/kora-gcc Docker image.
+# The programs are packed on a ramdisk (tar), given as a multiboot module: when
+# the kernel finds 'bin/init' there, it starts it.
+#
+# The drivers are not given: QEMU puts the modules just after the kernel, and a
+# larger ramdisk would overlap the video memory (0xA0000).
+#
+# Usage:
+#   scripts/test-user.sh [-s] [-v] [-t SECONDS]
+#
+# Options:
+#   -s          Skip the build of the kernel
+#   -v          Show all the log of the kernel
+#   -t SECONDS  Stop QEMU after this delay (default: 60)
+#
+# The result is 0 when all the tests succeed. The log is on build/user/serial.log
+# ------------------------------------------------------------------------------
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+DOCKER_IMAGE="axfab/kora-gcc:latest"
+CROSS="/i386-kora/bin/i386-kora-"
+OUT="build/user"
+SKIP=false
+VERBOSE=false
+DELAY=60
+
+while getopts "svt:h" opt; do
+    case "$opt" in
+        s) SKIP=true ;;
+        v) VERBOSE=true ;;
+        t) DELAY="$OPTARG" ;;
+        *) sed -n '/^# Usage:/,/^# ---/p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+    esac
+done
+
+for tool in docker qemu-system-i386; do
+    command -v "$tool" >/dev/null || { echo "'$tool' not found" >&2; exit 1; }
+done
+
+cd "$REPO_ROOT"
+rm -rf "$OUT"
+mkdir -p "$OUT/bin"
+
+# -- Build ---------------------------------------------------------------------
+echo "==> Build"
+BUILD="set -e"
+if ! $SKIP; then
+    BUILD="$BUILD
+        make -j4 target=i386-pc-kora CROSS=$CROSS NOCOV=y NODEPS=y"
+fi
+BUILD="$BUILD
+    for file in tests/user/*.c; do
+        ${CROSS}gcc -std=gnu99 -O1 -Wall -ffreestanding -fPIC -fvisibility=hidden \\
+            -nostdlib -shared -Wl,-Bsymbolic -Wl,-e,_start \\
+            -o $OUT/bin/\$(basename \$file .c) \$file
+    done"
+if ! docker run --rm -v "$REPO_ROOT:/src" -w /src "$DOCKER_IMAGE" \
+        bash -c "$BUILD" >"$OUT/build.log" 2>&1; then
+    tail -n 30 "$OUT/build.log"
+    exit 1
+fi
+
+# -- Ramdisk -------------------------------------------------------------------
+# COPYFILE_DISABLE avoids the "._name" entries added by macOS
+export COPYFILE_DISABLE=1
+(cd "$OUT" && tar cf user.tar bin)
+
+# -- Run -----------------------------------------------------------------------
+echo "==> Run"
+LOG="$OUT/serial.log"
+: >"$LOG"
+qemu-system-i386 -kernel bin/kora-i386.krn \
+    -initrd "$OUT/user.tar" \
+    -serial "file:$LOG" -display none -no-reboot -net none -smp 2 -m 64 \
+    >"$OUT/qemu.log" 2>&1 &
+QEMU=$!
+trap 'kill $QEMU 2>/dev/null || true' EXIT
+
+END=$((SECONDS + DELAY))
+while [ $SECONDS -lt $END ] && kill -0 $QEMU 2>/dev/null; do
+    grep -aq '\[DONE\]\|Assertion failed' "$LOG" && break
+    sleep 0.5
+done
+sleep 0.5
+
+# -- Results -------------------------------------------------------------------
+if $VERBOSE; then
+    cat "$LOG"
+fi
+grep -a -o '\[ OK \].*\|\[FAIL\].*\|Assertion failed.*' "$LOG" || true
+
+if grep -aq '\[DONE\] success' "$LOG"; then
+    echo "==> Success"
+    exit 0
+elif grep -aq '\[DONE\]' "$LOG"; then
+    echo "==> Some tests failed, see $LOG" >&2
+else
+    echo "==> The kernel didn't finish the tests, last lines of $LOG:" >&2
+    tail -n 15 "$LOG" >&2
+    cat "$OUT/qemu.log" >&2
+fi
+exit 1

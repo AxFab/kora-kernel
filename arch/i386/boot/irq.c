@@ -39,6 +39,7 @@ struct regs {
     uint32_t edx;
     uint32_t ecx;
     uint32_t eax;
+    uint32_t frame; /* EBP, as pushed by SAVE_REGS */
     uint32_t eip;
     uint16_t cs, unused_c;
     uint32_t eflags;
@@ -115,11 +116,24 @@ void x86_fault(int no, regs_t *regs)
     irq_fault(fault->name, fault->raise);
 }
 
+/* Some faults push an error code, just before the instruction pointer */
+static void dump_x86_error_regs(regs_t *regs)
+{
+    uint32_t *stack = &regs->eip;
+    regs_t copy = *regs;
+    copy.eip = stack[1];
+    copy.cs = stack[2];
+    copy.eflags = stack[3];
+    copy.esp = stack[4];
+    copy.ss = stack[5];
+    dump_x86_regs(&copy);
+}
+
 void x86_error(int no, int code, regs_t *regs)
 {
     x86fault_t *fault = &x86_exceptions[MIN(0x17, (unsigned)no)];
     kprintf(-1, "\033[31m#GP: %d\033[0m\n", code);
-    dump_x86_regs(regs);
+    dump_x86_error_regs(regs);
     irq_fault(fault->name, fault->raise);
 }
 
@@ -132,15 +146,18 @@ void x86_pgflt(size_t vaddr, int code, regs_t *regs)
     bool missing = (code & x86_PFEC_PRST) == 0;
     bool write = code & x86_PFEC_WR;
 
+    // The memory of the kernel can't be used by applications
+    bool forbidden = (code & x86_PFEC_USR) && vmsp == __mmu.kspace;
+
     // Check we don't have just a table copy to do
-    if (missing && vaddr >= __mmu.kspace->lower_bound && vaddr < __mmu.kspace->upper_bound) {
+    if (!forbidden && missing && vaddr >= __mmu.kspace->lower_bound && vaddr < __mmu.kspace->upper_bound) {
         mmu_ktables(vaddr);
         size_t page = mmu_read(vaddr);
         if (page != 0)
             return;
     }
 
-    int ret = vmsp_resolve(vmsp, vaddr, missing, write);
+    int ret = forbidden ? -1 : vmsp_resolve(vmsp, vaddr, missing, write);
     if (ret != 0) {
         task_raise(__current, SIGSEGV);
         // TODO -- Sigsegv should crash application!
@@ -148,7 +165,7 @@ void x86_pgflt(size_t vaddr, int code, regs_t *regs)
         vmsp_display(__mmu.kspace);
         if (__mmu.uspace)
             vmsp_display(__mmu.uspace);
-        dump_x86_regs(regs);
+        dump_x86_error_regs(regs);
         irq_fault(fault->name, fault->raise);
         scheduler_switch(TS_ZOMBIE);
         // scheduler_switch(TS_READY);
@@ -173,13 +190,13 @@ extern volatile uint32_t *apic_ptr;
 
 void x86_irq(int no, regs_t *regs)
 {
-    irq_enter(no);
     /* When the I/O APIC + local APIC are in use EOI must go to the local APIC,
      * not to the legacy 8259 PIC (which has been masked off). */
     if (apic_ptr)
         apic_ptr[APIC_EOI] = 0;
     else
         pic_ack(no);
+    irq_enter(no);
     // kprintf(-1, "cpu%d - x86-IRQ %d\n", cpu_no(), no);
 }
 

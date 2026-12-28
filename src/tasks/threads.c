@@ -155,14 +155,15 @@ size_t task_spawn(const char *program, const char **args, inode_t **nodes)
         }
     }
 
-    len += sizeof(void *) * (count + 3);
+    len += sizeof(void *) * (count + 4); // argv ends with a NULL
     info->len = len;
     info->params = kalloc(len);
     info->params[0] = count;
     info->params[1] = 0; // &info->params[4];
     info->params[2] = 0; // environ
 
-    len = 3 + count;
+    info->params[3 + count] = 0;
+    len = 4 + count;
     info->params[3] = len; //(size_t)(&info->params[len]);
     strcpy((char *)&info->params[len], program);
     len += ALIGN_UP(strlen(program) + 1, 4) / 4;
@@ -189,7 +190,7 @@ size_t task_thread(const char *name, void *entry, void *params, size_t len, int 
     task_params_t *info = kalloc(sizeof(task_params_t));
     info->func = entry;
     info->start = false;
-    info->params = kalloc(sizeof(len));
+    info->params = kalloc(len);
     memcpy(info->params, params, len);
     info->len = len;
 

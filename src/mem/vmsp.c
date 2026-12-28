@@ -174,6 +174,7 @@ int vma_resolve(vmsp_t *vmsp, vma_t *vma, size_t vaddr, bool missing, bool write
         // Map new page
         vmsp->s_size--;
         vmsp->p_size++;
+        mmu_drop(vaddr);
         mmu_resolve(vaddr, page, VM_RW);
     }
 

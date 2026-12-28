@@ -1,0 +1,133 @@
+/*
+ *      This file is part of the KoraOS project.
+ *  Copyright (C) 2015  <Fabien Bavent>
+ *
+ *  This program is free software: you can redistribute it and/or modify
+ *  it under the terms of the GNU Affero General Public License as
+ *  published by the Free Software Foundation, either version 3 of the
+ *  License, or (at your option) any later version.
+ *
+ *  This program is distributed in the hope that it will be useful,
+ *  but WITHOUT ANY WARRANTY; without even the implied warranty of
+ *  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ *  GNU Affero General Public License for more details.
+ *
+ *  You should have received a copy of the GNU Affero General Public License
+ *  along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ *
+ *   - - - - - - - - - - - - - - -
+ */
+#include "user.h"
+
+/* Program started by 'init', what it does depends of its first argument.
+ * It answers on its output: 'y' when all is well, 'n' otherwise. */
+
+static volatile int data[1500] = { 100 };
+static volatile int zeros[3000];
+
+static void answer(int success)
+{
+    write(1, success ? "y" : "n", 1);
+}
+
+static void work(int count)
+{
+    for (volatile int i = 0; i < count; ++i);
+}
+
+/* Use the same variables as another process, but with other values */
+static void do_memory(int id)
+{
+    volatile int local = id;
+    int success = data[0] == 100;
+    for (int i = 0; i < 3000; ++i)
+        success = success && zeros[i] == 0;
+
+    for (int i = 0; i < 20 && success; ++i) {
+        data[0] = id * 1000 + i;
+        data[1499] = id * 2000 + i;
+        zeros[2999] = id * 3000 + i;
+        work(1000000);
+        if (i % 4 == 0)
+            sleep_us(MSEC);
+        success = data[0] == id * 1000 + i && data[1499] == id * 2000 + i;
+        success = success && zeros[2999] == id * 3000 + i && local == id;
+    }
+    answer(success);
+
+    /* Where is the stack? Two processes should give the same answer */
+    char text[8];
+    for (int i = 0; i < 8; ++i)
+        text[i] = 'a' + (((unsigned long)&local >> (i * 4)) & 0xF);
+    write(1, text, 8);
+}
+
+/* Keep the processor, without any wait */
+static void do_spin()
+{
+    xtime_t start = now();
+    while (now() - start < 400 * MSEC)
+        work(100000);
+    answer(1);
+}
+
+static void do_args(int argc, char **argv)
+{
+    answer(argc == 5 && equals(argv[2], "one") && equals(argv[3], "two words")
+           && equals(argv[4], "") && argv[5] == 0);
+}
+
+/* Read a lot of data on the input */
+static void do_read(int total)
+{
+    unsigned char buf[1000];
+    int success = 1;
+    int count = 0;
+    while (count < total && success) {
+        int len = read(0, buf, sizeof(buf));
+        success = len > 0;
+        for (int i = 0; i < len; ++i, ++count)
+            success = success && buf[i] == (unsigned char)(count * 7 + (count >> 8));
+    }
+    answer(success && count == total);
+}
+
+/* Do something forbidden, the next lines should never be executed */
+static void do_fault(const char *name)
+{
+    write(1, "r", 1);
+    if (equals(name, "null"))
+        *(volatile int *)0x10 = 1;
+    else if (equals(name, "unmapped"))
+        *(volatile int *)0xB0000000 = 1;
+    else if (equals(name, "kernel-read"))
+        (void)*(volatile int *)0xC0001000;
+    else if (equals(name, "kernel-write"))
+        *(volatile int *)0xC0001000 = 1;
+    else if (equals(name, "code"))
+        *(volatile char *)main = 0x90;
+    else if (equals(name, "divide")) {
+        volatile int zero = 0;
+        zero = 1 / zero;
+    } else if (equals(name, "privilege"))
+        __asm__ volatile("cli");
+    write(1, "s", 1);
+}
+
+int main(int argc, char **argv)
+{
+    const char *mode = argc > 1 ? argv[1] : "";
+    if (equals(mode, "memory"))
+        do_memory(argv[2][0]);
+    else if (equals(mode, "spin"))
+        do_spin();
+    else if (equals(mode, "args"))
+        do_args(argc, argv);
+    else if (equals(mode, "read"))
+        do_read(400000);
+    else if (equals(mode, "fault"))
+        do_fault(argv[2]);
+    else
+        answer(equals(mode, "hello"));
+    return 0;
+}
