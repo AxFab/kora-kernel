@@ -23,6 +23,8 @@
  * line for each test, which are read by 'scripts/test-user.sh' */
 
 static char child_path[64];
+static char missing_path[64];
+static char invalid_path[64];
 static int tests = 0;
 static int failures = 0;
 
@@ -91,6 +93,11 @@ static void test_spawn()
     streams[0] = 42;
     success = spawn(child_path, args, streams) <= 0;
     report("spawn: bad stream", success);
+    streams[0] = 0;
+    success = spawn("/mnt/not/here", args, streams) == -1 && sys_errno == ENOENT;
+    success = success && spawn(invalid_path, args, streams) == -1 && sys_errno == ENOEXEC;
+    success = success && spawn(missing_path, args, streams) == -1 && sys_errno == ENOEXEC;
+    report("spawn: give the reason of the failure", success);
     close_pipe(fds);
 
     success = 1;
@@ -171,6 +178,170 @@ static void test_fault(const char *name, const char *title)
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
 
+/* Wait for all the processes left by the previous tests */
+static void collect()
+{
+    while (wait(-1, 0, 0) > 0);
+}
+
+/* Run a process until its end, returns its exit code */
+static int run_child(const char *mode, const char *arg)
+{
+    const char *args[] = { mode, arg, 0 };
+    int streams[] = { 0, 1, 1 };
+    struct exitinfo info = { -100, -100 };
+    long pid = spawn(child_path, args, streams);
+    if (pid <= 0 || wait(pid, &info, 0) != pid || info.signum != 0)
+        return -100;
+    return info.code;
+}
+
+static long start_quiet(const char *mode, const char *arg)
+{
+    const char *args[] = { mode, arg, 0 };
+    int streams[] = { 0, 1, 1 };
+    return spawn(child_path, args, streams);
+}
+
+static int wait_failed(long pid, int flags, int error)
+{
+    return wait(pid, 0, flags) == -1 && sys_errno == error;
+}
+
+static void test_wait()
+{
+    struct exitinfo info = { -1, -1 };
+    collect();
+    report("wait: without any process", wait_failed(-1, 0, ECHILD));
+
+    int success = run_child("exit", "42") == 42 && run_child("exit", "0") == 0;
+    report("wait: get the exit code", success && run_child("exit", "-3") == -3);
+
+    long pid = start_quiet("exit", "7");
+    sleep_us(50 * MSEC);
+    success = pid > 0 && wait(pid, &info, 0) == pid && info.code == 7 && info.signum == 0;
+    report("wait: a process already ended", success);
+    success = wait_failed(pid, 0, ECHILD) && wait_failed(-1, 0, ECHILD);
+    report("wait: only once for each process", success);
+
+    pid = start_quiet("sleep", 0);
+    success = pid > 0 && wait(pid, &info, WAIT_NOHANG) == 0 && wait(-1, &info, WAIT_NOHANG) == 0;
+    success = success && wait(pid, &info, 0) == pid && wait_failed(-1, WAIT_NOHANG, ECHILD);
+    report("wait: WAIT_NOHANG", success);
+
+    /* Any of them, the first to end is the last one started */
+    long pids[3] = { start_quiet("spin", 0), start_quiet("sleep", 0), start_quiet("exit", "1") };
+    success = 1;
+    for (int i = 0; i < 3; ++i)
+        success = success && wait(-1, 0, 0) == pids[2 - i];
+    report("wait: any process, by order of end", success && wait_failed(-1, 0, ECHILD));
+
+    pids[0] = start_quiet("sleep", 0);
+    pids[1] = start_quiet("exit", "5");
+    success = wait(pids[0], &info, 0) == pids[0] && info.code == 0;
+    success = success && wait(pids[1], &info, 0) == pids[1] && info.code == 5;
+    report("wait: one process and not another", success && pids[1] > pids[0]);
+
+    pid = start_quiet("fault", "null");
+    success = pid > 0 && wait(pid, &info, 0) == pid && info.signum == SIGSEGV;
+    pid = start_quiet("fault", "divide");
+    success = success && wait(pid, &info, 0) == pid && info.signum == SIGFPE;
+    report("wait: get the signal which stopped a process", success);
+
+    success = wait_failed(1, 0, ECHILD) && wait_failed(9999, 0, ECHILD);
+    success = success && wait_failed(0, 0, EINVAL) && wait_failed(-2, 0, EINVAL);
+    report("wait: wrong arguments", success && wait_failed(-1, 0x100, EINVAL));
+}
+
+static void test_orphans()
+{
+    struct resources before, after;
+    collect();
+    resources(&before);
+    int success = run_child("orphans", 0) == 0 && wait_failed(-1, 0, ECHILD);
+    sleep_us(150 * MSEC);
+    resources(&after);
+    success = success && after.tasks == before.tasks && after.zombies == before.zombies;
+    report("wait: the orphans are released", success);
+}
+
+static void test_pipe_end()
+{
+    int in[2], out[2];
+    char buf[100];
+    struct exitinfo info = { -1, -1 };
+    collect();
+
+    /* The process ends, and we see it on the pipe */
+    long pid = start_child(0, out, "hello", 0);
+    close(out[1]);
+    int success = pid > 0 && read(out[0], buf, 100) == 1 && buf[0] == 'y';
+    report("pipe: ends with the process", success && read(out[0], buf, 100) == 0);
+    close(out[0]);
+    wait(pid, 0, 0);
+
+    /* We close the pipe, and the process sees it */
+    const char *args[] = { "read-all", 0 };
+    success = pipe(in) == 0;
+    int streams[] = { in[0], 1, 1 };
+    pid = spawn(child_path, args, streams);
+    close(in[0]);
+    success = success && pid > 0 && write(in[1], buf, 60) == 60;
+    sleep_us(20 * MSEC);
+    success = success && write(in[1], buf, 40) == 40;
+    close(in[1]);
+    success = success && wait(pid, &info, 0) == pid && info.code == 100;
+    report("pipe: a process reads until the end", success);
+
+    pid = start_child(0, out, "write-all", 0);
+    close(out[1]);
+    success = pid > 0 && read(out[0], buf, 100) == 100;
+    sleep_us(50 * MSEC); /* The process is blocked on a full pipe */
+    success = success && wait(pid, 0, WAIT_NOHANG) == 0;
+    close(out[0]);
+    success = success && wait(pid, &info, 0) == pid && info.code == EPIPE;
+    report("pipe: a process can't write without any reader", success);
+}
+
+static volatile int shared = 0;
+
+static void end_thread(long value)
+{
+    shared += value;
+    exit(value);
+}
+
+static void fault_thread(long value)
+{
+    shared += value;
+    *(volatile int *)0x10 = 1;
+}
+
+static void test_threads()
+{
+    struct exitinfo info = { -1, -1 };
+    collect();
+    long pid = thread(end_thread, 5);
+    int success = pid > 0 && wait(pid, &info, 0) == pid && info.code == 5 && shared == 5;
+    report("thread: wait for its end", success);
+
+    /* What we use is still there */
+    int fd = open(child_path, O_RDONLY);
+    char *page = mmap(4096);
+    page[0] = 'a';
+    pid = thread(fault_thread, 2);
+    success = pid > 0 && wait(pid, &info, 0) == pid && info.signum == SIGSEGV && shared == 7;
+    char ch = 0;
+    success = success && page[0] == 'a' && read(fd, &ch, 1) == 1 && ch == 0x7f;
+    report("thread: the memory and the files stay", success);
+    munmap(page, 4096);
+    close(fd);
+
+    pid = thread(end_thread, 1);
+    success = pid > 0 && wait_failed(-1, 0, ECHILD) && wait(pid, 0, 0) == pid;
+    report("thread: is not a process", success);
+}
+
 static int put_text(char *line, int len, const char *text)
 {
     while (*text)
@@ -232,6 +403,7 @@ static void test_pointers()
         { "fstat", SYS_FSTAT, 3, "SP0" },
         { "fstat (result)", SYS_FSTAT, 3, "PW0" },
         { "xtime", SYS_XTIME, 2, "0W" },
+        { "wait", SYS_WAIT, 3, "0W0" },
         { "mkfs", SYS_MKFS, 4, "SPP0" },
         { "mkfs (type)", SYS_MKFS, 4, "PSP0" },
         { "mkfs (options)", SYS_MKFS, 4, "PPS0" },
@@ -253,6 +425,8 @@ static void test_pointers()
     static long zeros[256];
     int fd = open(child_path, O_RDONLY);
     int dir = opendir("/mnt");
+    char ch;
+    report("pointers: a directory is not a file", read(dir, &ch, 1) == -1 && sys_errno == EBADF);
     report("pointers: open a directory", dir >= 0);
 
     const int count = sizeof(calls) / sizeof(calls[0]);
@@ -576,7 +750,7 @@ static int put_number(char *line, int len, int value)
 
 /* Print what is still used for each loop, returns zero without any leak.
  * The numbers are rounded up, to see a leak which is not on every loop. */
-static int print_leak(const char *name, struct resources *a, struct resources *b, int max_pages)
+static int print_leak(const char *name, struct resources *a, struct resources *b)
 {
     const struct {
         const char *name;
@@ -606,30 +780,37 @@ static int print_leak(const char *name, struct resources *a, struct resources *b
     if (leaks == 0)
         return 0;
     len = put_text(line, len, " each time");
-    if (max_pages > 0)
-        len = put_text(line, len, " (known)");
     write(1, line, len);
-    return diffs[0].value > max_pages * LOOPS ? 2 : 1;
+    return -1;
 }
 
-/* A known leak is not a failure, unless it takes more than `max_pages` */
-static void test_leak(const char *name, int (*action)(), int max_pages)
+/* Read the resources, once the processes which are ending have disappeared */
+static int settle(struct resources *res)
+{
+    unsigned tasks;
+    sleep_us(50 * MSEC);
+    if (resources(res) != 0)
+        return -1;
+    do {
+        tasks = res->tasks;
+        sleep_us(100 * MSEC);
+        resources(res);
+    } while (res->tasks < tasks);
+    return 0;
+}
+
+static void test_leak(const char *name, int (*action)())
 {
     struct resources before, after;
     /* What is kept once for all (caches, page tables, heap) is not a leak */
     int success = 1;
     for (int i = 0; i < 3; ++i)
         success = success && action() == 0;
-    sleep_us(50 * MSEC);
-    success = success && resources(&before) == 0;
+    success = success && settle(&before) == 0;
     for (int i = 0; i < LOOPS && success; ++i)
         success = action() == 0;
-    sleep_us(50 * MSEC);
-    success = success && resources(&after) == 0;
-    if (success) {
-        int leak = print_leak(name, &before, &after, max_pages);
-        success = leak == 0 || (leak == 1 && max_pages > 0);
-    }
+    success = success && settle(&after) == 0;
+    success = success && print_leak(name, &before, &after) == 0;
 
     char title[80];
     int len = put_text(title, 0, "leak: ");
@@ -713,7 +894,8 @@ static int leak_sleep()
 static int leak_spawn()
 {
     int fds[2];
-    int success = start_child(0, fds, "hello", 0) > 0 && answer(fds);
+    long pid = start_child(0, fds, "hello", 0);
+    int success = pid > 0 && answer(fds) && wait(pid, 0, 0) == pid;
     close_pipe(fds);
     return success ? 0 : -1;
 }
@@ -729,43 +911,77 @@ static int leak_spawn_fault()
 {
     int fds[2];
     char ch = 0;
-    int success = start_child(0, fds, "fault", "null") > 0;
-    success = success && read_all(fds[0], &ch, 1) == 0 && ch == 'r';
+    long pid = start_child(0, fds, "fault", "null");
+    int success = pid > 0 && read_all(fds[0], &ch, 1) == 0 && ch == 'r';
+    success = success && wait(pid, 0, 0) == pid;
     close_pipe(fds);
     return success ? 0 : -1;
 }
 
+static int leak_spawn_invalid()
+{
+    int streams[] = { 0, 1, 1 };
+    const char *args[] = { 0 };
+    return spawn(invalid_path, args, streams) <= 0 && spawn(missing_path, args, streams) <= 0 ? 0 : -1;
+}
+
+static int leak_orphans()
+{
+    return run_child("orphans", 0) == 0 ? 0 : -1;
+}
+
+static int leak_process_threads()
+{
+    return run_child("threads", 0) == 0 ? 0 : -1;
+}
+
+static int leak_thread()
+{
+    long pid = thread(end_thread, 5);
+    return pid > 0 && wait(pid, 0, 0) == pid ? 0 : -1;
+}
+
 static void test_leaks()
 {
-    test_leak("sleep", leak_sleep, 0);
-    test_leak("open a pipe", leak_pipe, 0);
-    test_leak("map memory", leak_memory, 0);
-    test_leak("change the access of memory", leak_mprotect, 0);
-    test_leak("map a file", leak_file_shared, 0);
-    test_leak("map a private file", leak_file_private, 0);
-    test_leak("open a file", leak_open, 0);
-    test_leak("open a missing file", leak_open_missing, 0);
-    /* TODO -- Ended processes are not released yet. Once done, use zero here */
-    test_leak("run a process", leak_spawn, 10);
-    test_leak("run a missing program", leak_spawn_missing, 5);
-    test_leak("run a process which crashes", leak_spawn_fault, 10);
+    test_leak("sleep", leak_sleep);
+    test_leak("open a pipe", leak_pipe);
+    test_leak("map memory", leak_memory);
+    test_leak("change the access of memory", leak_mprotect);
+    test_leak("map a file", leak_file_shared);
+    test_leak("map a private file", leak_file_private);
+    test_leak("open a file", leak_open);
+    test_leak("open a missing file", leak_open_missing);
+    test_leak("run a process", leak_spawn);
+    test_leak("run a missing program", leak_spawn_missing);
+    test_leak("run an invalid program", leak_spawn_invalid);
+    test_leak("run a process which crashes", leak_spawn_fault);
+    test_leak("run a thread", leak_thread);
+    test_leak("run a process with threads", leak_process_threads);
+    test_leak("run a process with orphans", leak_orphans);
 }
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
 
+static void set_path(char *path, const char *program, int dir, const char *name)
+{
+    int len = 0;
+    for (; len < dir; ++len)
+        path[len] = program[len];
+    len = put_text(path, len, name);
+    path[len] = '\0';
+}
+
 int main(int argc, char **argv)
 {
-    /* The other program is in the same directory */
+    /* The other programs are in the same directory */
     int len = 0, dir = 0;
     for (; argv[0][len] && len < 56; ++len) {
-        child_path[len] = argv[0][len];
         if (argv[0][len] == '/')
             dir = len + 1;
     }
-    const char *name = "child";
-    while (*name)
-        child_path[dir++] = *name++;
-    child_path[dir] = '\0';
+    set_path(child_path, argv[0], dir, "child");
+    set_path(missing_path, argv[0], dir, "missing");
+    set_path(invalid_path, argv[0], dir, "invalid");
 
     test_spawn();
     test_memory();
@@ -790,6 +1006,10 @@ int main(int argc, char **argv)
     test_fault("no-access", "fault: read a page without any access");
     test_fault("new-no-access", "fault: read a new page without any access");
     test_fault("end-of-file", "fault: read after the end of a mapped file");
+    test_wait();
+    test_orphans();
+    test_pipe_end();
+    test_threads();
     test_leaks();
 
     print(failures == 0 ? "[DONE] success" : "[DONE] failure");

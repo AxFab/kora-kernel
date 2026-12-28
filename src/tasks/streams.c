@@ -65,7 +65,7 @@ void *resx_get(streamset_t *strms, int type, int handle)
     return resx != NULL && resx->type == type ? resx->data : NULL;
 }
 
-void resx_remove(streamset_t *strms, int handle)
+int resx_remove(streamset_t *strms, int handle)
 {
     splock_lock(&strms->lock);
     resx_t *resx = bbtree_search_eq(&strms->tree, handle, resx_t, node);
@@ -79,6 +79,7 @@ void resx_remove(streamset_t *strms, int handle)
         kfree(resx);
     }
     splock_unlock(&strms->lock);
+    return resx != NULL ? 0 : -1;
 }
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
@@ -105,6 +106,7 @@ void stream_close_set(streamset_t *strms)
 
     while (strms->tree.count_ > 0) {
         resx_t *resx = bbtree_first(&strms->tree, resx_t, node);
+        bbtree_remove(&strms->tree, resx->node.value);
         if (resx->close)
             resx->close(resx->data);
         kfree(resx);
@@ -120,11 +122,13 @@ file_t *file_from_inode(inode_t *ino, int flags)
     file->ino = vfs_open_inode(ino);
     file->off = 0;
     file->oflags = flags & (VM_RW);
+    vfs_usage(ino, file->oflags, 1);
     return file;
 }
 
 void file_close(file_t *file)
 {
+    vfs_usage(file->ino, file->oflags, -1);
     vfs_close_inode(file->ino);
     // if (flags & O_CLOSE_EXEC)
     kfree(file);

@@ -140,6 +140,11 @@ int_exPF:
     push dword [esp + 56] ; get error code
     mov eax, cr2
     push eax
+    ; The interruptions are off until there, as another task might change CR2
+    test dword [ebp + 16], 0x200 ; Were they allowed? (eflags)
+    jz .handle
+    sti
+.handle:
     call x86_pgflt
     add esp, 12
     LOAD_REGS

@@ -46,12 +46,10 @@ long sys_open(const char *path, int flags, int mode)
 
 long sys_close(int fd)
 {
-    file_t *file = resx_get(__current->fset, RESX_FILE, fd);
-    if (file == NULL) {
+    if (resx_remove(__current->fset, fd) != 0) {
         errno = EBADF;
         return -1;
     }
-    resx_remove(__current->fset, fd);
     return 0;
 }
 

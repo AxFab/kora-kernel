@@ -5,6 +5,7 @@
 #include <kora/splock.h>
 #include <kernel/memory.h>
 #include <kernel/dlib.h>
+#include <kernel/errno.h>
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
 
@@ -49,6 +50,19 @@ static inode_t *dlib_lookfor(fs_anchor_t *fsanchor, user_t *user, const char *na
     return  dlib_lookfor_at(fsanchor, user, name, sys);
 }
 
+/* Let dlib_destroy() release the libraries, some might already be mapped */
+static int dlib_open_failed(dlproc_t *proc, llhead_t *queue, llhead_t *ready, int error)
+{
+    dlib_t *lib;
+    while ((lib = ll_dequeue(queue, dlib_t, node)) != NULL)
+        ll_append(&proc->libs, &lib->node);
+    while ((lib = ll_dequeue(ready, dlib_t, node)) != NULL)
+        ll_append(&proc->libs, &lib->node);
+    errno = error;
+    return -1;
+}
+
+/* On failure, the memory space can only be closed */
 int dlib_open(vmsp_t *vmsp, fs_anchor_t *fsanchor, user_t *user, const char *name)
 {
     dlib_t *lib;
@@ -62,12 +76,16 @@ int dlib_open(vmsp_t *vmsp, fs_anchor_t *fsanchor, user_t *user, const char *nam
     const char *path = NULL; // proc_getenv(proc, "PATH");
     const char *lpath = NULL; // proc_getenv(proc, "LD_LIBRARY_PATH");
     inode_t *ino = dlib_lookfor(fsanchor, user, name, path, NULL, "/usr/bin:/bin", false);
-    if (ino == NULL)
+    if (ino == NULL) {
+        errno = ENOENT;
         return -1;
+    }
     proc->exec = dlib_create(name, ino);
     vfs_close_inode(ino);
     if (dlib_parse(proc, proc->exec) != 0) {
         dlib_clean(proc, proc->exec);
+        proc->exec = NULL;
+        errno = ENOEXEC;
         return -1;
     }
 
@@ -86,12 +104,12 @@ int dlib_open(vmsp_t *vmsp, fs_anchor_t *fsanchor, user_t *user, const char *nam
             if (sl == NULL) {
                 ino = dlib_lookfor(fsanchor, user, dep->name, lpath, proc->exec->rpath, "/usr/lib:/lib", req_uid);
                 if (ino == NULL)
-                    return -1;
+                    return dlib_open_failed(proc, &queue, &ready, ENOENT);
                 sl = dlib_create(dep->name, ino);
                 vfs_close_inode(ino);
                 if (dlib_parse(proc, sl) != 0) {
-                    dlib_clean(proc, proc->exec);
-                    return -1;
+                    dlib_clean(proc, sl);
+                    return dlib_open_failed(proc, &queue, &ready, ENOEXEC);
                 }
                 ll_enqueue(&queue, &sl->node);
             } else {
@@ -104,16 +122,15 @@ int dlib_open(vmsp_t *vmsp, fs_anchor_t *fsanchor, user_t *user, const char *nam
     // Resolve symbols and add to the processus
     while (ready.count_ > 0) {
         lib = ll_dequeue(&ready, dlib_t, node);
+        ll_append(&proc->libs, &lib->node);
         // Resolve symbols
         if (dlib_resolve(&proc->symbols_map, lib) != 0) {
-            return -1; // Missing symbols // TODO - Clean rest of the queue
+            return dlib_open_failed(proc, &queue, &ready, ENOEXEC); // Missing symbols
         }
         // Map library and add symbols to processus
         if (dlib_rebase(vmsp, &proc->symbols_map, lib) != 0) {
-            return -1; // Missing memory space
+            return dlib_open_failed(proc, &queue, &ready, ENOMEM); // Missing memory space
         }
-        // kprintf(-1, "Push on proc %s\n", lib->name);
-        ll_append(&proc->libs, &lib->node);
     }
     
     return 0;
@@ -174,14 +191,12 @@ void dlib_clean(dlproc_t *proc, dlib_t *lib)
         dlsym_t *symb = ll_dequeue(&lib->intern_symbols, dlsym_t, node);
         if (proc != NULL)
             hmp_remove(&proc->symbols_map, symb->name, strlen(symb->name));
-        kprintf(-1, "del symb '%s' %p\n", symb->name, symb);
         kfree(symb->name);
         kfree(symb);
     }
 
     while (lib->extern_symbols.count_ > 0) {
         dlsym_t *symb = ll_dequeue(&lib->extern_symbols, dlsym_t, node);
-        kprintf(-1, "del symb '%s' %p\n", symb->name, symb);
         kfree(symb->name);
         kfree(symb);
     }

@@ -82,6 +82,8 @@ vmsp_t *vmsp_open(vmsp_t *vmsp);
 vmsp_t *vmsp_clone(vmsp_t *vmsp);
 void vmsp_sweep(vmsp_t *vmsp);
 void vmsp_close(vmsp_t *vmsp);
+void vmsp_leave(vmsp_t *vmsp);
+void vmsp_free(vmsp_t *vmsp);
 
 int vmsp_resolve(vmsp_t *vmsp, size_t address, bool missing, bool write);
 void vmsp_display(vmsp_t *vmsp);
@@ -207,6 +209,7 @@ struct vmsp
 {
 
     atomic_int usage;  /* Usage counter */
+    atomic_int holders;  /* Who might still use the directory, see vmsp_leave() */
     bbtree_t tree;  /* Binary tree of VMAs sorted by addresses */
     size_t directory;  /* Page global directory */
     size_t lower_bound;  /* Lower bound of the address space */

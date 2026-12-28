@@ -302,6 +302,16 @@ int net_destroy_stack(netstack_t *stack)
     if (stack->protocols.count_ > 0)
         return -1;
 
+    // Forget what the deamon had no time to handle
+    for (;;) {
+        splock_lock(&stack->rx_lock);
+        skb_t *skb = ll_dequeue(&stack->rx_list, skb_t, node);
+        splock_unlock(&stack->rx_lock);
+        if (skb == NULL)
+            break;
+        kfree(skb);
+    }
+
     // Release all memory
     if (stack->hostname)
         kfree(stack->hostname);

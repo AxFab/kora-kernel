@@ -138,7 +138,7 @@ void x86_idt()
     x86_write_idesc(0xB, 0x08, (uint32_t)int_exNP, TRAPGATE);
     x86_write_idesc(0xC, 0x08, (uint32_t)int_exSS, TRAPGATE);
     x86_write_idesc(0xD, 0x08, (uint32_t)int_exGP, TRAPGATE);
-    x86_write_idesc(0xE, 0x08, (uint32_t)int_exPF, TRAPGATE);
+    x86_write_idesc(0xE, 0x08, (uint32_t)int_exPF, INTGATE); // Until CR2 is read
 
     x86_write_idesc(0x10, 0x08, (uint32_t)int_exMF, TRAPGATE);
     x86_write_idesc(0x11, 0x08, (uint32_t)int_exAC, TRAPGATE);

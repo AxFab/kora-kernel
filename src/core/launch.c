@@ -148,10 +148,19 @@ static int kloader_start_init(int volumes)
     return -1;
 }
 
+/* Release the tasks which have lost their parent, see `__scheduler.reaper` */
+static _Noreturn void kloader_collect()
+{
+    for (;;)
+        task_wait(-1, NULL, TWAIT_ALL);
+}
+
 _Noreturn void kloader()
 {
     char *buffer = kalloc(256);
     char *name = kalloc(256);
+
+    __scheduler.reaper = __current;
 
     // First task is incomplete!
     __current->fsa = __vfs_share->fsanchor;
@@ -189,17 +198,14 @@ _Noreturn void kloader()
     }
 
     // Without system, a ramdisk can provide the program to run
-    if (kloader_start_init(volumes) == 0) {
-        for (;;)
-            sleep_timer(SEC_TO_USEC(2));
-    }
+    if (kloader_start_init(volumes) == 0)
+        kloader_collect();
 
     // Look for main drive
     int ret = vfs_mount(__current->fsa, "sdc", "iso", "/mnt/cdrom", __current->user, "no-atime");
     if (ret < 0) {
         kprintf(-1, "Could not mount cdrom drive: Halt\n");
-        for (;;)
-            task_stop(-1);
+        kloader_collect();
     }
     vfs_chdir(__current->fsa, "/mnt/cdrom", __current->user, true);
     vfs_mount(__current->fsa, NULL, "devfs", "/dev", __current->user, "");
@@ -211,11 +217,7 @@ _Noreturn void kloader()
     task_spawn("krish", args, nodes);
     vfs_close_inode(pipe);
 
-    for (;;) {
-        sleep_timer(SEC_TO_USEC(2));
-        // task_stop(-1);
-    }
-
+    kloader_collect();
 }
 
 

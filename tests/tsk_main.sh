@@ -34,6 +34,21 @@ TICK 1
 SHOW 0
 
 # ----------------------------------------------------------------------------
+# Ended tasks, the parent collects its children
+REAPER 1
+TICK 0 3
+STOP 33
+TICK 0 1
+COLLECT 3 33
+# The parent of job5 has ended, so it belongs to the reaper now
+SHOW 0
+TICK 0 5
+STOP 55
+TICK 0 1
+COLLECT 5 55
+SHOW 0
+
+# ----------------------------------------------------------------------------
 # Tasks on pause
 
 # ----------------------------------------------------------------------------
@@ -59,10 +74,3 @@ SHOW 0
 
 # ----------------------------------------------------------------------------
 # Adjust time
-
-
-
-
-
-
-

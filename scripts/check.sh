@@ -45,7 +45,7 @@ shift $((OPTIND - 1))
 [ $# -gt 0 ] && SCENARIOS="$*"
 
 VALGRIND="valgrind --error-exitcode=9 --leak-check=full
-    --show-leak-kinds=definite,indirect,possible"
+    --show-leak-kinds=definite,indirect,possible --suppressions=threads.supp"
 
 # -- Data ----------------------------------------------------------------------
 # The scenarios use the files of the current directory: work on a copy, to never
@@ -54,6 +54,20 @@ rm -rf "$OUT"
 mkdir -p "$OUT/bootrd" || exit 1
 cd "$OUT" || exit 1
 cp "$REPO_ROOT"/tests/*.sh "$REPO_ROOT"/resx/tests/lorem_*.txt .
+
+# The glibc keeps a block for each thread still running when the program exits
+cat >threads.supp <<'EOF'
+{
+   Thread still running at exit
+   Memcheck:Leak
+   match-leak-kinds: possible
+   fun:calloc
+   ...
+   fun:_dl_allocate_tls
+   ...
+   fun:pthread_create*
+}
+EOF
 
 # A large text (5.5 Mb), the last word is there to get the expected checksum
 for i in $(seq 305); do cat lorem_sm.txt; done >lorem_md.txt
@@ -75,14 +89,10 @@ make_tree() {
     find tree -type f -exec chmod 644 {} +
 }
 
-# Fill MISSING with the reason when a scenario can't run, and KNOWN with the
-# reason when its memory leaks are expected.
+# Fill MISSING with the reason when a scenario can't run
 prepare() {
     MISSING=
-    KNOWN=
     case "$1" in
-        tsk_main)
-            KNOWN="ended tasks are not released yet" ;;
         fs_fat12)
             MISSING="known, FORMAT isn't written yet for FAT12" ;;
         mm_elf)
@@ -150,11 +160,9 @@ for name in $SCENARIOS; do
         continue
     fi
 
-    leaks=definite,possible
-    [ -n "$KNOWN" ] && leaks=none
     start=$SECONDS
     if [ "$MODE" = val ]; then
-        run_limited $VALGRIND --errors-for-leak-kinds=$leaks \
+        run_limited $VALGRIND --errors-for-leak-kinds=definite,possible \
             "$BIN/$cli" "$name.sh" >"$name.log" 2>&1 </dev/null
     else
         run_limited "$BIN/$cli" "$name.sh" >"$name.log" 2>&1 </dev/null
@@ -163,10 +171,6 @@ for name in $SCENARIOS; do
 
     if [ $ret -eq 0 ]; then
         echo "[ OK ] $name ($((SECONDS - start))s)"
-        if [ -n "$KNOWN" ]; then
-            count="$(sed -n 's/^Ending session: //p' "$name.log" | tail -n 1)"
-            echo "         known leak, $KNOWN (left: $count)"
-        fi
         continue
     fi
     FAILS=$((FAILS + 1))

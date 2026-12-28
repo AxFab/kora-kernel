@@ -38,7 +38,9 @@
 
 
 #define RESX_FILE 1
-#define RESX_DIR 1
+#define RESX_DIR 2
+
+#define TWAIT_ALL 0x100 /* Also collect threads, and wait even without any child */
 
 enum task_status {
     TS_ZOMBIE = 0,  /* The task structure is not used. */
@@ -66,6 +68,7 @@ typedef struct task_params task_params_t;
 typedef struct masterclock masterclock_t;
 typedef struct advent advent_t;
 typedef struct streamset streamset_t;
+struct exitinfo;
 
 
 struct scheduler {
@@ -74,7 +77,9 @@ struct scheduler {
 
     splock_t sch_lock;
     llhead_t sch_queue;
-    llhead_t sch_zombie;
+    llhead_t sch_zombie; /* Ended tasks, by order of end (protected by `lock`) */
+    task_t *reaper; /* Inherits of the orphans, see kloader() */
+    size_t last_pid;
 
     // fs_anchor_t *vfs;
     // void *net;
@@ -107,9 +112,15 @@ struct task {
     bbnode_t node;
     splock_t lock;
 
-    task_t *parent;
+    task_t *parent; /* Protected by the lock of the scheduler */
     int err_no;
     int ret_code;
+    int ret_signum; /* Signal which stopped the task */
+    bool is_thread; /* Share its memory with its parent */
+    bool ended;
+    bool waiting; /* Blocked by task_wait() */
+    bool wakeup; /* Someone tried to wake up the task before it stops */
+    size_t ustack; /* User stack */
 
     uint32_t raised;
     sig_handler_t shandler[32];
@@ -177,6 +188,9 @@ task_t *task_next(size_t pid);
 size_t task_start(const char *name, void *func, void *arg);
 void task_raise(task_t *task, unsigned signum);
 void task_stop(int code);
+void task_abort(unsigned signum, bool clean);
+void task_ended(task_t *task);
+long task_wait(long pid, struct exitinfo *info, int flags);
 // void task_fatal(const char *msg, unsigned signum);
 
 size_t task_spawn(const char *program, const char **args, inode_t **nodes);
@@ -201,7 +215,7 @@ void stream_close_set(streamset_t *strms);
 
 int resx_put(streamset_t *strms, int type, void *data, void(*close)(void *));
 void *resx_get(streamset_t *strms, int type, int handle);
-void resx_remove(streamset_t *strms, int handle);
+int resx_remove(streamset_t *strms, int handle);
 
 
 int futex_wait(int *addr, int val, long timeout, int flags);

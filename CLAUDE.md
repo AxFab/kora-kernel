@@ -342,9 +342,13 @@ IPv4 and higher protocols live in `drivers/net/ip4/`:
 - **`threads.c`** — Task creation (`task_create()`), `task_start()`,
   `task_spawn()` (launches an ELF userspace program), `task_thread()`.
   A task holds its `vmsp_t`, `fs_anchor_t`, `streamset_t`, and `net`.
+  `task_stop()` releases those from the ending task itself, with its own
+  memory space loaded, then it stays as a small zombie until its parent
+  calls `task_wait()`.  The children of an ended process go to
+  `scheduler_t::reaper` (`kloader`), those of a thread to its creator.
 - **`streams.c`** — File descriptor table (`streamset_t`).  `resx_put()`
   / `resx_get()` / `resx_remove()` manage integer handles mapping to
-  typed resources (currently only `RESX_FILE`).
+  typed resources (`RESX_FILE`, `RESX_DIR`).
 - **`clock.c`** — Master clock (`masterclock_t`).  Tracks wall time,
   boot time, monotonic time.  `clock_ticks()` drives the scheduler
   quantum.  `sleep_timer()` / `itimer_create()` for timed waits.
@@ -375,7 +379,8 @@ TS_RUNNING → TS_ABORTED`.
 - **`scall_mem.c`** — `sys_mmap`, `sys_munmap`, `sys_mprotect`
 - **`scall_sys.c`** — `sys_ginfo`, `sys_sinfo`, `sys_xtime`
 - **`scall_task.c`** — `sys_exit`, `sys_spawn`, `sys_thread`,
-  `sys_sleep`, `sys_futex_*`
+  `sys_sleep`, `sys_futex_*`, `sys_wait` (children of the calling task, a
+  thread only with its id)
 - **`common.c`** — `stackdump()`, misc helpers
 - **`modules.c`** — Commented-out stubs (kept as reference during refactors)
 
@@ -405,7 +410,7 @@ from `resx/tests/`, and the tar and ISO images are generated.
 `tests/user/`.  The `pointers:` tests give wrong pointers to every system
 call: add a line there for each new one.  The `leak:` tests repeat an action and compare the free pages,
 heap, kernel mappings, inode references and tasks, read with
-`sys_ginfo(SNFO_RESOURCES)`.
+`sys_ginfo(SNFO_RESOURCES)`; nothing must remain.
 
 Coverage: `scripts/coverage.sh` uses `lcov` / `genhtml`.
 
@@ -489,6 +494,9 @@ The `.ksymbols` ELF section holds pointers to all `kapi_t` records;
   `kready()` / multi-CPU scheduling is untested.
 - **Signals**: `task_raise()` sets a bitmask; delivery of `SIGCHLD` is
   wired; full `sigaction` / `sigreturn` not implemented.
+- **Process end**: `exit` only ends the calling task, the other threads of
+  the process continue.  A thread nobody waits for stays a zombie until its
+  creator ends.  A fault inside the kernel loses the resources of the task.
 - **Multi-user / ACL**: `user_t` exists but is always `NULL` in practice;
   no permission checks.
 - **Swap**: Not implemented.

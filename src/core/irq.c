@@ -159,7 +159,7 @@ void irq_enter(int no)
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
-void irq_fault(const char *name, unsigned signum)
+void irq_fault(const char *name, unsigned signum, bool usermode)
 {
     if (__current == NULL) {
         kprintf(KL_ERR, "Fault on CPU%d: %s\n", cpu_no(), name);
@@ -171,7 +171,7 @@ void irq_fault(const char *name, unsigned signum)
         task_raise(__current, signum);
         // TODO -- Deliver the signal. Until then, the faulty instruction would
         // be executed again forever.
-        task_stop(-(int)signum);
+        task_abort(signum, usermode);
     }
     scheduler_switch(TS_READY);
 }

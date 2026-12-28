@@ -16,10 +16,9 @@
 # Options:
 #   -s          Skip the build of the kernel
 #   -v          Show all the log of the kernel
-#   -t SECONDS  Stop QEMU after this delay (default: 60)
+#   -t SECONDS  Stop QEMU after this delay (default: 120)
 #
-# The leak tests print a line '[LEAK]' with what the kernel didn't release. The
-# ones '(known)' are not failures, unless those are growing.
+# The leak tests print a line '[LEAK]' with what the kernel didn't release.
 #
 # The result is 0 when all the tests succeed. The log is on build/user/serial.log
 # ------------------------------------------------------------------------------
@@ -31,7 +30,7 @@ CROSS="/i386-kora/bin/i386-kora-"
 OUT="build/user"
 SKIP=false
 VERBOSE=false
-DELAY=60
+DELAY=120
 
 while getopts "svt:h" opt; do
     case "$opt" in
@@ -72,6 +71,7 @@ fi
 # -- Ramdisk -------------------------------------------------------------------
 # COPYFILE_DISABLE avoids the "._name" entries added by macOS
 export COPYFILE_DISABLE=1
+echo "This is not a program" >"$OUT/bin/invalid"
 (cd "$OUT" && tar cf user.tar bin)
 
 # -- Run -----------------------------------------------------------------------

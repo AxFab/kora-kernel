@@ -40,14 +40,24 @@ void sys_exit(int code)
         scheduler_switch(TS_ZOMBIE);
 }
 
-// long sys_wait(int pid, int *status, int option)
-// {
-//     for (;;) {
-//         // TODO - Does a child did terminate ?
-//         scheduler_switch(TS_BLOCKED);
-//     }
-// }
+/* Wait for the end of a child, and release it. With -1, that's the first process
+ * to end. A thread is only a child of the task which created it, and must be
+ * asked by its own id. */
+long sys_wait(int pid, struct exitinfo *info, int flags)
+{
+    if (info != NULL && vmsp_check(__current->vmsp, info, sizeof(struct exitinfo), VM_WR) != 0)
+        return -1;
+    if (pid == 0 || pid < -1 || (flags & ~WAIT_NOHANG) != 0) {
+        errno = EINVAL;
+        return -1;
+    }
 
+    struct exitinfo result;
+    long ret = task_wait(pid, &result, flags);
+    if (ret > 0 && info != NULL)
+        *info = result;
+    return ret;
+}
 
 long sys_sleep(xtime_t *timeout, xtime_t *remain)
 {
@@ -136,7 +146,7 @@ long sys_spawn(const char *program, const char **args, const char **envs, int *s
     for (int i = 0; i < 3; ++i)
         vfs_close_inode(inodes[i]);
 
-    return (long)pid;
+    return pid != 0 ? (long)pid : -1;
 }
 
 long sys_thread(const char *name, void *entry, void *params, size_t len, int flags)

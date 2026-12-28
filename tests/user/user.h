@@ -47,6 +47,7 @@ enum {
     SYS_XTIME = 25,
     SYS_MKFS = 26,
     SYS_MOUNT = 27,
+    SYS_WAIT = 28,
 };
 
 typedef long long xtime_t;
@@ -65,18 +66,32 @@ struct resources {
     unsigned zombies;
 };
 
+struct exitinfo {
+    int code;
+    int signum;
+};
+
+#define WAIT_NOHANG 1
+
+#define SIGFPE 8
+#define SIGSEGV 11
+
 /* Same as on the C library */
 #define O_RDONLY 0
 #define O_WRONLY 1
 #define O_RDWR 2
 
+#define ENOENT 2
 #define E2BIG 7
+#define ENOEXEC 8
 #define EBADF 9
+#define ECHILD 10
 #define ENOMEM 12
 #define EACCES 13
 #define EFAULT 14
 #define ENODEV 19
 #define EINVAL 22
+#define EPIPE 32
 #define ENOTSUP 95
 
 /* Same as on include/kernel/mman.h */
@@ -122,6 +137,17 @@ static inline long spawn(const char *program, const char **args, int *streams)
 {
     const char *envs[] = { 0 };
     return syscall(SYS_SPAWN, (long)program, (long)args, (long)envs, (long)streams, 0);
+}
+
+/* Start another task on this process, `entry` must never return */
+static inline long thread(void (*entry)(long), long param)
+{
+    return syscall(SYS_THREAD, 0, (long)entry, (long)&param, sizeof(param), 0);
+}
+
+static inline long wait(long pid, struct exitinfo *info, int flags)
+{
+    return syscall(SYS_WAIT, pid, (long)info, flags, 0, 0);
 }
 
 static inline long read(int fd, void *buf, int len)

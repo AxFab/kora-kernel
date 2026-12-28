@@ -363,6 +363,7 @@ void vfs_scavenge(int max);
 fs_anchor_t *vfs_init();
 fs_anchor_t *vfs_open_vfs(fs_anchor_t *fsanchor);
 fs_anchor_t *vfs_clone_vfs(fs_anchor_t *fsanchor);
+void vfs_close_vfs(fs_anchor_t *fsanchor);
 int vfs_sweep(fs_anchor_t *fsanchor);
 
 // fnode_t *vfs_mknod(fnode_t *parent, const char *name, int devno);

@@ -33,6 +33,7 @@ void scheduler_init(void)
     splock_init(&__scheduler.sch_lock);
     bbtree_init(&__scheduler.task_tree);
     llist_init(&__scheduler.sch_queue);
+    llist_init(&__scheduler.sch_zombie);
     //__scheduler.net = net;
     //__scheduler.vfs = vfs;
 }
@@ -40,6 +41,16 @@ void scheduler_init(void)
 void scheduler_add(scheduler_t *sch, task_t *task)
 {
     splock_lock(&sch->sch_lock);
+    if (task->ended) {
+        splock_unlock(&sch->sch_lock);
+        return;
+    }
+    if (task->status == TS_RUNNING || task->status == TS_READY) {
+        // The task was interrupted just before to stop, so it must not stop
+        task->wakeup = true;
+        splock_unlock(&sch->sch_lock);
+        return;
+    }
     ll_enqueue(&sch->sch_queue, &task->sch_node);
     task->status = TS_READY;
     if (task->start_time == 0)
@@ -70,11 +81,17 @@ void scheduler_switch(int status)
             return;
 
         // TODO -- Register elapsed time !
+        if (status == TS_ZOMBIE)
+            task_ended(task);
+
         splock_lock(&sch->sch_lock);
-        if (task->status == TS_ABORTED || status == TS_ZOMBIE) {
-            ll_enqueue(&sch->sch_zombie, &task->sch_node);
+        if (status != TS_READY && task->wakeup) {
+            // Already awake, see scheduler_add()
+            task->wakeup = false;
+            status = TS_READY;
+        }
+        if (task->ended) {
             task->status = TS_ZOMBIE;
-            task_raise(task->parent, SIGCHLD);
         } else if (status == TS_READY) {
             ll_enqueue(&sch->sch_queue, &task->sch_node);
             task->status = TS_READY;

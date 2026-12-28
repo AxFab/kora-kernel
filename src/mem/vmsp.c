@@ -546,6 +546,7 @@ static vmsp_t *vmsp_build()
     bbtree_init(&vmsp->tree);
     splock_init(&vmsp->lock);
     vmsp->usage = 1;
+    vmsp->holders = 1;
     vmsp->max_size = VMSP_MAX_SIZE; // TODO -- configurable
     mmu_create_uspace(vmsp);
     return vmsp;
@@ -564,6 +565,7 @@ vmsp_t *vmsp_open(vmsp_t *vmsp)
 {
     assert(vmsp != __mmu.kspace);
     atomic_inc(&vmsp->usage);
+    atomic_inc(&vmsp->holders);
     return vmsp;
 }
 
@@ -598,12 +600,21 @@ void vmsp_sweep(vmsp_t *vmsp)
 	splock_unlock(&vmsp->lock);
 }
 
-void vmsp_close(vmsp_t *vmsp)
+/* First step to close a memory space: the last user releases the content. This
+ * must be done from this memory space, as only the current one can be changed. */
+void vmsp_leave(vmsp_t *vmsp)
 {
     assert(vmsp != __mmu.kspace);
-    if (atomic_xadd(&vmsp->usage, -1) != 1)
+    if (atomic_xadd(&vmsp->usage, -1) == 1)
+        vmsp_sweep(vmsp);
+}
+
+/* Second step, once the processor uses another directory: free the structures.
+ * Another task might be there between the two steps, so this has its own counter. */
+void vmsp_free(vmsp_t *vmsp)
+{
+    if (atomic_xadd(&vmsp->holders, -1) != 1)
         return;
-    vmsp_sweep(vmsp);
     if (atomic_xadd(&vmsp->share->usage, -1) == 1) {
         assert(vmsp->share->map.count == 0);
         hmp_destroy(&vmsp->share->map);
@@ -613,6 +624,12 @@ void vmsp_close(vmsp_t *vmsp)
     if (vmsp->proc)
         dlib_destroy(vmsp->proc);
     kfree(vmsp);
+}
+
+void vmsp_close(vmsp_t *vmsp)
+{
+    vmsp_leave(vmsp);
+    vmsp_free(vmsp);
 }
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=

@@ -31,6 +31,7 @@
 #include <kernel/tasks.h>
 #include <setjmp.h>
 #include <kernel/signum.h>
+#include <kernel/syscalls.h>
 
 struct
 {
@@ -40,7 +41,8 @@ struct
 
 
 int vfs_write(inode_t *ino, const char *buf, size_t size, xoff_t off, int flags) { return -1; }
-// void vfs_usage(inode_t *ino, int access, int count) {}
+void vfs_usage(inode_t *ino, int access, int count) {}
+void vfs_close_vfs(fs_anchor_t *fsanchor) { }
 inode_t *vfs_open_inode(inode_t *ino) { return  ino; }
 void vfs_close_inode(inode_t *ino) { }
 fs_anchor_t *vfs_open_vfs(fs_anchor_t *fsanchor) { return fsanchor; }
@@ -68,26 +70,37 @@ vmsp_t *vmsp_create()
 {
     vmsp_t *vmsp = kalloc(sizeof(vmsp_t));
     vmsp->usage = 1;
+    vmsp->holders = 1;
     return vmsp;
 }
 /* Increment memory space RCU */
 vmsp_t *vmsp_open(vmsp_t *mspace)
 {
     atomic_inc(&mspace->usage);
+    atomic_inc(&mspace->holders);
     return mspace;
 }
-/* Decrement memory space RCU */
-void vmsp_close(vmsp_t *mspace)
+/* The last user of a memory space releases what it holds */
+void vmsp_leave(vmsp_t *mspace)
 {
     if (atomic_xadd(&mspace->usage, -1) == 1)
+        mspace->proc = NULL;
+}
+/* Then the last holder can free it */
+void vmsp_free(vmsp_t *mspace)
+{
+    if (atomic_xadd(&mspace->holders, -1) == 1)
         kfree(mspace);
 }
 /* Copy all VMA and associated pages */
 vmsp_t *vmsp_clone(vmsp_t *model) { return NULL; }
 
 void *kmap(size_t len, void *ino, xoff_t off, int access) { return NULL; }
+void kunmap(void *addr, size_t len) { }
 
 const char *ksymbol(size_t ptr, char *buf, size_t len) { return buf; }
+
+int vmsp_unmap(vmsp_t *vmsp, size_t base, size_t length) { return 0; }
 
 size_t vmsp_map(vmsp_t *vmsp, size_t address, size_t length, void *ptr, xoff_t offset, int flags) { return 0; }
 
@@ -171,7 +184,7 @@ int resx_put(streamset_t *strms, int type, void *data, void(*close)(void *));
 
 void *resx_get(streamset_t *strms, int type, int handle);
 
-void resx_remove(streamset_t *strms, int handle);
+int resx_remove(streamset_t *strms, int handle);
 
 size_t task_spawn(const char *program, const char **args, inode_t **nodes);
 
@@ -283,6 +296,26 @@ int do_stop(void *ctx, size_t *params)
     return 0;
 }
 
+
+/* The current task looks for an ended child, without blocking */
+int do_collect(void *ctx, size_t *params)
+{
+    size_t pid = params[0];
+    int code = (int)params[1];
+    struct exitinfo info = { 0 };
+    long ret = task_wait(pid, &info, WAIT_NOHANG);
+    if (ret != (long)pid)
+        return cli_error("Unable to collect the task %d, got %d", pid, ret);
+    if (info.code != code)
+        return cli_error("Task %d ended with %d, expected %d", pid, info.code, code);
+    return 0;
+}
+
+int do_reaper(void *ctx, size_t *params)
+{
+    __scheduler.reaper = task_search(params[0]);
+    return 0;
+}
 
 int do_tick(void *ctx, size_t *params)
 {
@@ -440,11 +473,26 @@ int do_quit(void *ctx, size_t *param)
     return alloc_check();
 }
 
+/* Stop and collect all the tasks, so nothing must remain */
 int teardown()
 {
-    // TODO -- Ended tasks are not released yet, this can't be an error
-    alloc_check();
-    return 0;
+    scheduler_t *sch = &__scheduler;
+    sch->reaper = NULL;
+    task_t *task = task_search(0);
+    for (; task != NULL; task = task_next(task->pid)) {
+        if (task->ended)
+            continue;
+        if (task->status == TS_READY)
+            scheduler_rm(sch, task, TS_BLOCKED);
+        __current = task;
+        task_stop(0);
+    }
+
+    // The tasks without parent
+    __current = NULL;
+    while (task_wait(-1, NULL, TWAIT_ALL | WAIT_NOHANG) > 0);
+    hmp_destroy(&_.usermode_tasks);
+    return alloc_check();
 }
 
 
@@ -456,6 +504,9 @@ cli_cmd_t __commands[] = {
     { "THREAD", "", { ARG_STR, ARG_STR, 0, 0, 0 }, (void *)do_thread, 1 },
     { "FORK", "", { ARG_STR, ARG_STR, 0, 0, 0 }, (void *)do_thread, 1 },
     { "STOP", "", { ARG_INT, ARG_INT, 0, 0, 0 }, (void *)do_stop, 0 },
+
+    { "COLLECT", "", { ARG_INT, ARG_INT, 0, 0, 0 }, (void *)do_collect, 2 },
+    { "REAPER", "", { ARG_INT, 0, 0, 0, 0 }, (void *)do_reaper, 1 },
 
     { "TICK", "", { ARG_INT, ARG_INT, 0, 0, 0 }, (void *)do_tick, 0 },
     { "YIELD", "", { 0, 0, 0, 0, 0 }, (void *)do_yield, 0 },

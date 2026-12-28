@@ -34,6 +34,7 @@ extern sys_info_t sysinfo;
 syscall_info_t __syscalls_info[] = {
     [SYS_EXIT] = SCALL_ENTRY(exit, ARG_INT, 0, 0, 0, 0, 0, 1),
     [SYS_SPAWN] = SCALL_ENTRY(spawn, ARG_STR, ARG_PTR, ARG_PTR, ARG_PTR, ARG_FLG, ARG_INT, 5),
+    [SYS_WAIT] = SCALL_ENTRY(wait, ARG_INT, ARG_PTR, ARG_FLG, 0, 0, ARG_INT, 3),
     [SYS_THREAD] = SCALL_ENTRY(thread, ARG_STR, ARG_PTR, ARG_PTR, ARG_LEN, ARG_FLG, ARG_INT, 5),
     [SYS_SLEEP] = SCALL_ENTRY(sleep, ARG_PTR, ARG_PTR, 0, 0, 0, ARG_INT, 1),
 

@@ -57,6 +57,14 @@ struct resources {
     unsigned zombies;     // Ended, but not released
 };
 
+/* How a task ended */
+struct exitinfo {
+    int code;   // Given to exit()
+    int signum; // The signal which stopped it, or zero
+};
+
+#define WAIT_NOHANG 1 // Return zero if there is nothing to collect yet
+
 enum sys_vars {
     SNFO_NONE = 0,
     SNFO_ARCH,
@@ -115,6 +123,8 @@ enum syscall_no {
 
     SYS_MKFS,
     SYS_MOUNT,
+
+    SYS_WAIT, // 28
 };
 
 // #define SPW_SHUTDOWN 0xcafe
@@ -128,7 +138,7 @@ enum syscall_no {
 // Tasks, Process
 
 void sys_exit(int code);
-// long sys_wait(int pid, int *status, int option);
+long sys_wait(int pid, struct exitinfo *info, int flags);
 long sys_sleep(xtime_t *timeout, xtime_t *remain);
 long sys_futex_wait(int *addr, int val, xtime_t *timeout, int flags);
 long sys_futex_requeue(int *addr, int val, int val2, int *addr2, int flags);

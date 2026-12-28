@@ -139,6 +139,63 @@ static void do_fault(const char *name, const char *program)
     write(1, "s", 1);
 }
 
+/* Give the result of a system call to the one who waits for us */
+static int do_read_all()
+{
+    char buf[100];
+    int len, total = 0;
+    while ((len = read(0, buf, sizeof(buf))) > 0)
+        total += len;
+    return len == 0 ? total : -1;
+}
+
+/* Write until someone tells us to stop */
+static int do_write_all()
+{
+    static char buf[4096];
+    while (write(1, buf, sizeof(buf)) > 0);
+    return sys_errno;
+}
+
+/* Start some processes, but don't wait for them */
+static int do_orphans(const char *program)
+{
+    const char *quick[] = { "exit", "1", 0 };
+    const char *slow[] = { "sleep", 0 };
+    int streams[] = { 0, 1, 1 };
+    for (int i = 0; i < 3; ++i) {
+        if (spawn(program, quick, streams) <= 0 || spawn(program, slow, streams) <= 0)
+            return 1;
+    }
+    return 0;
+}
+
+static void run_thread(long value)
+{
+    sleep_us(20 * MSEC);
+    data[0] = value;
+    exit(value);
+}
+
+/* The process ends with its last thread */
+static int do_threads()
+{
+    for (int i = 0; i < 3; ++i) {
+        if (thread(run_thread, i) <= 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int number(const char *text)
+{
+    int value = 0;
+    int sign = *text == '-' ? -1 : 1;
+    for (text += *text == '-'; *text; ++text)
+        value = value * 10 + *text - '0';
+    return value * sign;
+}
+
 int main(int argc, char **argv)
 {
     const char *mode = argc > 1 ? argv[1] : "";
@@ -152,6 +209,18 @@ int main(int argc, char **argv)
         do_read(400000);
     else if (equals(mode, "fault"))
         do_fault(argv[2], argv[0]);
+    else if (equals(mode, "exit"))
+        return number(argv[2]);
+    else if (equals(mode, "sleep"))
+        sleep_us(50 * MSEC);
+    else if (equals(mode, "read-all"))
+        return do_read_all();
+    else if (equals(mode, "write-all"))
+        return do_write_all();
+    else if (equals(mode, "orphans"))
+        return do_orphans(argv[0]);
+    else if (equals(mode, "threads"))
+        return do_threads();
     else
         answer(equals(mode, "hello"));
     return 0;

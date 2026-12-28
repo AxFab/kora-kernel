@@ -33,7 +33,8 @@ struct pipe {
     size_t size;
     size_t max_size;
     size_t avail;
-    bool hangup;
+    bool hangup; // Nobody writes anymore
+    bool broken; // Nobody reads anymore
 
     mtx_t mutex;
     cnd_t rd_cond;
@@ -117,15 +118,26 @@ int pipe_erase(pipe_t *pipe, size_t len)
 
 void pipe_hangup(pipe_t *pipe)
 {
+    mtx_lock(&pipe->mutex);
     pipe->hangup = true;
     cnd_broadcast(&pipe->rd_cond);
+    mtx_unlock(&pipe->mutex);
+}
+
+/* Without any reader, the ones waiting for some space have to give up */
+static void pipe_break(pipe_t *pipe)
+{
+    mtx_lock(&pipe->mutex);
+    pipe->broken = true;
+    cnd_broadcast(&pipe->wr_cond);
+    mtx_unlock(&pipe->mutex);
 }
 
 int pipe_write(inode_t *ino, const char *buf, size_t len, xoff_t off, int flags)
 {
     pipe_t *pipe = ino->fl_data;
     (void)off;
-    if (pipe->hangup) {
+    if (pipe->hangup || pipe->broken) {
         errno = EPIPE;
         return -1;
     }
@@ -147,10 +159,15 @@ int pipe_write(inode_t *ino, const char *buf, size_t len, xoff_t off, int flags)
         }
         while (len > pipe->size - pipe->avail && pipe->size * 2 <= pipe->max_size)
             pipe_resize_unlock_(pipe, MIN(pipe->size * 2, pipe->max_size));
-        while (len > pipe->size - pipe->avail)
+        while (len > pipe->size - pipe->avail && !pipe->broken)
             cnd_wait(&pipe->wr_cond, &pipe->mutex);
     }
     while (len > 0) {
+        if (pipe->broken) {
+            mtx_unlock(&pipe->mutex);
+            errno = bytes > 0 ? 0 : EPIPE;
+            return bytes > 0 ? bytes : -1;
+        }
         int cap = MIN3(len, (size_t)(pipe->end - pipe->wpen), pipe->size - pipe->avail);
         if (cap == 0) {
             if (pipe->size < pipe->max_size) {
@@ -201,7 +218,7 @@ int pipe_read(inode_t *ino, char *buf, size_t len, xoff_t off, int flags)
             errno = E2BIG;
             return -1;
         }
-        while (len > pipe->avail)
+        while (len > pipe->avail && !pipe->hangup)
             cnd_wait(&pipe->rd_cond, &pipe->mutex);
     }
     while (len > 0) {
@@ -243,8 +260,8 @@ void pipe_usage(inode_t *ino, int flags, int use)
         if (flags & VM_WR)
             atomic_inc(&pipe->writers);
     } else {
-        if (flags & VM_RD)
-            atomic_dec(&pipe->readers);
+        if (flags & VM_RD && atomic_xadd(&pipe->readers, -1) == 1)
+            pipe_break(pipe);
         if (flags & VM_WR && atomic_xadd(&pipe->writers, -1) == 1)
             pipe_hangup(pipe);
     }

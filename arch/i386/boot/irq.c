@@ -109,11 +109,17 @@ x86fault_t x86_exceptions[] = {
      * instruction which caused the exception. */
 };
 
+/* Did the fault come from the code of an application? */
+static bool is_usermode(uint32_t cs)
+{
+    return (cs & 3) == 3;
+}
+
 void x86_fault(int no, regs_t *regs)
 {
     x86fault_t *fault = &x86_exceptions[MIN(0x17, (unsigned)no)];
     dump_x86_regs(regs);
-    irq_fault(fault->name, fault->raise);
+    irq_fault(fault->name, fault->raise, is_usermode(regs->cs));
 }
 
 /* Some faults push an error code, just before the instruction pointer */
@@ -134,7 +140,7 @@ void x86_error(int no, int code, regs_t *regs)
     x86fault_t *fault = &x86_exceptions[MIN(0x17, (unsigned)no)];
     kprintf(-1, "\033[31m#GP: %d\033[0m\n", code);
     dump_x86_error_regs(regs);
-    irq_fault(fault->name, fault->raise);
+    irq_fault(fault->name, fault->raise, is_usermode((&regs->eip)[2]));
 }
 
 void x86_pgflt(size_t vaddr, int code, regs_t *regs)
@@ -163,7 +169,7 @@ void x86_pgflt(size_t vaddr, int code, regs_t *regs)
         if (__mmu.uspace)
             vmsp_display(__mmu.uspace);
         dump_x86_error_regs(regs);
-        irq_fault(fault->name, fault->raise);
+        irq_fault(fault->name, fault->raise, code & x86_PFEC_USR);
         scheduler_switch(TS_ZOMBIE);
         // scheduler_switch(TS_READY);
     }

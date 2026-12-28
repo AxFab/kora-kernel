@@ -86,9 +86,10 @@ void mmu_leave()
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
 
+/* Without any memory space, there is only the one of the kernel */
 void mmu_context(vmsp_t *vmsp)
 {
-    page_t dir_pg = vmsp->directory;
+    page_t dir_pg = vmsp != NULL ? vmsp->directory : __mmu.kspace->directory;
     __mmu.uspace = vmsp;
     x86_set_cr3(dir_pg);
 }
