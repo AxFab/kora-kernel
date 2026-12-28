@@ -24,9 +24,9 @@
 
 #define POISON_PTR 0xAAAAAAAA
 
-#define HEAP_HEADER 8
 #define HEAP_ALIGN 8
-#define HEAP_MIN_CHUNK 16
+/* A free chunk holds two pointers */
+#define HEAP_MIN_CHUNK sizeof(heap_chunk_t)
 
 struct heap_chunk {
     unsigned int size_;
@@ -84,7 +84,7 @@ static void arena_freelist_add(heap_arena_t *arena, heap_chunk_t *chunk)
         cur->g_.f_.prev_ = chunk;
     } else {
 
-        while (cur->g_.f_.next_ && cur->g_.f_.next_->size_ >= chunk->size_)
+        while (cur->g_.f_.next_ && cur->g_.f_.next_->size_ < chunk->size_)
             cur = cur->g_.f_.next_;
 
         if (cur->g_.f_.next_)
@@ -258,7 +258,7 @@ void free_r(heap_arena_t *arena, void *ptr)
     /* If we ask for heap corruption checks */
     if (arena->flags_ & HEAP_CHECK) {
         if ((prev != chunk && prev->size_ != chunk->prsz_) ||
-            (next != chunk && next->prsz_ != chunk->size_)) {
+            ((size_t)next < arena->address_ + arena->length_ && next->prsz_ != chunk->size_)) {
             arena->flags_ |= HEAP_CORRUPTED;
             splock_unlock(&arena->lock_);
             errno = -1;

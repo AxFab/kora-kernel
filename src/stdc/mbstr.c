@@ -40,6 +40,7 @@ int mbtowc(wchar_t *wc, const char *str, size_t len)
 
 
     *wc = 1;
+    errno = EILSEQ;
     return -1;
 }
 

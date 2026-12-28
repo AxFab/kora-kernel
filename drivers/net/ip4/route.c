@@ -85,16 +85,17 @@ static int ip4_check_route(ip4_subnet_t *subnet, ip4_route_t *route, const uint8
     // TODO -- Look on cache...
 
     net_qry_t qry;
-    arp_whois(subnet->ifnet, ip, &qry);
+    if (arp_whois(subnet->ifnet, ip, &qry) != 0)
+        return -1;
 #if defined WIN32 || defined KORA_KRN
     struct timespec tm = { .tv_sec =  1, .tv_nsec = 0 };
 #else
     xtime_t rl = xtime_read(XTIME_CLOCK);
     struct timespec tm = { .tv_sec = rl / 1000000LL + 1, .tv_nsec = 0 };
 #endif
-    int rcnd = cnd_timedwait(&qry.cnd, &qry.mtx, &tm);
-    if (rcnd == thrd_success)
-        mtx_unlock(&qry.mtx);
+    /* The mutex is locked again, even after a timeout */
+    cnd_timedwait(&qry.cnd, &qry.mtx, &tm);
+    mtx_unlock(&qry.mtx);
     if (!qry.success) {
         arp_forget(subnet->ifnet, &qry);
         return -1;

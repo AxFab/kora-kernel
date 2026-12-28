@@ -26,9 +26,14 @@
 
 typedef unsigned long long __ulong;
 
-#define LONG_MAX  2147483647L
+#undef LONG_MAX
+#define LONG_MAX  __LONG_MAX__
+#undef LONG_MIN
 #define LONG_MIN  (-LONG_MAX - 1)
+#undef ULONG_MAX
 #define ULONG_MAX  (2UL * LONG_MAX + 1)
+#undef ULLONG_MAX
+#define ULLONG_MAX  (2ULL * __LONG_LONG_MAX__ + 1)
 
 /* TODO define somewhere else */
 #define UNSIGNED_MINUS(v)  ((~(v))+1)
@@ -41,65 +46,52 @@ const char *_utoa_digitsX =
     "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz+=";
 
 
-__ulong _strtox(const char *str, char **endptr, int base, char *sign)
+/* Value of a digit, whatever the case. It's out of any base for the other characters. */
+static int __digit(char c)
+{
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'z')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'Z')
+        return c - 'A' + 10;
+    return 36;
+}
+
+/* Read a number, without its sign. All the digits are read even if the value
+ * is out of range, `overflow` is then set. */
+static __ulong __strtox(const char *str, char **endptr, int base, int *minus, int *overflow)
 {
     int v;
-    char *pst;
     __ulong value = 0;
-    __ulong bkp = 0;
 
+    *minus = 0;
+    *overflow = 0;
     if (endptr)
         (*endptr) = (char *)str;
 
-    while (isspace(*str))
+    while (isspace((unsigned char)*str))
         str++;
-
-    (*sign) = *str == '-' ?  '-' : '+';
 
     if (*str == '-' || *str == '+')
-        str++;
+        *minus = *str++ == '-';
 
-    if (base == 0) {
-        if (str[0] != '0')
-            base = 10;
+    /* Without any digit behind, the prefix is only a zero */
+    if ((base == 0 || base == 16) && str[0] == '0' && (str[1] | LOWER) == 'x' && __digit(str[2]) < 16) {
+        base = 16;
+        str += 2;
+    } else if (base == 0)
+        base = str[0] == '0' ? 8 : 10;
 
-
-        else if ((str[1] | LOWER) == 'x') {
-            base = 16;
-            str += 2;
-
-        } else {
-            base = 8;
-            str++;
-        }
-    }
-
-    pst = strchr(_utoa_digits, *str);
-    v = (pst == NULL) ? 65 : pst - _utoa_digits;
-    if (v >= base) {
+    if (__digit(*str) >= base) {
         errno = EINVAL;
         return 0;
     }
 
-    for (;; str++) {
-
-        pst = strchr(_utoa_digits, *str);
-        v = (pst == NULL) ? 65 : pst - _utoa_digits;
-        if (v >= base) {
-            pst = strchr(_utoa_digits, *str | LOWER);
-            v = (pst == NULL) ? 65 : pst - _utoa_digits;
-        }
-
-        if (v >= base)
-            break;
-
-        bkp = value * base;
-        if (value != 0 && bkp / base != value) {
-            (*sign) = 'o';
-            return 0;
-        }
-        value *= base;
-        value += v;
+    for (; (v = __digit(*str)) < base; str++) {
+        if (value > (ULLONG_MAX - v) / base)
+            *overflow = 1;
+        value = value * base + v;
     }
 
     if (endptr)
@@ -116,7 +108,7 @@ double _PRT(strtod)(const char *nptr, char **endptr);
 /* Convert ASCII string to long integer */
 long _PRT(strtol)(const char *nptr, char **endptr, int base)
 {
-    char sign;
+    int minus, overflow;
     __ulong value;
 
     errno = 0;
@@ -125,42 +117,19 @@ long _PRT(strtol)(const char *nptr, char **endptr, int base)
         return 0;
     }
 
-    value = _strtox(nptr, endptr, base, &sign);
-
-    if (sign == 'o') {
-        errno = EOVERFLOW;
-        if (endptr)
-            (*endptr) = (char *)nptr;
-        return 0;
+    value = __strtox(nptr, endptr, base, &minus, &overflow);
+    if (overflow || value > (__ulong)LONG_MAX + minus) {
+        errno = ERANGE;
+        return minus ? LONG_MIN : LONG_MAX;
     }
 
-    if (sign == '+') {
-        if (value > LONG_MAX) {
-            errno = EOVERFLOW;
-            if (endptr)
-                (*endptr) = (char *)nptr;
-            return 0;
-        }
-
-        return (long) value;
-
-    } else {
-
-        if (value > (__ulong)(LONG_MIN)) {
-            errno = EOVERFLOW;
-            if (endptr)
-                (*endptr) = (char *)nptr;
-            return 0;
-        }
-
-        return (long)UNSIGNED_MINUS(value);
-    }
+    return (long)(minus ? UNSIGNED_MINUS(value) : value);
 }
 
 /* Convert ASCII string to unsigned long integer */
 unsigned long _PRT(strtoul)(const char *nptr, char **endptr, int base)
 {
-    char sign;
+    int minus, overflow;
     __ulong value;
 
     errno = 0;
@@ -169,35 +138,15 @@ unsigned long _PRT(strtoul)(const char *nptr, char **endptr, int base)
         return 0;
     }
 
-    // Handle '-' sign
-    if (endptr)
-        (*endptr) = (char *)nptr;
-    while (isspace(*nptr))
-        nptr++;
-    if (*nptr == '-') {
-        errno = EINVAL;
-        return 0;
+    value = __strtox(nptr, endptr, base, &minus, &overflow);
+    if (overflow || value > ULONG_MAX) {
+        errno = ERANGE;
+        return ULONG_MAX;
     }
 
-    value = _strtox(nptr, endptr, base, &sign);
-
-    if (sign == 'o') {
-        errno = EOVERFLOW;
-        if (endptr)
-            (*endptr) = (char *)nptr;
-        return 0;
-    }
-
-    if (value > ULONG_MAX) {
-        errno = EOVERFLOW;
-        if (endptr)
-            (*endptr) = (char *)nptr;
-        return 0;
-    }
-
-    return (unsigned long)value;
+    /* The minus sign is valid: the result is the one of an unsigned negation */
+    return (unsigned long)(minus ? UNSIGNED_MINUS(value) : value);
 }
-
 
 /* Convert a string to a double */
 double _PRT(atof)(const char *nptr);
@@ -205,39 +154,39 @@ double _PRT(atof)(const char *nptr);
 /* Convert a string to an integer */
 int _PRT(atoi)(const char *nptr)
 {
-    char sign;
-    __ulong value = _strtox(nptr, NULL, 10, &sign);
-    return (int)(sign == '+') ? value : UNSIGNED_MINUS(value);
+    int minus, overflow;
+    __ulong value = __strtox(nptr, NULL, 10, &minus, &overflow);
+    return (int)(minus ? UNSIGNED_MINUS(value) : value);
 }
 
 /* Convert a string to an integer */
 long _PRT(atol)(const char *nptr)
 {
-    char sign;
-    __ulong value = _strtox(nptr, NULL, 10, &sign);
-    return (long)(sign == '+') ? value : UNSIGNED_MINUS(value);
+    int minus, overflow;
+    __ulong value = __strtox(nptr, NULL, 10, &minus, &overflow);
+    return (long)(minus ? UNSIGNED_MINUS(value) : value);
 }
 
 #ifdef __USE_C99
 /* Convert a string to an integer */
 long long _PRT(atoll)(const char *nptr)
 {
-    char sign;
-    __ulong value = _strtox(nptr, NULL, 10, &sign);
-    return (long long)(sign == '+') ? value : -value;
+    int minus, overflow;
+    __ulong value = __strtox(nptr, NULL, 10, &minus, &overflow);
+    return (long long)(minus ? UNSIGNED_MINUS(value) : value);
 }
 
 /* Convert a string to an integer */
 long long _PRT(atoq)(const char *nptr)
 {
-    char sign;
-    __ulong value = _strtox(nptr, NULL, 10, &sign);
-    return (long long)(sign == '+') ? value : -value;
+    int minus, overflow;
+    __ulong value = __strtox(nptr, NULL, 10, &minus, &overflow);
+    return (long long)(minus ? UNSIGNED_MINUS(value) : value);
 }
 
 long long _PRT(strtoll)(const char *nptr, char **endptr, int base)
 {
-    char sign;
+    int minus, overflow;
     __ulong value;
 
     errno = 0;
@@ -246,47 +195,18 @@ long long _PRT(strtoll)(const char *nptr, char **endptr, int base)
         return 0;
     }
 
-    value = _strtox(nptr, endptr, base, &sign);
-
-    if (sign == 'o') {
-        errno = EOVERFLOW;
-
-        if (endptr)
-            (*endptr) = (char *)nptr;
-
-        return 0;
+    value = __strtox(nptr, endptr, base, &minus, &overflow);
+    if (overflow || value > (__ulong)LLONG_MAX + minus) {
+        errno = ERANGE;
+        return minus ? LLONG_MIN : LLONG_MAX;
     }
 
-    if (sign == '+') {
-        if (value > LLONG_MAX) {
-            errno = EOVERFLOW;
-
-            if (endptr)
-                (*endptr) = (char *)nptr;
-
-            return 0;
-        }
-
-        return (long long) value;
-
-    } else {
-
-        if (value > (-(__ulong)LLONG_MIN)) {
-            errno = EOVERFLOW;
-
-            if (endptr)
-                (*endptr) = (char *)nptr;
-
-            return 0;
-        }
-
-        return (long long) - value;
-    }
+    return (long long)(minus ? UNSIGNED_MINUS(value) : value);
 }
 
 unsigned long long _PRT(strtoull)(const char *nptr, char **endptr, int base)
 {
-    char sign;
+    int minus, overflow;
     __ulong value;
 
     errno = 0;
@@ -295,27 +215,14 @@ unsigned long long _PRT(strtoull)(const char *nptr, char **endptr, int base)
         return 0;
     }
 
-    value = _strtox(nptr, endptr, base, &sign);
-
-    if (sign == 'o') {
-        errno = EOVERFLOW;
-
-        if (endptr)
-            (*endptr) = (char *)nptr;
-
-        return 0;
+    value = __strtox(nptr, endptr, base, &minus, &overflow);
+    if (overflow || value > ULLONG_MAX) {
+        errno = ERANGE;
+        return ULLONG_MAX;
     }
 
-    if (value > ULLONG_MAX) {
-        errno = EOVERFLOW;
-
-        if (endptr)
-            (*endptr) = (char *)nptr;
-
-        return 0;
-    }
-
-    return (unsigned long long)(sign == '+' ? value : -value);
+    /* The minus sign is valid: the result is the one of an unsigned negation */
+    return (unsigned long long)(minus ? UNSIGNED_MINUS(value) : value);
 }
 
 #endif
@@ -332,7 +239,7 @@ char *_utoa(__ulong value, char *str, int base, const char *digits)
     if (value == 0) {
         str[0] = '0';
         str[1] = '\0';
-        return 0;
+        return str;
     }
 
     while (value) {
@@ -363,10 +270,11 @@ char *_PRT(itoa)(int value, char *str, int base)
 
     if (base == 10 && value < 0) {
         *(str++) = '-';
-        value = -value;
+        _utoa(UNSIGNED_MINUS((__ulong)value), str, base, _utoa_digits);
+        return ptr;
     }
 
-    _utoa(value, str, base, _utoa_digits);
+    _utoa((unsigned int)value, str, base, _utoa_digits);
     return ptr;
 }
 

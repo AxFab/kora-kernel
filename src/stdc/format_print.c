@@ -39,22 +39,20 @@ int _PRT(vfprintf)(FILE *fp, const char *str, va_list ap);
 #define INT_MIN ((int)-INT_MAX - 1)
 
 #undef SIZE_MAX
-#define SIZE_MAX (4294967295U)
+#define SIZE_MAX (~(size_t)0)
 
 
-/* Write on a string streaming */
+/* Keep what fits in the string but count everything */
 static int _swrite(FILE *fp, const char *buf, size_t length)
 {
     size_t lg = MIN(length, (size_t)(fp->wbf_.end_ - fp->wbf_.pos_));
-    if (lg == 0)
-        return EOF;
     memcpy(fp->wbf_.pos_, buf, lg);
     fp->wbf_.pos_ += lg;
-    fp->count_ += lg;
-    return (int)lg;
+    fp->count_ += length;
+    return (int)length;
 }
 
-void _sfile(FILE *fp, char *buf, int len)
+static void _sfile(FILE *fp, char *buf, size_t len)
 {
     memset(fp, 0, sizeof(*fp));
     fp->lbuf_ = EOF;
@@ -62,28 +60,27 @@ void _sfile(FILE *fp, char *buf, int len)
     fp->lock_ = -1;
     fp->wbf_.pos_ = buf;
     fp->wbf_.end_ = buf + len;
+    if (fp->wbf_.end_ < buf)
+        fp->wbf_.end_ = (char *)SIZE_MAX;
 }
 
 /* Implementation of `vsnprintf` need to be inlined */
 static inline int _vsnprintf(char *str, size_t lg, const char *format,
                              va_list ap)
 {
-    char b;
     int res;
     FILE fp;
-    _sfile(&fp, str, lg);
 
-    if (lg - 1 > INT_MAX - 1) {
+    if (lg > INT_MAX) {
         errno = EOVERFLOW;
         return -1;
-    } else if (!lg) {
-        fp.wbf_.pos_ = &b;
-        fp.wbf_.end_ = fp.wbf_.pos_++;
-    } else if (fp.wbf_.end_ < fp.wbf_.pos_)
-        fp.wbf_.end_ = (char *)SIZE_MAX;
+    }
 
+    /* Keep room for the final zero */
+    _sfile(&fp, str, lg ? lg - 1 : 0);
     res = _PRT(vfprintf)(&fp, format, ap);
-    fp.wbf_.pos_[-(fp.wbf_.pos_ == fp.wbf_.end_)] = '\0';
+    if (lg)
+        *fp.wbf_.pos_ = '\0';
     return res;
 }
 

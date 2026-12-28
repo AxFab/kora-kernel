@@ -83,12 +83,10 @@ static long long __yeartosecs(long year, int *is_leap)
         return 31536000 * (y - 70) + 86400 * leaps;
     }
 
-    int cycles, centuries, leaps, rem;
+    int cycles, centuries, leaps, rem, unused;
 
     if (!is_leap)
-        is_leap = &(int) {
-        0
-    };
+        is_leap = &unused;
 
     cycles = (year - 100) / 400;
 
@@ -244,8 +242,8 @@ char *asctime_r(const struct tm *date, char *str)
 {
     // assert(date->tm_wday >= 0 && date->tm_wday < 7);
     // assert(date->tm_mon >= 0 && date->tm_mon < 12);
-    snprintf(str, 26, "%.3s %.3s %2d %.2d:%.2d:%.2d %d\n",
-             shWeekDayStrings[date->tm_wday % 7], shMonthStrings[date->tm_mon % 12],
+    snprintf(str, 26, "%.3s %.3s%3d %.2d:%.2d:%.2d %d\n",
+             (unsigned)date->tm_wday < 7 ? shWeekDayStrings[date->tm_wday] : "???", (unsigned)date->tm_mon < 12 ? shMonthStrings[date->tm_mon] : "???",
              date->tm_mday, date->tm_hour,
              date->tm_min, date->tm_sec,
              1900 + date->tm_year);
@@ -263,7 +261,7 @@ time_t timegm(struct tm *tm)
     struct tm datetime;
     long long t = __tmtosecs(tm);
 
-    if (__secstotm(t, &datetime) < 0) {
+    if ((time_t)t != t || __secstotm(t, &datetime) < 0) {
         errno = EOVERFLOW;
         return -1;
     }

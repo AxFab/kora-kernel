@@ -173,7 +173,7 @@ int arp_whois(ifnet_t *net, const uint8_t *ip, net_qry_t *qry)
         return ret;
 
     if (qry != NULL) {
-        mtx_lock(&qry->mtx);
+        mtx_unlock(&qry->mtx);
         arp_forget_with(info, qry);
     }
     return -1;

@@ -21,6 +21,8 @@
 #include <kernel/memory.h>
 #include <string.h>
 #include <kernel/errno.h>
+#include <stdbool.h>
+#include <stdint.h>
 #include "allocator.h"
 
 // void *kmap(size_t, inode_t *, int, int);
@@ -30,7 +32,7 @@
 
 
 
-static int __empty_arena = 0;
+static int __room_arena = 0;
 static int __arena_option = HEAP_CHECK;
 static size_t __arena_size = (2 * _Mib_);
 static size_t __arena_chunk_size_limit = (16 * _Kib_);
@@ -39,14 +41,29 @@ static heap_arena_t __firstArena;
 
 static heap_arena_t *new_arena(size_t length)
 {
-    ++__empty_arena;
+    /* Counted first, as those allocations come from the other arenas */
+    ++__room_arena;
     heap_arena_t *arena = (heap_arena_t *)_PRT(malloc)(sizeof(heap_arena_t));
+    if (arena == NULL) {
+        --__room_arena;
+        return NULL;
+    }
     void *map = mmap(length);
-    assert(map != NULL && map != (void *) - 1);
+    if (map == NULL || map == (void *) - 1) {
+        --__room_arena;
+        _PRT(free)(arena);
+        return NULL;
+    }
     setup_arena(arena, (size_t)map, length, __arena_chunk_size_limit,
                 __arena_option);
     ll_append(&__arenas, &arena->node_);
     return arena;
+}
+
+/* An arena with enough room to hold what is required to create another one */
+static bool has_room(heap_arena_t *arena)
+{
+    return arena->length_ - arena->used_ >= 4096;
 }
 
 static heap_arena_t *find_arena(size_t ptr)
@@ -62,18 +79,34 @@ static heap_arena_t *find_arena(size_t ptr)
     return NULL;
 }
 
+static void kill_arena(heap_arena_t *arena)
+{
+    ll_remove(&__arenas, &arena->node_);
+    _PRT(free)(arena);
+}
+
 /* Dynamicaly allocate a page align memory block */
 void *_PRT(valloc)(size_t size)
 {
+    size_t length = ALIGN_UP(size, PAGE_SIZE);
+    if (length < size) {
+        errno = ENOMEM;
+        return NULL;
+    }
     heap_arena_t *arena = (heap_arena_t *)_PRT(malloc)(sizeof(heap_arena_t));
-    size = ALIGN_UP(size, PAGE_SIZE);
-    void *map = mmap(size);
-    assert(map != NULL && map != (void *) - 1);
+    if (arena == NULL)
+        return NULL;
+    void *map = mmap(length);
+    if (map == NULL || map == (void *) - 1) {
+        _PRT(free)(arena);
+        errno = ENOMEM;
+        return NULL;
+    }
+    memset(arena, 0, sizeof(heap_arena_t));
     arena->address_ = (size_t)map;
-    arena->length_ = size;
+    arena->length_ = length;
     arena->flags_ = HEAP_MAPPED;
     ll_append(&__arenas, &arena->node_);
-    /* TODO CREATE ARENA(HEAP_MAPPED) PUSH ON BBTREE */
     return map;
 }
 
@@ -89,32 +122,33 @@ void *_PRT(malloc)(size_t size)
     void *ptr = NULL;
     heap_arena_t *arena = NULL;
 
-    if (size > __arena_chunk_size_limit)
+    if (size > __arena_chunk_size_limit - HEAP_HEADER)
         return _PRT(valloc)(size);
 
     for ll_each(&__arenas, arena, heap_arena_t, node_) {
-        if (arena->length_ - arena->used_ < size)
+        if (arena->flags_ & HEAP_MAPPED || arena->length_ - arena->used_ < size)
             continue;
 
-        if (arena->length_ - arena->used_ < 4096)
-            --__empty_arena;
-
+        bool room = has_room(arena);
         ptr = malloc_r(arena, size);
-        if (ptr != NULL)
+        if (ptr != NULL) {
+            if (room && !has_room(arena))
+                --__room_arena;
             break;
+        }
     }
 
     if (ptr == NULL) {
         arena = new_arena(__arena_size);
-        assert(arena != NULL);
+        if (arena == NULL)
+            return NULL;
         ptr = malloc_r(arena, size);
     }
 
-    if (__empty_arena == 0) {
-        arena = new_arena(__arena_size);
-        assert(arena != NULL);
-        __empty_arena++;
-    }
+    /* Always keep an arena with some room, to be able to create the next one. If
+     * it fails, the following allocation will try again. */
+    if (__room_arena <= 0)
+        new_arena(__arena_size);
 
     return ptr;
 }
@@ -123,11 +157,19 @@ void *_PRT(malloc)(size_t size)
 void *_PRT(calloc)(size_t nmemb, size_t size)
 {
     void *ptr;
+    if (nmemb != 0 && size > SIZE_MAX / nmemb) {
+        errno = ENOMEM;
+        return NULL;
+    }
+
+    /* The mapped pages are already filled with zeros */
     size *= nmemb;
-    if (size > __arena_chunk_size_limit)
+    if (size > __arena_chunk_size_limit - HEAP_HEADER)
         return _PRT(valloc)(size);
 
     ptr = _PRT(malloc)(size);
+    if (ptr == NULL)
+        return NULL;
     memset(ptr, 0, size);
     return ptr;
 }
@@ -135,13 +177,32 @@ void *_PRT(calloc)(size_t nmemb, size_t size)
 /* Re-allocate a block memory */
 void *_PRT(realloc)(void *ptr, size_t size)
 {
-    size_t lg = 0; /* Get chunk size */
+    size_t lg;
     void *buf;
-    if (lg > size)
+    heap_arena_t *arena;
+    if (ptr == NULL)
+        return _PRT(malloc)(size);
+
+    if (size == 0) {
+        _PRT(free)(ptr);
+        return NULL;
+    }
+
+    /* Get the usable size, a mapped block has no chunk header */
+    arena = find_arena((size_t)ptr);
+    assert(arena != NULL);
+    if (arena->flags_ & HEAP_MAPPED)
+        lg = arena->length_;
+    else
+        lg = ((unsigned int *)ptr)[-2] - HEAP_HEADER;
+
+    if (lg >= size)
         return ptr;
     /* TODO try to grab next item! */
     buf = _PRT(malloc)(size);
-    memcpy(buf, ptr, MIN(lg, size));
+    if (buf == NULL)
+        return NULL;
+    memcpy(buf, ptr, lg);
     _PRT(free)(ptr);
     return buf;
 }
@@ -149,16 +210,21 @@ void *_PRT(realloc)(void *ptr, size_t size)
 /* Release a block of memory previously allocated dynamicaly */
 void _PRT(free)(void *ptr)
 {
-    assert(ptr != NULL);
+    if (ptr == NULL)
+        return;
+
     heap_arena_t *arena = find_arena((size_t)ptr); /* TODO bbtree GET */
     assert(arena != NULL);
     if (arena->flags_ & HEAP_MAPPED) {
         assert((size_t)ptr == arena->address_);
         unmap((void *)arena->address_, arena->length_);
-        /* Remove from bbtree and free */
+        kill_arena(arena);
         // } else if ((size_t)ptr >= arena->address_ && (size_t)ptr < arena->address_ + arena->length_) {
     } else {
+        bool room = has_room(arena);
         free_r(arena, ptr);
+        if (!room && has_room(arena))
+            ++__room_arena;
         // __FAIL(-1, ""); /* TODO */
     }
 }
@@ -166,13 +232,13 @@ void _PRT(free)(void *ptr)
 /*  */
 void setup_allocator(void *base, size_t len)
 {
-    __empty_arena = 0;
+    __room_arena = 0;
     memset(&__arenas, 0, sizeof(__arenas));
     memset(&__firstArena, 0, sizeof(__firstArena));
     setup_arena(&__firstArena, (size_t)base, len, __arena_chunk_size_limit,
                 __arena_option);
     ll_append(&__arenas, &__firstArena.node_);
-    __empty_arena = 1;
+    __room_arena = 1;
 }
 
 void sweep_allocator()
@@ -180,10 +246,10 @@ void sweep_allocator()
     heap_arena_t *arena = ll_first(&__arenas, heap_arena_t, node_);
     while (arena) {
         heap_arena_t *next = ll_next(&arena->node_, heap_arena_t, node_);
-        if (arena->used_ == 0 && arena != &__firstArena) {
+        if (arena->used_ == 0 && arena != &__firstArena && !(arena->flags_ & HEAP_MAPPED)) {
             unmap((void *)arena->address_, arena->length_);
-            _PRT(free)(arena);
-            ll_remove(&__arenas, &arena->node_);
+            --__room_arena;
+            kill_arena(arena);
         }
         arena = next;
     }

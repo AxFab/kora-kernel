@@ -25,14 +25,18 @@
 
 #undef isdigit
 
+#undef INT_MAX
+#define INT_MAX  __INT_MAX__
+#undef INT_MIN
+#define INT_MIN  (-INT_MAX - 1)
+
 #define __long long long
-unsigned __long _strtox(const char *, char **, int, char *);
 char *_utoa(unsigned __long, char *, int, const char *);
 
 typedef union format_arg {
     void *p;
-    unsigned long i;
-    signed long s;
+    unsigned __long i;
+    signed __long s;
     long double f;
 } format_arg_t;
 
@@ -193,15 +197,13 @@ static inline void pop_arg(format_arg_t *arg, int type, va_list *ap)
         arg->i = va_arg(*ap, unsigned long);
         break;
 #endif
-#ifdef __USE_C99
     case ULLONG:
         arg->i = va_arg(*ap, unsigned long long);
         break;
+#ifdef ODD_TYPES
     case LLONG:
         arg->s = va_arg(*ap, long long);
         break;
-#endif
-#ifdef ODD_TYPES
     case SIZET:
         arg->i = va_arg(*ap, size_t);
         break;
@@ -221,11 +223,21 @@ static inline void pop_arg(format_arg_t *arg, int type, va_list *ap)
     }
 }
 
+/* Read an unsigned decimal number */
+static inline int read_number(const char **ptr)
+{
+    int value = 0;
+    const char *str = *ptr;
+    for (; *str >= '0' && *str <= '9'; str++)
+        value = value > (INT_MAX - 9) / 10 ? INT_MAX : value * 10 + (*str - '0');
+    *ptr = str;
+    return value;
+}
+
 static inline int read_format_specifier(format_spec_t *sb, const char **ptr,
                                         va_list *ap)
 {
     int ty;
-    char sign;
     const char *str = *ptr;
 
     memset(sb, 0, sizeof(format_spec_t));
@@ -234,7 +246,7 @@ static inline int read_format_specifier(format_spec_t *sb, const char **ptr,
     }
 
     /* Read modifier flags */
-    for (sb->flag_ = 0; (*str <= '0') &&
+    for (sb->flag_ = 0; *str >= ' ' && *str <= '0' &&
          ((1 << (*str - ' ')) & FLAGMASK); str++)
         sb->flag_ |= ((1 << (*str - ' ')) & FLAGMASK);
 
@@ -243,8 +255,13 @@ static inline int read_format_specifier(format_spec_t *sb, const char **ptr,
     if (*str == '*') {
         str++;
         sb->field_ = va_arg(*ap, int);
+        if (sb->field_ < 0) {
+            /* A flag followed by the width */
+            sb->flag_ |= LEFT_ADJ;
+            sb->field_ = sb->field_ == INT_MIN ? INT_MAX : -sb->field_;
+        }
     } else
-        sb->field_ = (int)_strtox(str, (char **)&str, 10, &sign);
+        sb->field_ = read_number(&str);
 
     /* Read precision */
     if (str[0] == '.' && str[1] == '*') {
@@ -252,17 +269,16 @@ static inline int read_format_specifier(format_spec_t *sb, const char **ptr,
         sb->precis_ = va_arg(*ap, int);
     } else if (str[0] == '.') {
         str++;
-        sb->precis_ = (int)_strtox(str, (char **)&str, 10, &sign);
+        sb->precis_ = read_number(&str);
     } else
         sb->precis_ = -1;
 
     /* Format specifier state machine */
     ty = BARE;
     do {
-        if (*str > 'z')
+        if (*str < 'A' || *str > 'z')
             return -1;
 
-        sb->type_ = ty;
         ty = state[ty]_I(*(str++));
     } while (ty - 1 < STOP);
 
@@ -277,6 +293,81 @@ static inline int read_format_specifier(format_spec_t *sb, const char **ptr,
     return 0;
 }
 
+/* Write the same character several times */
+static int format_pad(FILE *fp, char ch, int count)
+{
+    for (; count > 0; --count) {
+        if (fp->write(fp, &ch, 1) < 0)
+            return -1;
+    }
+    return 0;
+}
+
+/* Write some characters, padded with spaces up to the field width */
+static int format_text(FILE *fp, const format_spec_t *sb, const char *str, int len)
+{
+    int pad = sb->field_ - len;
+    if (!(sb->flag_ & LEFT_ADJ) && format_pad(fp, ' ', pad) < 0)
+        return -1;
+    if (len > 0 && fp->write(fp, str, len) < 0)
+        return -1;
+    if ((sb->flag_ & LEFT_ADJ) && format_pad(fp, ' ', pad) < 0)
+        return -1;
+    return 0;
+}
+
+/* Write an integer: spaces, sign or base, zeros, digits then spaces */
+static int format_integer(FILE *fp, const format_spec_t *sb, int conv, unsigned __long value, int minus)
+{
+    char tmp[sizeof(value) * 8 + 1];
+    char prefix[2];
+    int base = 10, plen = 0, len = 0, zeros, pad;
+
+    if (conv == 'x' || conv == 'X' || conv == 'p')
+        base = 16;
+    else if (conv == 'o')
+        base = 8;
+
+    /* Zero has no digits at all if the precision is zero */
+    if (value != 0 || sb->precis_ != 0) {
+        _utoa(value, tmp, base, conv == 'X' ? _utoa_digitsX : _utoa_digits);
+        len = strlen(tmp);
+    }
+    zeros = MAX(0, sb->precis_ - len);
+
+    if (conv == 'd' || conv == 'i') {
+        if (minus)
+            prefix[plen++] = '-';
+        else if (sb->flag_ & MARK_POS)
+            prefix[plen++] = '+';
+        else if (sb->flag_ & PAD_POS)
+            prefix[plen++] = ' ';
+    } else if (base == 16 && (conv == 'p' || ((sb->flag_ & ALT_FORM) && value != 0))) {
+        prefix[plen++] = '0';
+        prefix[plen++] = conv == 'X' ? 'X' : 'x';
+    } else if (base == 8 && (sb->flag_ & ALT_FORM) && zeros == 0 && (len == 0 || tmp[0] != '0'))
+        zeros = 1;
+
+    /* The zeros can also fill the field, unless there is a precision */
+    pad = sb->field_ - plen - zeros - len;
+    if ((sb->flag_ & ZERO_PAD) && sb->precis_ < 0 && pad > 0) {
+        zeros += pad;
+        pad = 0;
+    }
+
+    if (!(sb->flag_ & LEFT_ADJ) && format_pad(fp, ' ', pad) < 0)
+        return -1;
+    if (plen > 0 && fp->write(fp, prefix, plen) < 0)
+        return -1;
+    if (format_pad(fp, '0', zeros) < 0)
+        return -1;
+    if (len > 0 && fp->write(fp, tmp, len) < 0)
+        return -1;
+    if ((sb->flag_ & LEFT_ADJ) && format_pad(fp, ' ', pad) < 0)
+        return -1;
+    return 0;
+}
+
 /** Format and print a string into a FILE interface.
  *
  * @fp  A pointer to a FILE structure that will serve as writing interface.
@@ -288,10 +379,9 @@ static inline int read_format_specifier(format_spec_t *sb, const char **ptr,
  */
 int _PRT(vfprintf)(FILE *fp, const char *str, va_list ap)
 {
-    int lg;
+    int lg, minus;
     char ch;
     format_arg_t arg;
-    char tmp [64];
     char *mxs;
     format_spec_t sb;
 
@@ -330,121 +420,48 @@ int _PRT(vfprintf)(FILE *fp, const char *str, va_list ap)
             sb.flag_ &= ~ZERO_PAD;
 
         pop_arg(&arg, sb.type_, &ap);
-        lg = 0;
 
         switch (str[-1]) {
         case 'n':
+            /* Read but ignored: the kernel never writes through a format */
             break;
 
         case 'p':
-            sb.flag_ = ALT_FORM | ZERO_PAD;
-            lg -= 2;
-            _utoa(arg.i, tmp, 16, _utoa_digits);
-            break;
-
+            if (!(sb.flag_ & LEFT_ADJ))
+                sb.flag_ |= ZERO_PAD;
+            sb.precis_ = -1;
+            /* fallthrough */
         case 'x':
         case 'X':
-            if (sb.flag_ & ALT_FORM)
-                lg -= 2;
-
-            if (str[-1] & 32)
-                _utoa(arg.i, tmp, 16, _utoa_digits);
-            else
-                _utoa(arg.i, tmp, 16, _utoa_digitsX);
-            break;
-
         case 'o':
-            _utoa(arg.i, tmp, 8, _utoa_digits);
-            break;
-
         case 'u':
-            _utoa(arg.i, tmp, 10, _utoa_digits);
+            if (format_integer(fp, &sb, str[-1], arg.i, 0) < 0)
+                return -1;
             break;
 
         case 'd':
         case 'i':
-
-            if (arg.s >= 0)
-                _utoa(arg.s, tmp, 10, _utoa_digits);
-
-            else {
-                lg--;
-                if (fp->write(fp, "-", 1) < 0)
-                    return -1;
-
-                _utoa(-arg.s, tmp, 10, _utoa_digits);
-            }
-
+            minus = arg.s < 0;
+            if (format_integer(fp, &sb, str[-1], minus ? 0 - arg.i : arg.i, minus) < 0)
+                return -1;
             break;
 
         case 'c':
             ch = (char)arg.s;
-
-            if (fp->write(fp, &ch, 1) < 0)
+            if (format_text(fp, &sb, &ch, 1) < 0)
                 return -1;
             break;
 
         case 's':
-
             if (arg.p == NULL)
                 arg.p = "(null)";
 
-            lg = strlen((char *)arg.p);
-            if (lg < sb.field_ && !(sb.flag_ & LEFT_ADJ)) {
-                int m = sb.field_ - lg;
-                while (m-- > 0)
-                    fp->write(fp, " ", 1);
-            }
-
-            if (lg > 0 && fp->write(fp, (char *)arg.p, lg) < 0)
+            /* The string can be without final zero if there is a precision */
+            lg = sb.precis_ < 0 ? strlen(arg.p) : strnlen(arg.p, sb.precis_);
+            if (format_text(fp, &sb, arg.p, lg) < 0)
                 return -1;
-
-            if (lg < sb.field_ && (sb.flag_ & LEFT_ADJ)) {
-                int m = sb.field_ - lg;
-                while (m-- > 0)
-                    fp->write(fp, " ", 1);
-            }
             break;
         }
-
-
-        switch (str[-1]) {
-
-        case 'p':
-        case 'x':
-        case 'X':
-        case 'o':
-        case 'u':
-        case 'd':
-        case 'i':
-            lg += sb.field_ - strlen(tmp);
-            ch = (sb.flag_ & ZERO_PAD ? '0' : ' ');
-
-            if (lg > 0 && !(sb.flag_ & LEFT_ADJ)) {
-                while (lg--) {
-                    if (fp->write(fp, &ch, 1) < 0)
-                        return -1;
-                }
-            }
-
-            if ((sb.flag_ & ALT_FORM) && (str[-1] | 32) == 'x') {
-                if (fp->write(fp, "0x", 2) < 0)
-                    return -1;
-            }
-
-            if (fp->write(fp, tmp, strlen(tmp)) < 0)
-                return -1;
-
-            if (lg > 0) {
-                while (lg--) {
-                    if (fp->write(fp, &ch, 1) < 0)
-                        return -1;
-                }
-            }
-
-            break;
-        }
-
     }
 
     FUNLOCK(fp);

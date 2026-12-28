@@ -32,6 +32,9 @@
 #define HEAP_MAPPED  (1 << 4)
 #define HEAP_OPTIONS  (HEAP_PARANO | HEAP_CHECK)
 
+/* Size kept in front of each block */
+#define HEAP_HEADER 8
+
 typedef struct heap_arena heap_arena_t;
 typedef struct heap_chunk heap_chunk_t;
 

@@ -56,7 +56,7 @@ int sem_timedacquire(sem_t *sem, const struct timespec *xt)
     assert(sem != NULL);
     mtx_lock(&sem->mtx);
     while (sem->count == 0) {
-        if (cnd_timedwait(&sem->cv, &sem->mtx, xt) == thrd_busy) {
+        if (cnd_timedwait(&sem->cv, &sem->mtx, xt) != thrd_success) {
             mtx_unlock(&sem->mtx);
             return thrd_busy;
         }

@@ -82,19 +82,21 @@ int bitschrz(uint8_t *ptr, int len)
     return i * 8 + j;
 }
 
+/* Check that all the bits are set */
 bool bitstest(uint8_t *ptr, int start, int count)
 {
     bool test = true;
     int i = start / 8;
     int j = start % 8;
     while (count > 0 && j != 0) {
-        ptr[i] &= ~(1 << j);
+        if ((ptr[i] & (1 << j)) == 0)
+            test = false;
         j = (j + 1) % 8;
         count--;
     }
     i = ALIGN_UP(start, 8) / 8;
     while (count > 8) {
-        if (ptr[i] == 0)
+        if (ptr[i] != 0xFF)
             test = false;
         i++;
         count -= 8;

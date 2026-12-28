@@ -18,6 +18,7 @@
  *   - - - - - - - - - - - - - - -
  */
 #include <stddef.h>
+#include <kernel/errno.h>
 
 #define LINE_MAX 64
 
@@ -153,6 +154,8 @@ static char *errMsgs[] = {
     "Key has expired",
     "Key has been revoked",
     "Key was rejected by service",
+    "Owner died",
+    "State not recoverable",
 };
 
 
@@ -161,10 +164,10 @@ const char *strerror_p(int err)
     if (err == 0)
         return "No error";
 
-    err = err > 0 ? err : -err;
-    if (err > (int)(sizeof(errMsgs) / sizeof(void *)))
+    unsigned int idx = err > 0 ? (unsigned int)err : 0u - (unsigned int)err;
+    if (idx >= sizeof(errMsgs) / sizeof(*errMsgs))
         return "Unknown Error";
-    return errMsgs[err];
+    return errMsgs[idx];
 }
 
 
@@ -174,11 +177,11 @@ int strerror_r(int err, char *buf, size_t lg)
     size_t i;
     const char *str = strerror_p(err);
     if (!buf || lg-- == 0)
-        return -1;
+        return ERANGE;
     for (i = 0; i < lg && *str; ++i, ++str, ++buf)
         *buf = *str;
     *buf = '\0';
-    return i < lg ? 0 : -1;
+    return *str ? ERANGE : 0;
 }
 
 

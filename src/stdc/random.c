@@ -19,7 +19,8 @@
  */
 #include <stdint.h>
 
-static unsigned int __seed;
+/* The sequence is the one of srand(1) by default */
+static unsigned int __seed = 1;
 
 #define RAND_MAX 0x7FFF
 

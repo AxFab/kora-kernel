@@ -531,6 +531,13 @@ int vfs_rename(fs_anchor_t *fsanchor, const char *src, const char *dest, user_t 
     if (fdst == NULL)
         goto err2;
 
+    /* Nothing to do, and the same mutex can't be locked twice */
+    if (fdst == fsrc) {
+        errno = 0;
+        ret = 0;
+        goto err3;
+    }
+
     inode_t *dir_s = vfs_inodeof(fsrc->parent);
     if (dir_s == NULL) {
         errno = ENOENT;

@@ -115,18 +115,19 @@ void *memrchr(const void *str, int c, size_t len)
     return NULL;
 }
 
-/* Compares two blocks of signed chars. */
+/* Compares two blocks of unsigned chars. */
 int memcmp(const void *s1, const void *s2, size_t len)
 {
-    register const char *ptr1 = (const char *) s1;
-    register const char *ptr2 = (const char *) s2;
+    register const unsigned char *ptr1 = (const unsigned char *) s1;
+    register const unsigned char *ptr2 = (const unsigned char *) s2;
 
-    while (--len && *ptr1 == *ptr2) {
+    while (len > 0 && *ptr1 == *ptr2) {
         ++ptr1;
         ++ptr2;
+        --len;
     }
 
-    return *ptr1 - *ptr2;
+    return len ? *ptr1 - *ptr2 : 0;
 }
 
 /* Copies a block of len bytes from src to dest. */
@@ -147,7 +148,7 @@ void *memmove(void *dest, const void *src, size_t len)
     register char *ptr1 = (char *)dest;
     register const char *ptr2 = (const char *)src;
 
-    if (ptr1 >= ptr2 || ptr1 >= ptr2 + len) {
+    if (ptr1 <= ptr2 || ptr1 >= ptr2 + len) {
         while (len--)
             *ptr1++ = *ptr2++;
     } else {
@@ -196,14 +197,12 @@ char *strcat(char *dest, const char *src)
 /* Finds c in str. */
 char *strchr(const char *str, int c)
 {
-    while (*str) {
-        if (*str == (char)c)
-            return (char *)str;
-
-        str++;
+    while (*str != (char)c) {
+        if (*str++ == '\0')
+            return NULL;
     }
 
-    return NULL;
+    return (char *)str;
 }
 
 /* Compares one string to another. */
@@ -214,7 +213,7 @@ int strcmp(const char *s1, const char *s2)
         ++s2;
     }
 
-    return *s1 - *s2;
+    return (unsigned char)*s1 - (unsigned char)*s2;
 }
 
 /* Copies string src to dest. */
@@ -233,12 +232,12 @@ size_t strcspn(const char *s1, const char *s2);
 /* Performs case-insensitive string comparison. */
 int stricmp(const char *s1, const char *s2)
 {
-    while (*s1 && (tolower(*s1) == tolower(*s2))) {
+    while (*s1 && tolower((unsigned char)*s1) == tolower((unsigned char)*s2)) {
         ++s1;
         ++s2;
     }
 
-    return *s1 - *s2;
+    return tolower((unsigned char)*s1) - tolower((unsigned char)*s2);
 }
 
 /* Calculates length of a string. */
@@ -255,11 +254,9 @@ size_t strlen(const char *str)
 size_t strnlen(const char *str, size_t maxlen)
 {
     register const char *end = str;
-    while (*end && --maxlen)
+    while (maxlen-- > 0 && *end)
         ++end;
 
-    if (*end != '\0')
-        ++end;
     return end - str;
 }
 
@@ -272,19 +269,23 @@ char *strncat(char *dest, const char *src, size_t maxlen)
     while (*ptr1)
         ++ptr1;
 
-    while (maxlen-- > 0 && (*ptr1++ = *ptr2++));
+    while (maxlen-- > 0 && *ptr2)
+        *ptr1++ = *ptr2++;
+
+    *ptr1 = '\0';
     return dest;
 }
 
 /* Compares at most maxlen characters of one string to another. */
 int strncmp(const char *s1, const char *s2, size_t maxlen)
 {
-    while (--maxlen && *s1 && *s1 == *s2) {
+    while (maxlen > 0 && *s1 && *s1 == *s2) {
         ++s1;
         ++s2;
+        --maxlen;
     }
 
-    return *s1 - *s2;
+    return maxlen ? (unsigned char)*s1 - (unsigned char)*s2 : 0;
 }
 
 /* Copies at most maxlen characters of src to dest. */
@@ -293,7 +294,12 @@ char *strncpy(char *dest, const char *src, size_t maxlen)
     register char *ptr1 = (char *)dest;
     register const char *ptr2 = (const char *)src;
 
-    while (maxlen-- > 0 && (*ptr1++ = *ptr2++));
+    for (; maxlen > 0 && *ptr2; --maxlen)
+        *ptr1++ = *ptr2++;
+
+    while (maxlen-- > 0)
+        *ptr1++ = '\0';
+
     return dest;
 }
 
@@ -303,13 +309,14 @@ char *strpbrk(const char *s1, const char *s2);
 /* Finds the last occurrence of c in str. */
 char *strrchr(const char *str, int c)
 {
-    int lg = strlen(str) - 1;
-    for (; lg >= 0; --lg) {
-        if (str[lg] == (char)c)
-            return (char *)&str[lg];
-    }
+    const char *last = NULL;
 
-    return NULL;
+    do {
+        if (*str == (char)c)
+            last = str;
+    } while (*str++);
+
+    return (char *)last;
 }
 
 /* Scans a string for a segment that is a subset of a set of characters. */
@@ -349,7 +356,7 @@ char *strndup(const char *str, size_t maxlen)
 char *strlwr(char *str)
 {
     for (char *ptr = str; *ptr; ptr++)
-        *ptr = tolower(*ptr);
+        *ptr = tolower((unsigned char)*ptr);
     return str;
 }
 
@@ -357,19 +364,20 @@ char *strlwr(char *str)
 char *strupr(char *str)
 {
     for (char *ptr = str; *ptr; ptr++)
-        *ptr = toupper(*ptr);
+        *ptr = toupper((unsigned char)*ptr);
     return str;
 }
 
 /* Compare characters of two strings without regard to case. */
 int strnicmp(const char *s1, const char *s2, size_t maxlen)
 {
-    while (--maxlen && *s1 && (tolower(*s1) == tolower(*s2))) {
+    while (maxlen > 0 && *s1 && tolower((unsigned char)*s1) == tolower((unsigned char)*s2)) {
         ++s1;
         ++s2;
+        --maxlen;
     }
 
-    return *s1 - *s2;
+    return maxlen ? tolower((unsigned char)*s1) - tolower((unsigned char)*s2) : 0;
 }
 
 

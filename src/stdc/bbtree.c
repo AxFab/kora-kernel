@@ -157,6 +157,10 @@ static bbnode_t *bbtree_remove_(bbnode_t *root, size_t value, bbrm_t *del,
         return root->right_;
     }
 
+    // The value isn't on the tree, there is nothing to change
+    if (!*ok)
+        return root;
+
     // On the way back, we rebalance
     bbnode_t *node = root;
     root = bbtree_rebalance(root);

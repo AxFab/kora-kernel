@@ -141,6 +141,7 @@ int pipe_write(inode_t *ino, const char *buf, size_t len, xoff_t off, int flags)
         }
     } else if (flags & IO_ATOMIC) {
         if (len > pipe->max_size) {
+            mtx_unlock(&pipe->mutex);
             errno = E2BIG;
             return -1;
         }
@@ -196,6 +197,7 @@ int pipe_read(inode_t *ino, char *buf, size_t len, xoff_t off, int flags)
         return -1;
     } else if (flags & IO_ATOMIC) {
         if (len > pipe->max_size) {
+            mtx_unlock(&pipe->mutex);
             errno = E2BIG;
             return -1;
         }

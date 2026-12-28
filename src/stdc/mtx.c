@@ -27,6 +27,7 @@
 int mtx_init(mtx_t *mutex, int type)
 {
     atomic_store(&mutex->value, 0);
+    mutex->flags = 0;
     // check error, deadlocks chain, recursive
     return 0;
 }
@@ -42,16 +43,19 @@ int mtx_lock(mtx_t *mutex)
 /* blocks until locks a mutex or times out */
 int mtx_timedlock(mtx_t *restrict mutex, const struct timespec *restrict time_point)
 {
-    int i, s;
+    int i, s = 0;
     long timeout = time_point->tv_sec < 0 ? -1 : TMSPEC_TO_USEC(*time_point);
 
     /* spin and try to take lock */
     for (i = 0; i < 100; i++) {
         s = atomic_cmpxchg(&mutex->value, 0, 1);
-        if (s)
+        if (s == 0)
             return 0;
         atomic_break();
     }
+
+    if (timeout == 0)
+        return thrd_timedout;
 
     /* the lock is now contended */
     if (s == 1)
@@ -85,7 +89,7 @@ int mtx_trylock(mtx_t *mutex)
     /* spin and try to take lock */
     for (i = 0; i < 100; i++) {
         s = atomic_cmpxchg(&mutex->value, 0, 1);
-        if (s)
+        if (s == 0)
             return 0;
         atomic_break();
     }

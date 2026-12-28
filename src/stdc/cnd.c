@@ -31,6 +31,7 @@ int cnd_init(cnd_t *cond)
 {
     cond->mtx = NULL;
     atomic_store(&cond->seq, 0);
+    cond->flags = 0;
     return 0;
 }
 
@@ -80,24 +81,20 @@ int cnd_timedwait(cnd_t *restrict cond, mtx_t *restrict mutex, const struct time
             return EINVAL;
     }
 
-    xtime_t start;
+    xtime_t start = 0;
     if (time_point->tv_sec >= 0)
         start = xtime_read(XTIME_CLOCK);
 
     mtx_unlock(mutex);
-    futex_wait((int *)&cond->seq, seq, timeout, cond->flags);
-    while (atomic_xchg(&mutex->value, 2)) {
-        futex_wait((int *)&mutex->value, 2, timeout, mutex->flags);
+    if (timeout != 0)
+        futex_wait((int *)&cond->seq, seq, timeout, cond->flags);
 
-        if (time_point->tv_sec >= 0) {
-            xtime_t now = xtime_read(XTIME_CLOCK);
-            xtime_t elapsed = now - start;
-            start = now;
-            timeout -= (long)elapsed;
-            if (timeout <= 0 || elapsed >= LONG_MAX)
-                return thrd_timedout;
-        }
-    }
+    /* The caller always gets the mutex back, even after a timeout */
+    while (atomic_xchg(&mutex->value, 2))
+        futex_wait((int *)&mutex->value, 2, -1, mutex->flags);
+
+    if (time_point->tv_sec >= 0 && cond->seq == seq && xtime_read(XTIME_CLOCK) - start >= timeout)
+        return thrd_timedout;
     return 0;
 }
 
