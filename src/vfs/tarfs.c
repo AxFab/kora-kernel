@@ -73,12 +73,15 @@ void tar_close(inode_t *ino);
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
+/* Strip a leading "./" that BSD/GNU tar emits when archiving with "." */
+static const char *tar_path(tar_entry_t *entry)
+{
+    const char *path = entry->name;
+    return path[0] == '.' && path[1] == '/' ? path + 2 : path;
+}
+
 static char *tar_strrchr(const char *str)
 {
-    /* Strip a leading "./" that BSD/GNU tar emits when archiving with "." */
-    if (str[0] == '.' && str[1] == '/')
-        str += 2;
-
     int lg = strlen(str) - 1;
     if (lg >= 0 && str[lg] == '/')
         --lg;
@@ -95,7 +98,7 @@ static void tar_start_iterate(inode_t *dir, tar_iterator_t *ctx)
     tar_info_t *info = dir->drv_data;
     if (dir->no >= 2) {
         tar_entry_t *entry = ADDR_OFF(info->base, (dir->no - 2) * TAR_BLOCK_SIZE);
-        strncpy(ctx->prefix, entry->name, 100);
+        strncpy(ctx->prefix, tar_path(entry), 100);
         ctx->len = strlen(ctx->prefix);
     } else
         memset(ctx, 0, sizeof(tar_iterator_t));
@@ -107,6 +110,7 @@ static tar_entry_t *tar_do_iterate(inode_t *dir, char *name, tar_iterator_t *ctx
     tar_entry_t *entry;
     tar_info_t *info = dir->drv_data;
     char *pfx = NULL;
+    const char *path = NULL;
     for (;;) {
         if (ctx->idx * TAR_BLOCK_SIZE > info->length)
             return NULL;
@@ -120,11 +124,14 @@ static tar_entry_t *tar_do_iterate(inode_t *dir, char *name, tar_iterator_t *ctx
             return NULL; // TODO -- EIO
         ctx->idx += ALIGN_UP(length + TAR_BLOCK_SIZE, TAR_BLOCK_SIZE) / TAR_BLOCK_SIZE;
 
-        pfx = tar_strrchr(entry->name);
+        path = tar_path(entry);
+        if (path[0] == '\0')
+            continue; // The root itself "./"
+        pfx = tar_strrchr(path);
 
         /* Skip macOS AppleDouble resource-fork entries ("._filename").
          * These are metadata-only files with no useful content for the kernel. */
-        const char *bname = (pfx != NULL) ? pfx : entry->name;
+        const char *bname = (pfx != NULL) ? pfx : path;
         if (bname[0] == '.' && bname[1] == '_')
             continue;
 
@@ -132,15 +139,15 @@ static tar_entry_t *tar_do_iterate(inode_t *dir, char *name, tar_iterator_t *ctx
             break;
         if (pfx == NULL || ctx->prefix[0] == '\0')
             continue;
-        int slg = pfx - entry->name;
+        int slg = pfx - path;
         if (slg != ctx->len)
             continue;
-        int c = memcmp(ctx->prefix, entry->name, ctx->len);
+        int c = memcmp(ctx->prefix, path, ctx->len);
         if (c == 0)
             break;
     }
     if (pfx == NULL)
-        strncpy(name, entry->name, 255);
+        strncpy(name, path, 255);
     else
         strncpy(name, pfx, 255);
     char *n = strrchr(name, '/');

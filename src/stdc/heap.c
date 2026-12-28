@@ -241,6 +241,16 @@ void setup_allocator(void *base, size_t len)
     __room_arena = 1;
 }
 
+/* Bytes currently allocated, on all arenas */
+size_t heap_used()
+{
+    size_t used = 0;
+    heap_arena_t *arena;
+    for ll_each(&__arenas, arena, heap_arena_t, node_)
+        used += arena->flags_ & HEAP_MAPPED ? arena->length_ : arena->used_;
+    return used;
+}
+
 void sweep_allocator()
 {
     heap_arena_t *arena = ll_first(&__arenas, heap_arena_t, node_);

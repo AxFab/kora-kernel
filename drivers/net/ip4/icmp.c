@@ -100,6 +100,7 @@ int icmp_receive(skb_t *skb, unsigned length)
         ip4_route_t route;
         memcpy(route.ip, &skb->addr[skb->addrlen - IP4_ALEN], IP4_ALEN);
         route.net = skb->ifnet;
+        route.ttl = ip4_readinfo(skb->ifnet)->ttl;
         if (route.net->protocol == NET_AF_ETH)
             memcpy(route.addr, skb->addr, ETH_ALEN);
         else if (route.net->protocol == NET_AF_LO)

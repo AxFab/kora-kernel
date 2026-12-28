@@ -70,6 +70,8 @@ enum klog {
 /* Memory allocation */
 void *kalloc(size_t len);
 void kfree(void *ptr);
+/* Bytes currently allocated on the heap */
+size_t heap_used();
 #ifndef KORA_KRN
 # define kalloc(n) kalloc_(n,#n " at " __AT__)
 void *kalloc_(size_t len, const char *);

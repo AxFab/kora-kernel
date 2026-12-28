@@ -94,6 +94,7 @@ int teardown()
 	ext2_teardown();
 #endif
 	vfs_sweep(ctx.fsa);
+	tar_images_sweep();
 	// usr_sweep();
 
 	return alloc_check();

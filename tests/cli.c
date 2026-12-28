@@ -449,8 +449,11 @@ int do_include(const char *str, void *ctx)
     memcpy(path, str, i);
     path[i] = '\0';
     FILE *fp = fopen(path, "r");
-    if (fp == NULL)
-        return cli_error("Unable to open file %s [%d - %s]\n", path, errno, strerror(errno));
+    if (fp == NULL) {
+        cli_error("Unable to open file %s [%d - %s]\n", path, errno, strerror(errno));
+        free(path);
+        return -1;
+    }
     printf("\033[36mScript from %s\033[0m\n", path);
     free(path);
     int ret = cli_commands(fp, ctx, true);
@@ -713,6 +716,7 @@ void cli_store(char *name, void *obj, int type)
         abort();
     slot->obj = obj;
     slot->type = type;
+    free(hmp_get(&storage, name, strlen(name)));
     hmp_put(&storage, name, strlen(name), slot);
 }
 
@@ -784,7 +788,7 @@ static int cli_exec(void *ptr, char *path)
     return do_include(path, cfg->context);
 }
 
-int cli_main(int argc, char **argv, void *context, void(*initialize)(), void(*teardown)())
+int cli_main(int argc, char **argv, void *context, void(*initialize)(), int(*teardown)())
 {
     cli_cfg_t cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -800,9 +804,10 @@ int cli_main(int argc, char **argv, void *context, void(*initialize)(), void(*te
     if (n == 0 || cfg.is_interactive)
         cli_commands(stdin, cfg.context, false);
 
+    int ret = 0;
     if (teardown)
-        teardown();
+        ret = teardown();
 
     hmp_destroy(&storage);
-    return 0;
+    return ret;
 }

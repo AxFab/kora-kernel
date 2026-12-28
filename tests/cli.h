@@ -51,7 +51,7 @@ struct cli_cfg
 extern cli_cmd_t __commands[];
 
 int cli_commands(FILE *fp, void *ctx, bool reecho);
-int cli_main(int argc, char **argv, void *context, void(*initialize)(), void(*teardown)());
+int cli_main(int argc, char **argv, void *context, void(*initialize)(), int(*teardown)());
 
 size_t cli_read_size(char *str);
 

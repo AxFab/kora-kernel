@@ -122,7 +122,9 @@ directories inside the build tree (defaults to the source tree).
 
 ```bash
 make                   # Build the kernel (freestanding, requires cross-compiler)
-make check             # Build and run all hosted unit tests
+make check             # Build and run all hosted unit tests (scripts/check.sh)
+make check TESTS="fs_ext2 net_ip0"  # Only some scenarios
+scripts/test-user.sh   # Run programs on the kernel, under QEMU (needs Docker)
 make coverage          # Run tests and generate lcov coverage report
 
 make cli-vfs           # Build the VFS test harness
@@ -386,8 +388,16 @@ against minimal stubs (`tests/stub/`) that mock the MMU and IRQ.
 | `cli-tsk` | Tasks / scheduler | `tests/tsk_main.sh` |
 
 Test scripts begin with `#!/usr/bin/env cli_vfs` (or equivalent) and
-issue commands to the CLI interpreter.  `make check` runs them all via
-`make/check.mk`.
+issue commands to the CLI interpreter.  `make check` runs them all with
+`scripts/check.sh`, under valgrind when it is available.  A scenario fails on
+a command error, an invalid memory access or a leak.  It works on a copy of
+the scenarios in `build/check/`, which also holds the logs; the texts come
+from `resx/tests/`, and the tar and ISO images are generated.
+
+`scripts/test-user.sh` checks the kernel itself with the programs of
+`tests/user/`.  The `leak:` tests repeat an action and compare the free pages,
+heap, kernel mappings, inode references and tasks, read with
+`sys_ginfo(SNFO_RESOURCES)`.
 
 Coverage: `scripts/coverage.sh` uses `lcov` / `genhtml`.
 

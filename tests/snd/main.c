@@ -35,8 +35,9 @@ void initialize()
 {
 }
 
-void teardown()
+int teardown()
 {
+    return 0;
 }
 
 void do_restart(void *ctx, size_t *param)

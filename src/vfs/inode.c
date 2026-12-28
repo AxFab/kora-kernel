@@ -36,6 +36,7 @@ inode_t *vfs_inode(unsigned no, ftype_t type, device_t *device, const ino_ops_t 
     inode->dev = device;
     inode->ops = ops;
     inode->rcu = 1;
+    atomic_inc(&__vfs_share->inode_refs);
     kprintf(KL_FSA, "Alloc new inode `%s`\n", vfs_inokey(inode, tmp));
     vfs_createfile(inode);
     atomic_inc(&device->rcu);
@@ -52,6 +53,7 @@ inode_t *vfs_open_inode(inode_t *ino)
     char tmp[16];
     assert(ino);
     atomic_inc(&ino->rcu);
+    atomic_inc(&__vfs_share->inode_refs);
     // if (ino->type == FL_BLK || ino->type == FL_CHR || ino->dev->no == 1)
     kprintf(KL_FSA, "Open inode `%s` (%d)\n", vfs_inokey(ino, tmp), ino->rcu);
     return ino;
@@ -69,6 +71,7 @@ void vfs_close_inode(inode_t *ino)
     splock_lock(&device->lock);
     // if (ino->type == FL_BLK || ino->type == FL_CHR || ino->dev->no == 1)
     kprintf(KL_FSA, "Close inode `%s` (%d)\n", vfs_inokey(ino, tmp), ino->rcu - 1);
+    atomic_dec(&__vfs_share->inode_refs);
     if (atomic_xadd(&ino->rcu, -1) != 1) {
         splock_unlock(&device->lock);
         return;

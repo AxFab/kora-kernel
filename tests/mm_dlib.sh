@@ -14,7 +14,7 @@ ERROR ENOMEM
 TOUCH @a1 w
 ERROR ON
 
-KSYM ata_ino_ops @a2
+KSYM drives @a2
 TOUCH @a2 r
 SHOW
 TOUCH @a2 w

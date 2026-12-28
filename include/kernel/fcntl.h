@@ -17,8 +17,8 @@
  *
  *   - - - - - - - - - - - - - - -
  */
-#ifndef _FCNTL_H
-#define _FCNTL_H 1
+#ifndef __KERNEL_FCNTL_H
+#define __KERNEL_FCNTL_H 1
 
 
 #if !defined KORA_KRN && !defined KORA_KMOD
@@ -31,4 +31,4 @@
 
 #endif
 
-#endif /* _FCNTL_H */
+#endif /* __KERNEL_FCNTL_H */

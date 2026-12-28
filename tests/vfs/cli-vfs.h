@@ -34,6 +34,8 @@ typedef struct file
 } file_t;
 
 
+void tar_images_sweep();
+
 int do_dump(vfs_ctx_t *ctx, size_t *param);
 int do_umask(vfs_ctx_t *ctx, size_t *param);
 int do_ls(vfs_ctx_t *ctx, size_t *param);

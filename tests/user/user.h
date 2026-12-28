@@ -26,7 +26,12 @@ enum {
     SYS_EXIT = 0,
     SYS_SLEEP = 1,
     SYS_SPAWN = 5,
+    SYS_MMAP = 7,
+    SYS_MUNMAP = 8,
+    SYS_GINFO = 10,
+    SYS_OPEN = 12,
     SYS_CLOSE = 14,
+    SYS_OPENDIR = 15,
     SYS_READ = 18,
     SYS_WRITE = 19,
     SYS_PIPE = 22,
@@ -36,6 +41,18 @@ enum {
 typedef long long xtime_t;
 
 #define MSEC 1000
+
+/* Same as on include/kernel/syscalls.h */
+#define SNFO_RESOURCES 5
+struct resources {
+    unsigned pages_total;
+    unsigned pages_free;
+    unsigned heap_used;
+    unsigned kernel_maps;
+    unsigned inode_refs;
+    unsigned tasks;
+    unsigned zombies;
+};
 
 static inline long syscall(int no, long a1, long a2, long a3, long a4, long a5)
 {
@@ -83,6 +100,32 @@ static inline int pipe(int *fds)
 static inline int close(int fd)
 {
     return syscall(SYS_CLOSE, fd, 0, 0, 0, 0);
+}
+
+static inline int open(const char *path, int flags)
+{
+    return syscall(SYS_OPEN, (long)path, flags, 0, 0, 0);
+}
+
+static inline int opendir(const char *path)
+{
+    return syscall(SYS_OPENDIR, (long)path, 0, 0, 0, 0);
+}
+
+/* Private memory, which can be read and written */
+static inline void *mmap(int len)
+{
+    return (void *)syscall(SYS_MMAP, 0, len, 0x10 | 4 | 2, -1, 0);
+}
+
+static inline int munmap(void *ptr, int len)
+{
+    return syscall(SYS_MUNMAP, (long)ptr, len, 0, 0, 0);
+}
+
+static inline int resources(struct resources *res)
+{
+    return syscall(SYS_GINFO, SNFO_RESOURCES, (long)res, sizeof(*res), 0, 0);
 }
 
 static inline xtime_t now()

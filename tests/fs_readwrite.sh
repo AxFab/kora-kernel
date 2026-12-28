@@ -12,7 +12,7 @@ CRC32 Foo/Bar 3c8fb882
 UNLINK Foo/Bar
 
 IMG_OPEN lorem_md.txt lorem_md
-DD /dev/lorem_md Foo/Gap 32
+DD /dev/lorem_md Foo/Gap 4K
 CRC32 Foo/Gap b69a152f
 UNLINK Foo/Gap
 

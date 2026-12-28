@@ -46,12 +46,24 @@ struct filemeta {
     uint64_t btime;
 };
 
+/* What the kernel is using, to look for leaks */
+struct resources {
+    unsigned pages_total; // Physical memory, in pages
+    unsigned pages_free;
+    unsigned heap_used;   // Bytes allocated on the kernel heap
+    unsigned kernel_maps; // Virtual memory mapped by the kernel, in pages
+    unsigned inode_refs;  // References held on inodes
+    unsigned tasks;       // Including the ended ones
+    unsigned zombies;     // Ended, but not released
+};
+
 enum sys_vars {
     SNFO_NONE = 0,
     SNFO_ARCH,
     SNFO_SNAME,
     SNFO_OSNAME,
     SNFO_PWD,
+    SNFO_RESOURCES, // Binary data, see `struct resources`
     // SNFO_ARCH
     // SNFO_GITH
     // SNFO_SNAME

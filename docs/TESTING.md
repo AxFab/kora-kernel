@@ -7,6 +7,16 @@ Because the kernel is build as loosely couple module, building one module with s
 
 Here is a list of all ways I used to run and test some part of the kernel.
 
+## Everything at once
+
+```
+make check                      # All scenarios of tests/*.sh, on the host
+make check TESTS="fs_ext2"      # Only one
+scripts/test-user.sh            # Programs of tests/user, on the kernel with QEMU
+```
+
+`make check` uses valgrind when it's available, so any memory leak is an error. The logs are on `build/check/`.
+
 ## Run the kernel image
 
 Running the full kernel is of course the easiest method, but It required often several external programs and to build the entire system image.

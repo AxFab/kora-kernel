@@ -170,6 +170,173 @@ static void test_fault(const char *name, const char *title)
 }
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
+/* Look for leaks: do the same thing many times, and compare what the kernel is
+ * using before and after. */
+
+#define LOOPS 20
+
+static int put_text(char *line, int len, const char *text)
+{
+    while (*text)
+        line[len++] = *text++;
+    return len;
+}
+
+static int put_number(char *line, int len, int value)
+{
+    char digits[12];
+    int count = 0;
+    unsigned left = value < 0 ? -value : value;
+    line[len++] = value < 0 ? '-' : '+';
+    do {
+        digits[count++] = '0' + left % 10;
+        left /= 10;
+    } while (left != 0);
+    while (count > 0)
+        line[len++] = digits[--count];
+    return len;
+}
+
+/* Print what is still used for each loop, returns zero without any leak.
+ * The numbers are rounded up, to see a leak which is not on every loop. */
+static int print_leak(const char *name, struct resources *a, struct resources *b, int max_pages)
+{
+    const struct {
+        const char *name;
+        int value;
+    } diffs[] = {
+        { " pages", (int)(a->pages_free - b->pages_free) },
+        { " heap bytes", (int)(b->heap_used - a->heap_used) },
+        { " kernel mapped pages", (int)(b->kernel_maps - a->kernel_maps) },
+        { " inode refs", (int)(b->inode_refs - a->inode_refs) },
+        { " tasks", (int)(b->tasks - a->tasks) },
+        { " zombies", (int)(b->zombies - a->zombies) },
+    };
+
+    char line[200];
+    int leaks = 0;
+    int len = put_text(line, 0, "[LEAK] ");
+    len = put_text(line, len, name);
+    len = put_text(line, len, ":");
+    for (int i = 0; i < 6; ++i) {
+        /* Something released is not a leak */
+        if (diffs[i].value <= 0)
+            continue;
+        len = put_text(line, len, leaks++ ? ", " : " ");
+        len = put_number(line, len, (diffs[i].value + LOOPS - 1) / LOOPS);
+        len = put_text(line, len, diffs[i].name);
+    }
+    if (leaks == 0)
+        return 0;
+    len = put_text(line, len, " each time");
+    if (max_pages > 0)
+        len = put_text(line, len, " (known)");
+    write(1, line, len);
+    return diffs[0].value > max_pages * LOOPS ? 2 : 1;
+}
+
+/* A known leak is not a failure, unless it takes more than `max_pages` */
+static void test_leak(const char *name, int (*action)(), int max_pages)
+{
+    struct resources before, after;
+    /* What is kept once for all (caches, page tables, heap) is not a leak */
+    int success = 1;
+    for (int i = 0; i < 3; ++i)
+        success = success && action() == 0;
+    sleep_us(50 * MSEC);
+    success = success && resources(&before) == 0;
+    for (int i = 0; i < LOOPS && success; ++i)
+        success = action() == 0;
+    sleep_us(50 * MSEC);
+    success = success && resources(&after) == 0;
+    if (success) {
+        int leak = print_leak(name, &before, &after, max_pages);
+        success = leak == 0 || (leak == 1 && max_pages > 0);
+    }
+
+    char title[80];
+    int len = put_text(title, 0, "leak: ");
+    len = put_text(title, len, name);
+    title[len] = '\0';
+    report(title, success);
+}
+
+static int leak_pipe()
+{
+    int fds[2];
+    char ch = 'a';
+    int success = pipe(fds) == 0;
+    success = success && write(fds[1], &ch, 1) == 1 && read(fds[0], &ch, 1) == 1;
+    close_pipe(fds);
+    return success ? 0 : -1;
+}
+
+static int leak_memory()
+{
+    volatile char *ptr = mmap(8 * 4096);
+    if ((long)ptr == -1)
+        return -1;
+    for (int i = 0; i < 8; ++i)
+        ptr[i * 4096] = i;
+    return munmap((void *)ptr, 8 * 4096);
+}
+
+static int leak_open()
+{
+    int fd = open(child_path, 0);
+    return fd < 0 ? -1 : close(fd);
+}
+
+static int leak_open_missing()
+{
+    return open("/mnt/not/here", 0) < 0 ? 0 : -1;
+}
+
+static int leak_sleep()
+{
+    sleep_us(MSEC);
+    return 0;
+}
+
+static int leak_spawn()
+{
+    int fds[2];
+    int success = start_child(0, fds, "hello", 0) > 0 && answer(fds);
+    close_pipe(fds);
+    return success ? 0 : -1;
+}
+
+static int leak_spawn_missing()
+{
+    int streams[] = { 0, 1, 1 };
+    const char *args[] = { 0 };
+    return spawn("/mnt/not/here", args, streams) <= 0 ? 0 : -1;
+}
+
+static int leak_spawn_fault()
+{
+    int fds[2];
+    char ch = 0;
+    int success = start_child(0, fds, "fault", "null") > 0;
+    success = success && read_all(fds[0], &ch, 1) == 0 && ch == 'r';
+    close_pipe(fds);
+    return success ? 0 : -1;
+}
+
+static void test_leaks()
+{
+    test_leak("sleep", leak_sleep, 0);
+    test_leak("open a pipe", leak_pipe, 0);
+    test_leak("map memory", leak_memory, 0);
+    test_leak("open a file", leak_open, 0);
+    test_leak("open a missing file", leak_open_missing, 0);
+    /* TODO -- Ended processes are not released yet. Once done, use zero here */
+    test_leak("run a process", leak_spawn, 10);
+    test_leak("run a missing program", leak_spawn_missing, 5);
+    test_leak("run a process which crashes", leak_spawn_fault, 10);
+}
+
+// -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
 
 int main(int argc, char **argv)
 {
@@ -196,6 +363,7 @@ int main(int argc, char **argv)
     test_fault("kernel-write", "fault: write on the memory of the kernel");
     test_fault("divide", "fault: divide by zero");
     test_fault("privilege", "fault: use a privileged instruction");
+    test_leaks();
 
     print(failures == 0 ? "[DONE] success" : "[DONE] failure");
     return failures;

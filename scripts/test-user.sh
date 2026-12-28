@@ -18,6 +18,9 @@
 #   -v          Show all the log of the kernel
 #   -t SECONDS  Stop QEMU after this delay (default: 60)
 #
+# The leak tests print a line '[LEAK]' with what the kernel didn't release. The
+# ones '(known)' are not failures, unless those are growing.
+#
 # The result is 0 when all the tests succeed. The log is on build/user/serial.log
 # ------------------------------------------------------------------------------
 set -euo pipefail
@@ -93,7 +96,7 @@ sleep 0.5
 if $VERBOSE; then
     cat "$LOG"
 fi
-grep -a -o '\[ OK \].*\|\[FAIL\].*\|Assertion failed.*' "$LOG" || true
+grep -a -o '\[ OK \].*\|\[FAIL\].*\|\[LEAK\].*\|Assertion failed.*' "$LOG" || true
 
 if grep -aq '\[DONE\] success' "$LOG"; then
     echo "==> Success"

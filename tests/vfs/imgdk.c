@@ -255,6 +255,7 @@ int imgdk_open(const char *path, const char *name)
 void imgdk_close(inode_t* ino)
 {
     close(ino->no);
+    free(ino->drv_data); // VHD info, if any
 }
 
 int imgdk_ioctl(inode_t *ino, int cmd, void **params)

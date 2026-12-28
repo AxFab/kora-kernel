@@ -155,6 +155,7 @@ struct vfs_share
 
     splock_t fnode_lock;
     llhead_t fnode_llru;
+    atomic_int inode_refs; // Total of the inodes `rcu`
     fnode_t *root;
 };
 

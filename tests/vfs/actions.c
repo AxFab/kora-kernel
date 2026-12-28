@@ -779,6 +779,24 @@ int do_img_copy(vfs_ctx_t *ctx, size_t *param)
     return 0;
 }
 
+/* The driver doesn't own the memory of the archives, on the kernel this is a
+ * module given by the bootloader. So we have to release those once unmounted. */
+static struct tar_image
+{
+    void *buf;
+    struct tar_image *next;
+} *__tar_images = NULL;
+
+void tar_images_sweep()
+{
+    while (__tar_images != NULL) {
+        struct tar_image *img = __tar_images;
+        __tar_images = img->next;
+        kfree(img->buf);
+        free(img);
+    }
+}
+
 int do_tar_mount(vfs_ctx_t *ctx, size_t *param)
 {
     if (ctx->auto_scavenge)
@@ -797,6 +815,10 @@ int do_tar_mount(vfs_ctx_t *ctx, size_t *param)
     void *buf = kalloc(ALIGN_UP(len, PAGE_SIZE));
     fread(buf, len, 1, fp);
     fclose(fp);
+    struct tar_image *img = malloc(sizeof(struct tar_image));
+    img->buf = buf;
+    img->next = __tar_images;
+    __tar_images = img;
     inode_t *ino = tar_mount(buf, len, name);
     int ret = vfs_early_mount(ino, name);
     vfs_close_inode(ino);

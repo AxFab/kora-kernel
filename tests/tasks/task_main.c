@@ -27,6 +27,7 @@
 #include <kernel/stdc.h>
 #include <kernel/vfs.h>
 #include <kernel/memory.h>
+#include <kernel/dlib.h>
 #include <kernel/tasks.h>
 #include <setjmp.h>
 #include <kernel/signum.h>
@@ -63,11 +64,24 @@ int vfs_release_page(inode_t *ino, xoff_t off, size_t pg, bool dirty)
 }
 
 /* Create a memory space for a user application */
-vmsp_t *vmsp_create() { return NULL; }
+vmsp_t *vmsp_create()
+{
+    vmsp_t *vmsp = kalloc(sizeof(vmsp_t));
+    vmsp->usage = 1;
+    return vmsp;
+}
 /* Increment memory space RCU */
-vmsp_t *vmsp_open(vmsp_t *mspace) { return NULL; }
+vmsp_t *vmsp_open(vmsp_t *mspace)
+{
+    atomic_inc(&mspace->usage);
+    return mspace;
+}
 /* Decrement memory space RCU */
-void vmsp_close(vmsp_t *mspace) { }
+void vmsp_close(vmsp_t *mspace)
+{
+    if (atomic_xadd(&mspace->usage, -1) == 1)
+        kfree(mspace);
+}
 /* Copy all VMA and associated pages */
 vmsp_t *vmsp_clone(vmsp_t *model) { return NULL; }
 
@@ -82,6 +96,10 @@ void mmu_context(vmsp_t *mspace) {}
 
 int dlib_open(vmsp_t *mm, fs_anchor_t *fsanchor, user_t *user, const char *name)
 {
+    // There is no file to load, but `task_spawn` reads the entry point
+    static dlib_t exec;
+    static dlproc_t proc = { .exec = &exec };
+    mm->proc = &proc;
     return 0;
 }
 
@@ -372,9 +390,9 @@ int do_kill(void *ctx, size_t *params)
 
 void __dtor_advent(masterclock_t *clock, advent_t *advent)
 {
-    kfree(advent);
     cli_remove((char *)advent->object, ST_ADVENT);
     free(advent->object);
+    kfree(advent);
 }
 
 int do_wait(void *ctx, size_t *params)
@@ -399,6 +417,7 @@ int do_awake(void *ctx, size_t *params)
     if (advent == NULL)
         return cli_error("Unable to find the element");
     advent_resume_task(_.mclock, advent);
+    advent->dtor(_.mclock, advent);
     return 0;
 }
 
@@ -421,8 +440,11 @@ int do_quit(void *ctx, size_t *param)
     return alloc_check();
 }
 
-void teardown()
+int teardown()
 {
+    // TODO -- Ended tasks are not released yet, this can't be an error
+    alloc_check();
+    return 0;
 }
 
 

@@ -187,12 +187,16 @@ size_t mmu_resolve(size_t vaddr, size_t phys, int flags)
     vmsp_t *vmsp = memory_space_at(vaddr);
     assert(vaddr >= vmsp->lower_bound && vaddr < vmsp->upper_bound);
     assert(vmsp == __mmu.kspace || vmsp == __mmu.uspace);
-    if (phys == 0)
+    int pages = 0;
+    if (phys == 0) {
+        pages++;
         phys = page_new();
+    }
 
     mmu_dir_t *dir = (void *)vmsp->directory;
     size_t idx = (vaddr - vmsp->lower_bound) / PAGE_SIZE;
-    return __mmu_set(dir, idx, phys, flags);
+    __mmu_set(dir, idx, phys, flags);
+    return pages; // Same as the kernel, the count of pages allocated
 }
 
 
@@ -544,6 +548,7 @@ int do_start(void *ctx, size_t *params)
     dlib_add_symbol(proc, lib, "__divdi3", (no++ * 0x40));
     dlib_add_symbol(proc, lib, "itimer_create", (no++ * 0x40));
     dlib_add_symbol(proc, lib, "vfs_write", (no++ * 0x40));
+    dlib_add_symbol(proc, lib, "pci_search", (no++ * 0x40));
     return 0;
 }
 
@@ -843,8 +848,9 @@ void initialize()
     // memory_initialize();
 }
 
-void teardown()
+int teardown()
 {
+    return 0; // Checks are done by QUIT
 }
 
 

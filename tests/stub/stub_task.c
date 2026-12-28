@@ -59,5 +59,6 @@ int task_start(const char* name, void *func, void* arg)
     data->func = func;
     data->arg = arg;
     thrd_create(&thrd, _task_impl_start, data);
+    thrd_detach(thrd); // Nobody will join it
     return 0;
 }

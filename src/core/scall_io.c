@@ -40,6 +40,7 @@ long sys_open(const char *path, int flags, int mode)
     if (ino == NULL)
         return -1;
     file_t *file = file_from_inode(ino, flags);
+    vfs_close_inode(ino); // The file has its own reference
     int fd = resx_put(__current->fset, RESX_FILE, file, (void *)file_close);
     return fd;
 }

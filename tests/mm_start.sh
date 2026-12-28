@@ -8,7 +8,6 @@ INCLUDE mm_anon.sh
 INCLUDE mm_heap.sh
 INCLUDE mm_file.sh
 INCLUDE mm_filecpy.sh
-INCLUDE mm_dlib.sh
 
 
 # ----------------------------------------------------------------------------
@@ -17,7 +16,7 @@ INCLUDE mm_dlib.sh
 # Bad page-faults
 # Library resolve / Fixed & Hint address / Copy-on-write
 
-ERROR OFF
+# Check everything have been released
 QUIT
 EXIT
 

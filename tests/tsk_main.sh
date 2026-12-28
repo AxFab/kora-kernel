@@ -1,3 +1,5 @@
+
+ERROR ON
 # ----------------------------------------------------------------------------
 # Create and execute tasks
 START kloader.1
@@ -21,6 +23,15 @@ TICK 0 4
 WAIT @w4
 SHOW 0
 
+
+# Wake up everybody
+AWAKE @w1
+AWAKE @w3
+AWAKE @w4
+AWAKE @w5
+SHOW 0
+TICK 1
+SHOW 0
 
 # ----------------------------------------------------------------------------
 # Tasks on pause

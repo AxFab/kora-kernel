@@ -36,6 +36,23 @@ static int copystr(bool access, const char *value, char *buf, size_t len)
     return 0;
 }
 
+static int copyresources(char *buf, size_t len)
+{
+    struct resources *res = (void *)buf;
+    if (len < sizeof(struct resources)) {
+        errno = EINVAL;
+        return -1;
+    }
+    res->pages_total = __mmu.pages_amount;
+    res->pages_free = __mmu.free_pages;
+    res->heap_used = heap_used();
+    res->kernel_maps = __mmu.kspace->v_size;
+    res->inode_refs = __vfs_share->inode_refs;
+    res->tasks = __scheduler.task_tree.count_;
+    res->zombies = __scheduler.sch_zombie.count_;
+    return 0;
+}
+
 long sys_ginfo(unsigned info, char *buf, size_t len)
 {
     if (vmsp_check(__current->vmsp, buf, len, VM_WR) != 0)
@@ -57,6 +74,8 @@ long sys_ginfo(unsigned info, char *buf, size_t len)
     // case SNFO_USER:
     case SNFO_PWD:
         return vfs_readpath(__current->fsa, ".", __current->user, buf, len, false);
+    case SNFO_RESOURCES:
+        return copyresources(buf, len);
     // case SNFO_USERNAME:
         // case SNFO_USERMAIL:
         // case SNFO_HOSTNAME:

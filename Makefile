@@ -39,6 +39,10 @@ include $(topdir)/make/drivers.mk
 CFLAGS ?= -Wall -Wextra -Wno-unused-parameter -ggdb -Wno-address-of-packed-member
 CFLAGS_inc  = -I$(topdir)/include
 CFLAGS_inc += -I$(topdir)/arch/$(target_arch)/include
+# macOS has no <threads.h>
+ifneq ($(findstring darwin,$(target_os)),)
+ADD_C11 ?= y
+endif
 ifeq ($(ADD_C11),y)
 CFLAGS_inc += -I$(topdir)/tests/c11
 endif
@@ -118,24 +122,19 @@ include $(foreach dir,$(DRV),$(topdir)/drivers/$(dir)/Makefile)
 
 # -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-
 # Build tests
-CHECKS += ckvfs ckmem cktask cknet
-
-lck:
-	$(S) echo $(patsubst %,val_%,$(CHECKS))
-
 include $(topdir)/make/check.mk
 
+# Run the scenarios tests/*.sh with the cli-* programs, under valgrind when it's
+# available. Use `make check TESTS="fs_ext2 net_ip0"` to run only some of those.
+CLIS = cli-mem cli-net cli-tsk cli-vfs
 
-SRC_STDC += $(wildcard $(srcdir)/_$(target_os)/*.c)
-SRC_STDC += $(srcdir)/stdc/bbtree.c
-SRC_STDC += $(srcdir)/stdc/debug.c
-SRC_STDC += $(srcdir)/stdc/hmap.c
-SRC_STDC += $(srcdir)/stdc/sem.c
+check: check-cli
 
-SRC_ckvfs = $(SRC_STDC) $(srcdir)/tests/ckvfs.c
-SRC_ckvfs += $(wildcard $(srcdir)/vfs/*.c)
-# $(eval $(call link_bin,ckvfs,SRC_ckvfs,CFLAGS))
+check-cli: $(patsubst %,$(bindir)/%,$(CLIS))
+	$(V) $(topdir)/scripts/check.sh -b $(bindir) -o $(gendir)/build/check \
+		-m $(CHECK_MODE) $(TESTS)
 
+.PHONY: check-cli
 
 
 # -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-
