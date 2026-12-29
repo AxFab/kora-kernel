@@ -63,16 +63,22 @@ typedef int (*net_recv_t)(skb_t *);
 #define NET_MAX_HWADRLEN 16
 #define NET_MAX_LOG 64
 #define NET_MAX_RESPONSE 128
+#define NET_MAX_HEADER 16 // Of the device, not counted on the MTU
+#define NET_MAX_QUEUE 256 // Packets waiting for the deamon
+#define NET_MAX_SOCK_QUEUE 64 // Packets waiting on a socket
+#define NET_TICK 500000 // Between two calls to nproto_t::tick, in µs
 
 // Network stack
 struct netstack {
     int running;
+    bool ticks; // Some protocols have delays to look at
     char *hostname;
     char *domain;
     llhead_t list; // of ifnets
     splock_t lock;
 
     sem_t rx_sem;
+    sem_t end_sem; // The deamon has stopped
     llhead_t rx_list;
     splock_t rx_lock;
 
@@ -152,6 +158,7 @@ struct nproto {
     char *(*paddr)(const uint8_t*, char *, int);
     int (*clear)(netstack_t *, ifnet_t *);
     int (*teardown)(netstack_t *);
+    void (*tick)(netstack_t *); // Called by the deamon, for the delays
     void* data;
 };
 
@@ -165,6 +172,7 @@ struct socket {
     mtx_t lock;
     splock_t rlock;
     sem_t rsem;
+    atomic_int refs;
     int flags;
     llhead_t lskb;
 };
@@ -183,17 +191,16 @@ struct netmsg {
     iovec_t iov[0];
 };
 
-// Generic network query holder
+// Generic network query holder. It's protected by a mutex of the protocol, and
+// the deamon only uses those still on the list of the protocol.
 struct net_qry
 {
-    cnd_t cnd;
-    mtx_t mtx;
     bool received;
     bool success;
     xtime_t start;
     xtime_t elapsed;
     llnode_t lnode;
-    bbnode_t bnode;
+    uint32_t key;
     size_t len;
     uint8_t res[NET_MAX_RESPONSE];
 };
@@ -212,6 +219,8 @@ enum {
     NET_ADDR_CONNECTED = (1 << 17),
     // Tell the socket expect incomming connection
     NET_SOCK_LISTING = (1 << 18),
+    // Tell the socket is closed, nothing will come anymore
+    NET_SOCK_CLOSED = (1 << 19),
 };
 
 // List of defined device event
@@ -221,7 +230,17 @@ enum {
     NET_EV_MAX,
 };
 
-#define net_log(s,m)  strncat((s)->log,(m),NET_MAX_LOG - strlen((s)->log))
+#define net_log(s,m)  strncat((s)->log,(m),NET_MAX_LOG - 1 - strlen((s)->log))
+
+/* Time limit for `cnd_timedwait`: the kernel wants a delay, others want a date */
+static inline struct timespec net_timeout(xtime_t delay)
+{
+#if !defined KORA_KRN && !defined KORA_KMOD && !defined WIN32
+    delay += xtime_read(XTIME_CLOCK);
+#endif
+    struct timespec xt = { .tv_sec = delay / 1000000LL, .tv_nsec = (delay % 1000000LL) * 1000 };
+    return xt;
+}
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
 // Network stack, devices & protocols
@@ -279,6 +298,9 @@ void *net_skb_reserve(skb_t *skb, unsigned len);
 socket_t* net_socket(netstack_t* stack, int protocol, int method);
 /* Close a socket endpoint */
 int net_socket_close(socket_t* sock);
+/* Keep a socket while it's used, or stop using it. The last one frees it */
+socket_t* net_socket_open(socket_t* sock);
+void net_socket_release(socket_t* sock);
 /* Bind a name to a socket - set its local address */
 int net_socket_bind(socket_t* sock, uint8_t* addr, size_t len);
 /* Connect a socket with a single address - set its remote address */
@@ -295,7 +317,7 @@ long net_socket_read(socket_t* sock, char* buf, size_t len, int flags);
 socket_t* net_socket_accept(socket_t* sock, xtime_t timeout);
 /* Wait for an incoming packet on this socket */
 skb_t* net_socket_pull(socket_t* sock, uint8_t* addr, int length, xtime_t timeout);
-/* Signal an incoming packet on this socket */
+/* Signal an incoming packet on this socket, returns -1 if it can't be taken */
 int net_socket_push(socket_t* sock, skb_t* skb);
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=

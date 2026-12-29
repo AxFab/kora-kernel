@@ -57,12 +57,18 @@ SEND @sk1 @bs
 RECV @skb @bb
 EXPECT EQ @bb @bs
 
-# TODO -- A second message of a known client goes to the listening socket @sks,
-# not to the client one @sk0: see `ip4_lookfor_socket`.
-# TEXT @ba "Nice to meet you!\n"
-# SEND @ska @ba
-# RECV @sk0 @bs
-# EXPECT EQ @ba @bs
+# The other messages of a known client go to its own socket
+TEXT @ba "Nice to meet you!\n"
+SEND @ska @ba
+RECV @sk0 @bs
+EXPECT EQ @ba @bs
+ACCEPT @sks @sk2 50
+EXPECT NULL @sk2
+
+TEXT @bs "See you Bob\n"
+SEND @sk1 @bs
+RECV @skb @bb
+EXPECT EQ @bb @bs
 
 # Cleaning
 CLOSE @sk0

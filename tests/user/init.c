@@ -1750,8 +1750,9 @@ static int print_leak(const char *name, struct resources *a, struct resources *b
     len = put_text(line, len, name);
     len = put_text(line, len, ":");
     for (int i = 0; i < 6; ++i) {
-        /* Something released is not a leak */
-        if (diffs[i].value <= 0)
+        /* Something released is not a leak. The heap may give a few bytes more than
+         * asked: a real one would be there each time. */
+        if (diffs[i].value <= (i == 1 ? LOOPS - 1 : 0))
             continue;
         len = put_text(line, len, leaks++ ? ", " : " ");
         len = put_number(line, len, (diffs[i].value + LOOPS - 1) / LOOPS);
@@ -2064,6 +2065,7 @@ static volatile int meet_round;
 static volatile int meet_stop;
 static char *volatile remap_page;
 static volatile int remap_round;
+static volatile int remap_ready;
 static volatile int remap_errors;
 
 /* Wait for all the others, again and again, without any system call */
@@ -2109,6 +2111,7 @@ static int run_at_once(int count)
 static void remap_thread(long param)
 {
     (void)param;
+    remap_ready = 1;
     for (int i = 1; i <= REMAP_COUNT; ++i) {
         while (remap_round < i)
             __asm__ volatile("pause");
@@ -2132,11 +2135,15 @@ static void test_processors()
     /* Another processor must forget the page we have replaced */
     char *page = mmap(4096);
     remap_page = page;
+    remap_ready = 0;
     remap_round = 0;
     remap_errors = 0;
     meet_arrived = 0;
     long pid = thread(remap_thread, 0);
     int success = pid > 0;
+    /* Its stack is mapped when it starts, that must not take the place of our page */
+    while (success && !remap_ready)
+        sleep_us(MSEC);
     for (int i = 1; i <= REMAP_COUNT && success; ++i) {
         /* The previous page is used for something else */
         munmap(page, 4096);

@@ -26,7 +26,7 @@ skb_t *net_packet(ifnet_t *net)
 {
     if (net == NULL)
         return NULL;
-    int len = MAX(1500, net->mtu);
+    int len = net->mtu + NET_MAX_HEADER;
     skb_t *skb = kalloc(sizeof(skb_t) + len);
     skb->ifnet = net;
     skb->size = len;
@@ -38,6 +38,10 @@ void net_skb_recv(ifnet_t *net, uint8_t *buf, unsigned len)
 {
     assert(net != NULL && net->stack != NULL && buf != NULL);
     netstack_t *stack = net->stack;
+    if (stack->rx_list.count_ >= NET_MAX_QUEUE) {
+        net->rx_dropped++;
+        return;
+    }
     skb_t *skb = kalloc(sizeof(skb_t) + len);
     skb->size = len;
     skb->ifnet = net;
@@ -76,7 +80,7 @@ int net_skb_trash(skb_t *skb)
 {
     assert(skb && skb->ifnet);
     assert(skb->data == NULL);
-    kprintf(-1, "Error on packet %s \n", skb->log);
+    kprintf(KL_NET, "Error on packet %s \n", skb->log);
     skb->ifnet->tx_packets++;
     skb->ifnet->tx_dropped++;
     kfree(skb);
@@ -89,7 +93,7 @@ int net_skb_read(skb_t *skb, void *buf, unsigned len)
     assert(skb && skb->ifnet);
     if (skb->err)
         return -1;
-    if (skb->length < skb->pen + len) {
+    if (skb->pen > skb->length || skb->length - skb->pen < len) {
         skb->err |= NET_OVERFILL;
         return -1;
     }
@@ -105,7 +109,7 @@ int net_skb_write(skb_t *skb, const void *buf, unsigned len)
     assert(skb && skb->ifnet);
     if (skb->err)
         return -1;
-    if (skb->pen + len > skb->ifnet->mtu) {
+    if (skb->pen + len > skb->size) {
         skb->err |= NET_OVERFILL;
         return -1;
     }
@@ -118,7 +122,8 @@ int net_skb_write(skb_t *skb, const void *buf, unsigned len)
 }
 
 
-/* Get pointer on data from a packet and move cursor */
+/* Get pointer on data from a packet and move cursor. `size` is the length of a
+ * received packet, the protocols reduce both when there is some padding. */
 void *net_skb_reserve(skb_t *skb, unsigned len)
 {
     assert(skb && skb->ifnet);

@@ -32,12 +32,22 @@
 #define ETERNET_CLASS  0x020000
 
 #define NUM_RX_DESC 32
-#define NUM_TX_DESC 8
+#define NUM_TX_DESC 32
+#define E1000_MAX_LENGTH 2048 // Size of the buffers, see REG_RCTL
 
-#define _B(n)  (1<<(n))
+// Bits of the registers
+#define CTRL_LRST (1 << 3) // Link reset
+#define CTRL_ASDE (1 << 5) // Auto-speed detection
+#define CTRL_SLU (1 << 6) // Set link up
+#define CTRL_ILOS (1 << 7) // Invert loss-of-signal
+#define CTRL_RST (1 << 26) // Reset
+#define CTRL_VME (1 << 30) // VLAN
+#define CTRL_PHY_RST (1 << 31)
+#define STATUS_LU (1 << 1) // Link up
+#define RAH_AV (1 << 31) // Address valid
 
-
-
+#define DESC_DONE (1 << 0) // The device doesn't use this one anymore
+#define DESC_EOP (1 << 1) // End of packet
 
 PACK(struct rx_desc {
     volatile uint64_t addr;
@@ -61,447 +71,308 @@ PACK(struct tx_desc {
 typedef struct e1000_device {
     ifnet_t *dev;
     struct PCI_device *pci;
-    const char *name;
-    splock_t lock;
+    char *name;
+
+    // The interrupts give their causes to the task, which handles the packets
+    atomic_int causes;
+    atomic_int rx_wake;
+    atomic_int tx_wake;
 
     size_t rx_phys;
-    uint8_t rx_index;
+    unsigned rx_index; // The next one to be filled by the device
     uint8_t *rx_virt[NUM_RX_DESC];
     struct rx_desc *rx_base;
-    int rx_count;
 
+    mtx_t tx_lock;
     size_t tx_phys;
-    uint8_t tx_index;
+    unsigned tx_index; // The next one we can fill
     uint8_t *tx_virt[NUM_TX_DESC];
     struct tx_desc *tx_base;
-    int tx_count;
-
-    int mx_count;
-
 } e1000_device_t;
-
-void e1000_init_hw(e1000_device_t *ifnet);
-
-/* Allocate buffer for receive descriptors. */
-void e1000_rx_init(e1000_device_t *ifnet);
-
-/* Allocate buffer for transfert descriptors. */
-void e1000_tx_init(e1000_device_t *ifnet);
-
-
-void e1000_init(ifnet_t *ifnet)
-{
-    e1000_init_hw(ifnet->drv_data);
-}
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
-//void e1000_link(ifnet_t *net)
-//{
-//    e1000_device_t *ifnet = net->drv_data;
-//    e1000_init_hw(ifnet);
-//}
+/* Check we can fill a descriptor. One is always kept free, or a full ring would
+ * look like an empty one. As they are used in order, checking the last is enough. */
+static bool e1000_tx_ready(e1000_device_t *ifnet)
+{
+    struct tx_desc *last = &ifnet->tx_base[(ifnet->tx_index + 1) % NUM_TX_DESC];
+    return last->cmd == 0 || (last->status & DESC_DONE) != 0;
+}
 
 int e1000_send(ifnet_t *net, skb_t *skb)
 {
     e1000_device_t *ifnet = net->drv_data;
-    struct PCI_device *pci = ifnet->pci;
-    mtx_lock(&pci->mtx);
-    kprintf(KL_DBG, "REQUEST SEND NETWORK %s (%d)\n", skb->log, skb->length);
-    kdump2(skb->buf, skb->length);
-    ifnet->tx_index = PCI_rd32(pci, 0, REG_TDT);
-    // TODO -- Use semaphore to wait on available sending buffer (Wait IRQ Status 3(ICR_TXDW))
+    if (skb->length > E1000_MAX_LENGTH || (net->flags & NET_CONNECTED) == 0)
+        return -1;
 
+    mtx_lock(&ifnet->tx_lock);
+    xtime_t end = xtime_read(XTIME_CLOCK) + SEC_TO_USEC(1);
+    for (;;) {
+        int seq = ifnet->tx_wake;
+        if (e1000_tx_ready(ifnet))
+            break;
+        xtime_t left = end - xtime_read(XTIME_CLOCK);
+        if (left <= 0 || left > SEC_TO_USEC(1)) {
+            mtx_unlock(&ifnet->tx_lock);
+            return -1; // The device is stuck
+        }
+        futex_wait((int *)&ifnet->tx_wake, seq, left, 0);
+    }
+
+    struct tx_desc *desc = &ifnet->tx_base[ifnet->tx_index];
     memcpy(ifnet->tx_virt[ifnet->tx_index], skb->buf, skb->length);
-    ifnet->tx_base[ifnet->tx_index].length = skb->length;
-    ifnet->tx_base[ifnet->tx_index].cmd = CMD_EOP | CMD_IFCS | CMD_RS;
-    ifnet->tx_base[ifnet->tx_index].status = 0;
-    ifnet->tx_index = (ifnet->tx_index + 1) % ifnet->tx_count;
-    PCI_wr32(pci, 0, REG_TDT, ifnet->tx_index);
-    mtx_unlock(&pci->mtx);
+    desc->length = skb->length;
+    desc->status = 0;
+    desc->cmd = CMD_EOP | CMD_IFCS | CMD_RS;
+    ifnet->tx_index = (ifnet->tx_index + 1) % NUM_TX_DESC;
+    PCI_wr32(ifnet->pci, 0, REG_TDT, ifnet->tx_index);
+    mtx_unlock(&ifnet->tx_lock);
     return 0;
 }
 
-int e1000_recv(struct PCI_device *pci, e1000_device_t *ifnet)
+/* Push all received packets to the network stack */
+static void e1000_recv(e1000_device_t *ifnet)
 {
-    int count = 0;
-    int tail = PCI_rd32(pci, 0, REG_RDT);
-    if (ifnet->rx_index != tail) {
-        kprintf(-1, "[e1000] rx tail updated %d\n", tail);
-        ifnet->rx_index = tail;
-    }
-
     for (;;) {
-        int head = PCI_rd32(pci, 0, REG_RDH);
-        // if (ifnet->rx_index == head)
-        //     break;
+        struct rx_desc *desc = &ifnet->rx_base[ifnet->rx_index];
+        if ((desc->status & DESC_DONE) == 0)
+            break;
 
-        kprintf(-1, "[e1000] Recv [%d-%d/%d]\n", head, ifnet->rx_index, ifnet->rx_count);
-        if ((ifnet->rx_base[ifnet->rx_index].status & 1) == 0) {
-            // kprintf(-1, "[e1000] not ready - rx status:\n");
-            // for (int i = 0; i < ifnet->rx_count; i += 8)
-            //     kprintf(-1, "[e1000] %04x - %04x - %04x - %04x - %04x - %04x - %04x - %04x\n",
-            //         ifnet->rx_base[i + 0].status & 0xffff,
-            //         ifnet->rx_base[i + 1].status & 0xffff,
-            //         ifnet->rx_base[i + 2].status & 0xffff,
-            //         ifnet->rx_base[i + 3].status & 0xffff,
-            //         ifnet->rx_base[i + 4].status & 0xffff,
-            //         ifnet->rx_base[i + 5].status & 0xffff,
-            //         ifnet->rx_base[i + 6].status & 0xffff,
-            //         ifnet->rx_base[i + 7].status & 0xffff);
-            break; // Error / Not ready !?
-        }
-
-        if (ifnet->rx_base[ifnet->rx_index].errors & 0x97) {
-            ifnet->rx_index = (ifnet->rx_index + 1) % ifnet->rx_count;
-            kprintf(-1, "[e1000] Error bits are set on rx packet: %x\n", ifnet->rx_base[ifnet->rx_index].errors);
-        } else {
-            // Inject new packet on network stack rx queue
-            uint8_t *buffer = ifnet->rx_virt[ifnet->rx_index];
-            uint16_t length = ifnet->rx_base[ifnet->rx_index].length;
-            kprintf(KL_DBG, "RECEIVE NETWORK PACKET (%d bytes)\n", length);
-            net_skb_recv(ifnet->dev, buffer, length);
-        }
-
-        count++;
-        ifnet->rx_base[ifnet->rx_index].status = 0;
-
-        if (++ifnet->rx_index >= ifnet->rx_count)
-            ifnet->rx_count = 0;
-        PCI_wr32(pci, 0, REG_RDT, ifnet->rx_index);
-        PCI_rd32(pci, 0, REG_STATUS);
-    }
-    return count;
-}
-
-int e1000_recv_task(e1000_device_t *ifnet)
-{
-    struct PCI_device *pci = ifnet->pci;
-    xtime_t delay = 50000; // µs
-    sleep_timer(delay);
-    for (;;) {
-        mtx_lock(&pci->mtx);
-        e1000_recv(pci, ifnet);
-        mtx_unlock(&pci->mtx);
-        if (false)
-            scheduler_switch(TS_READY);
+        // Without EOP, that's a part of something too big for us
+        if ((desc->errors & 0x97) || (desc->status & DESC_EOP) == 0 || desc->length > E1000_MAX_LENGTH)
+            ifnet->dev->rx_dropped++;
         else
-            sleep_timer(delay);
+            net_skb_recv(ifnet->dev, ifnet->rx_virt[ifnet->rx_index], desc->length);
+
+        // Give it back to the device
+        desc->status = 0;
+        PCI_wr32(ifnet->pci, 0, REG_RDT, ifnet->rx_index);
+        ifnet->rx_index = (ifnet->rx_index + 1) % NUM_RX_DESC;
     }
 }
 
-int e1000_irq_handler(e1000_device_t *ifnet)
+/* Look if a cable is connected, and tell the network stack about it */
+static void e1000_check_link(e1000_device_t *ifnet)
 {
-    // kprintf(KL_DBG, "[e1000] IRQ %s\n", ifnet->name);
-    struct PCI_device *pci = ifnet->pci;
-    // mtx_lock(&pci->mtx);
-    uint32_t status = PCI_rd32(pci, 0, REG_ICR);
-    PCI_wr32(pci, 0, REG_ICR, 0);
+    static const char *speeds[] = { "10Mb/s", "100Mb/s", "1Gb/s", "1Gb/s" };
+    ifnet_t *net = ifnet->dev;
+    uint32_t status = PCI_rd32(ifnet->pci, 0, REG_STATUS);
+    bool up = (status & STATUS_LU) != 0;
+    if (up == ((net->flags & NET_CONNECTED) != 0))
+        return;
+    if (up)
+        net->flags |= NET_CONNECTED;
+    else
+        net->flags &= ~NET_CONNECTED;
+    kprintf(-1, "[e1000] %s, Link is %s, Speed: %s\n", ifnet->name, up ? "up" : "down", speeds[(status >> 6) & 3]);
+    net_event(net, up ? NET_EV_LINK : NET_EV_UNLINK, 0);
+}
 
-    kprintf(KL_DBG, "[e1000] IRQ %s - status %x\n", ifnet->name, status);
-    if (status == 0) {
-        // mtx_unlock(&pci->mtx);
+static void e1000_task(e1000_device_t *ifnet)
+{
+    e1000_check_link(ifnet);
+    for (;;) {
+        int seq = ifnet->rx_wake;
+        int causes = atomic_xchg(&ifnet->causes, 0);
+        if (causes & ICR_LSC)
+            e1000_check_link(ifnet);
+        if (causes & ICR_RXO)
+            ifnet->dev->rx_dropped++;
+        e1000_recv(ifnet);
+        futex_wait((int *)&ifnet->rx_wake, seq, -1, 0);
+    }
+}
+
+/* We can't handle the packets here, that requires to allocate and to lock */
+static int e1000_irq_handler(e1000_device_t *ifnet)
+{
+    // Reading the register acknowledges the interrupt
+    uint32_t causes = PCI_rd32(ifnet->pci, 0, REG_ICR);
+    if (causes == 0)
         return -1;
-    }
 
-    if (status & ICR_TXDW) {
-        kprintf(KL_DBG, "[e1000] %s - Packet transmited with success\n", ifnet->name);
+    if (causes & (ICR_TXDW | ICR_TXQE)) {
+        atomic_inc(&ifnet->tx_wake);
+        futex_wake((int *)&ifnet->tx_wake, 1, 0);
     }
-    if (status & ICR_LSC) {
-        // ifnet->dev.flags |= NET_CONNECTED;
-        int link_up = PCI_rd32(pci, 0, REG_STATUS) & (1 << 1);
-        kprintf(KL_DBG, "[e1000] %s - Link status change: %d!\n", ifnet->name, link_up);
+    if (causes & (ICR_LSC | ICR_RXO | ICR_RXT0 | ICR_RXDMT0)) {
+        int prev = ifnet->causes;
+        while (atomic_cmpxchg(&ifnet->causes, prev, prev | causes) != prev)
+            prev = ifnet->causes;
+        atomic_inc(&ifnet->rx_wake);
+        futex_wake((int *)&ifnet->rx_wake, 1, 0);
     }
-    if (status & ICR_RXDMT0) {
-        kprintf(KL_DBG, "[e1000] %s - Min thresohold RX hit \n", ifnet->name);
-        // Send ICMP command 3 !?
-    }
-    if (status & ICR_RXO)
-        kprintf(KL_DBG, "[e1000] %s - Receive buffers overrun\n", ifnet->name);
-
-    if (status & ICR_RXT0) {
-        e1000_recv(pci, ifnet);
-    }
-
-    // e1000_recv(pci, ifnet);
-    // mtx_unlock(&pci->mtx);
     return 0;
 }
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
-// static void e1000_irq_disable(e1000_device_t *ifnet)
-// {
-//     struct PCI_device *pci = ifnet->pci;
-//     PCI_wr32(pci, 0, REG_IMC, ~0);
-//     PCI_rd32(pci, 0, REG_STATUS); /* Flush */
-
-// }
-
-// static void e1000_irq_enable(e1000_device_t *ifnet)
-// {
-//     struct PCI_device *pci = ifnet->pci;
-//     PCI_wr32(pci, 0, REG_IMS, ~0);
-//     PCI_rd32(pci, 0, REG_STATUS); /* Flush */
-// }
+/* Read a word of the EEPROM, returns -1 without EEPROM */
+static int e1000_read_eeprom(struct PCI_device *pci, int address)
+{
+    PCI_wr32(pci, 0, REG_EERD, 1 | (address << 8));
+    for (int i = 0; i < 1000; ++i) {
+        uint32_t value = PCI_rd32(pci, 0, REG_EERD);
+        if (value & 0x10)
+            return value >> 16;
+    }
+    return -1;
+}
 
 static int e1000_read_mac(struct PCI_device *pci, uint8_t *mac)
 {
     int i;
-    bool has_eeprom = false;
-    // Detect eeprom
-    PCI_wr32(pci, 0, REG_EERD, 0x1);
-    for (i = 0; i < 1000; ++i) {
-        if (PCI_rd32(pci, 0, REG_EERD) & 0x10) {
-            has_eeprom = true;
+    for (i = 0; i < 3; ++i) {
+        int value = e1000_read_eeprom(pci, i);
+        if (value < 0)
             break;
-        }
+        mac[i * 2 + 0] = value & 0xFF;
+        mac[i * 2 + 1] = value >> 8;
     }
+    if (i == 3)
+        return 0;
 
-
-    if (has_eeprom) {
-        uint32_t tmp;
-        for (i = 0; i < 3; ++i) {
-            PCI_wr32(pci, 0, REG_EERD, 1 | (i << 8));
-            while (!((tmp = PCI_rd32(pci, 0, REG_EERD)) & 0x10));
-            mac[i * 2 + 0] = (tmp >> 16) & 0xFF;
-            mac[i * 2 + 1] = (tmp >> 24) & 0xFF;
-        }
-    } else {
-        if (*(uint32_t *)(pci->bar[0].mmio + 0x5400) == 0)
-            return -1;
-        for (i = 0; i < 6; ++i)
-            mac[i] = ((uint8_t *)pci->bar[0].mmio + 0x5400)[i];
-    }
+    // Without EEPROM, the device might know it already
+    uint32_t low = PCI_rd32(pci, 0, REG_RA);
+    uint32_t high = PCI_rd32(pci, 0, REG_RA + 4);
+    if (low == 0)
+        return -1;
+    memcpy(mac, &low, 4);
+    memcpy(&mac[4], &high, 2);
     return 0;
 }
 
-void e1000_init_hw(e1000_device_t *ifnet)
+/* Reset the device, it doesn't send any interrupt after this */
+static void e1000_reset(struct PCI_device *pci)
 {
-    int i;
-    struct PCI_device *pci = ifnet->pci;
-
-    //
-    // Start link
-    // Clear Multicast table ...
-    // Register Interrupt
-    // Enable Interrupt
-    // Rx Init
-    // Tx Init
-
-    irq_register(pci->irq, (irq_handler_t)e1000_irq_handler, ifnet);
-
-    e1000_rx_init(ifnet);
-    e1000_tx_init(ifnet);
-    ifnet->mx_count = ifnet->rx_count + ifnet->tx_count;
-
-    // Reset
-    PCI_wr32(pci, 0, REG_CTRL, (1 << 26));
-    sleep_timer(SEC_TO_USEC(2));
-
-    uint32_t status = PCI_rd32(pci, 0, REG_CTRL);
-    status |= (1 << 5);   /* set auto speed detection */
-    status |= (1 << 6);   /* set link up */
-    status &= ~(1 << 3);  /* unset link reset */
-    status &= ~(1 << 31); /* unset phy reset */
-    status &= ~(1 << 7);  /* unset invert loss-of-signal */
-    PCI_wr32(pci, 0, REG_CTRL, status);
-    sleep_timer(SEC_TO_USEC(2));
-
-    /* Disables flow control */
-    // PCI_wr32(pci, 0, REG_FEXTNVM, 0);
-    // PCI_wr32(pci, 0, REG_FCAH, 0);
-    // PCI_wr32(pci, 0, REG_FCT, 0);
-    // PCI_wr32(pci, 0, REG_FCTTV, 0);
-    PCI_wr32(pci, 0, REG_FEXTNVM, 0x002C8001);
-    PCI_wr32(pci, 0, REG_FCAH, 0x0100);
-    PCI_wr32(pci, 0, REG_FCT, 0x8808);
-    PCI_wr32(pci, 0, REG_FCTTV, 0xFFFF);
-
-    /* Unset flow control */
-    // status = PCI_rd32(pci, 0, REG_CTRL);
-    // status &= ~(1 << 30);
-    // PCI_wr32(pci, 0, REG_CTRL, status);
-
-    /* Wait */
-    sleep_timer(MSEC_TO_USEC(50)); // 1 sec
-
-    // kprintf(0, "Check E1000 IRQ = %d\n", PCI_cfg_rd16(pci, PCI_INTERRUPT_LINE) & 0xFF);
-
-
-
-    /* Clear Multicast Table Array (MTA). */
-    for (i = 0; i < 0x80; i++)
-        PCI_wr32(pci, 0, REG_MTA + i * 4, 0);
-    /* Initialize statistics registers. */
-    for (i = 0; i < 0x40; i++)
-        PCI_wr32(pci, 0, REG_CRCERRS + i * 4, 0);
-
-    PCI_wr32(pci, 0, REG_CTRL, (1 << 4));
-
-
-    // Descriptor must be 16bits aligned, length must be 128b aligned! Min is 8 descriptor!
-    PCI_wr32(pci, 0, REG_RDBAL, (uint32_t)((uint64_t)ifnet->rx_phys & 0xFFFFFFFF));
-    PCI_wr32(pci, 0, REG_RDBAH, (uint32_t)((uint64_t)ifnet->rx_phys >> 32));
-    PCI_wr32(pci, 0, REG_RDLEN, NUM_RX_DESC * 16);
-    PCI_wr32(pci, 0, REG_RDH, 0);
-    PCI_wr32(pci, 0, REG_RDT, NUM_RX_DESC - 1);
-    // PCI_wr32(pci, 0, REG_RCTL, RCTL_EN
-    //           | RCTL_SBP | RCTL_UPE | RCTL_MPE | RCTL_LBM_NONE
-    //           | RTCL_RDMTS_HALF | RCTL_BAM | RCTL_SECRC | RCTL_BSIZE_2048);
-    PCI_wr32(pci, 0, REG_RCTL, RCTL_EN |
-             (PCI_rd32(pci, 0, REG_RCTL) & (~((1 << 17) | (1 << 16)))));
-
-
-    PCI_wr32(pci, 0, REG_TDBAL, (uint32_t)((uint64_t)ifnet->tx_phys & 0xFFFFFFFF));
-    PCI_wr32(pci, 0, REG_TDBAH, (uint32_t)((uint64_t)ifnet->tx_phys >> 32));
-    PCI_wr32(pci, 0, REG_TDLEN, NUM_TX_DESC * 16);
-    PCI_wr32(pci, 0, REG_TDH, 0);
-    PCI_wr32(pci, 0, REG_TDT, 0);
-    // PCI_wr32(pci, 0, REG_TCTL, TCTL_EN
-    //           | TCTL_PSP
-    //           | (15 << TCTL_CT_SHIFT)
-    //           | (64 << TCTL_COLD_SHIFT)
-    //           | TCTL_RTLC);
-    PCI_wr32(pci, 0, REG_TCTL, TCTL_EN | TCTL_PSP | PCI_rd32(pci, 0, REG_TCTL));
-
-    // // This line of code overrides the one before it but I left both to highlight that the previous one works with e1000 cards, but for the e1000e cards
-    // // you should set the TCTRL register as follows. For detailed description of each bit, please refer to the Intel Manual.
-    // // In the case of I217 and 82577LM packets will not be sent if the TCTRL is not configured using the following bits.
-    // PCI_write(pci, REG_TCTL, 0b0110000000000111111000011111010);
-    // PCI_write(pci, REG_TIPG, 0x0060200A);
-
-    PCI_wr32(pci, 0, REG_RDTR, 0); // Dealy for rx !? Use IRQ !?
-    PCI_wr32(pci, 0, REG_ITR, 500);
-    PCI_rd32(pci, 0, REG_STATUS);
-
-    /* Twiddle interrupts */
-
-    // PCI_wr32(pci, 0, REG_IMS, 0xFF);
-    // PCI_wr32(pci, 0, REG_IMC, 0xFF);
-    // int ints = ICR_LSC | ICR_RXO | ICR_RXT0 | ICR_TXQE | ICR_TXDW | ICR_ACK | ICR_RXDMT0 | ICR_SRPD;
-    // int ints = ICR_TXDW | ICR_TXQE | ICR_LSC | ICR_RXO | ICR_RXT0;
-    // PCI_wr32(pci, 0, REG_IMS, ints);
-    // Enable Interrupt
-    PCI_wr32(pci, 0, REG_IMS, 0x1FFFF);
-    // PCI_wr32(pci, 0, REG_IMS, 0xFB); // 0xFF & ~4
+    PCI_wr32(pci, 0, REG_IMC, ~0);
+    PCI_wr32(pci, 0, REG_RCTL, 0);
+    PCI_wr32(pci, 0, REG_TCTL, 0);
+    PCI_rd32(pci, 0, REG_STATUS); // Flush
+    sleep_timer(MSEC_TO_USEC(10));
+    PCI_wr32(pci, 0, REG_CTRL, PCI_rd32(pci, 0, REG_CTRL) | CTRL_RST);
+    sleep_timer(MSEC_TO_USEC(20)); // The device also reads its EEPROM
+    PCI_wr32(pci, 0, REG_IMC, ~0);
     PCI_rd32(pci, 0, REG_ICR);
-
-
-    /* Wait */
-    sleep_timer(SEC_TO_USEC(1)); // 1 sec
-
-    status = PCI_rd32(pci, 0, REG_STATUS); // & (1 << 1);
-    if (status & (1 << 1)) {
-        ifnet->dev->flags |= NET_CONNECTED;
-        net_event(ifnet->dev, NET_EV_LINK, 0);
-        kprintf(0, "[e1000] %s, DONE %x \n", ifnet->name, status);
-    }
-    int sp = (status >> 6) & 3;
-    static char *spd[] = { "10Mb/s", "100Mb/s", "1Gb/s", "1Gb/s" };
-    kprintf(0, "[e1000] %s, Speed: %s\n", ifnet->name, spd[sp]);
 }
 
-void e1000_init_hw_task(e1000_device_t *ifnet)
-{
-    struct PCI_device *pci = ifnet->pci;
-    mtx_lock(&pci->mtx);
-    xtime_t delay = 5000000; // µs
-    e1000_init_hw(ifnet);
-    mtx_unlock(&pci->mtx);
-    for (;;)
-        sleep_timer(delay);
-}
-
-
-net_ops_t e1000_ops = {
-    .send = e1000_send,
-    .link = e1000_init,
-};
-
-
-
-/* Allocate buffer for receive descriptors. */
-void e1000_rx_init(e1000_device_t *ifnet)
+/* Allocate the descriptors and their buffers */
+static void e1000_alloc_rings(e1000_device_t *ifnet)
 {
     ifnet->rx_base = kmap(PAGE_SIZE, NULL, 0, VM_RW | VM_RESOLVE);
     ifnet->rx_phys = mmu_read((size_t)ifnet->rx_base);
-    ifnet->rx_count = MIN(NUM_RX_DESC, PAGE_SIZE / sizeof(struct rx_desc));
-
-    uint8_t *map = kmap(PAGE_SIZE * ifnet->rx_count, NULL, 0, VM_RW | VM_RESOLVE);
-    for (int i = 0; i < ifnet->rx_count; ++i) {
+    uint8_t *map = kmap(PAGE_SIZE * NUM_RX_DESC, NULL, 0, VM_RW | VM_RESOLVE);
+    memset(ifnet->rx_base, 0, PAGE_SIZE);
+    for (int i = 0; i < NUM_RX_DESC; ++i) {
         ifnet->rx_virt[i] = &map[PAGE_SIZE * i];
         ifnet->rx_base[i].addr = mmu_read((size_t)ifnet->rx_virt[i]);
-        // kprintf(0, "rx[%d] 0x%x -> 0x%x\n", i, ifnet->rx_virt[i], ifnet->rx_base[i].addr);
-        ifnet->rx_base[i].status = 0;
     }
 
-    // Commands !?
-}
-
-/* Allocate buffer for transfert descriptors. */
-void e1000_tx_init(e1000_device_t *ifnet)
-{
     ifnet->tx_base = kmap(PAGE_SIZE, NULL, 0, VM_RW | VM_RESOLVE);
     ifnet->tx_phys = mmu_read((size_t)ifnet->tx_base);
-    ifnet->tx_count = MIN(NUM_TX_DESC, PAGE_SIZE / sizeof(struct tx_desc));
-
-    uint8_t *map = kmap(PAGE_SIZE * ifnet->tx_count, NULL, 0, VM_RW | VM_RESOLVE);
-    for (int i = 0; i < ifnet->tx_count; ++i) {
+    map = kmap(PAGE_SIZE * NUM_TX_DESC, NULL, 0, VM_RW | VM_RESOLVE);
+    memset(ifnet->tx_base, 0, PAGE_SIZE);
+    for (int i = 0; i < NUM_TX_DESC; ++i) {
         ifnet->tx_virt[i] = &map[PAGE_SIZE * i];
         ifnet->tx_base[i].addr = mmu_read((size_t)ifnet->tx_virt[i]);
-        // kprintf(0, "tx[%d] 0x%x -> 0x%x\n", i, ifnet->tx_virt[i], ifnet->tx_base[i].addr);
-        ifnet->tx_base[i].status = 0;
-        ifnet->tx_base[i].cmd = (1 << 0);
     }
-
-    // Commands !?
 }
 
-
-void e1000_startup(struct PCI_device *pci, const char *name)
+/* Configure and start the device, after a reset */
+static void e1000_init_hw(e1000_device_t *ifnet)
 {
-    e1000_device_t *ifnet = (e1000_device_t *)kalloc(sizeof(e1000_device_t));
+    struct PCI_device *pci = ifnet->pci;
+    uint8_t *mac = ifnet->dev->hwaddr;
 
-    ifnet->pci = pci;
-    ifnet->name = strdup(name);
-    splock_init(&ifnet->lock);
-    mtx_lock(&pci->mtx);
+    uint32_t ctrl = PCI_rd32(pci, 0, REG_CTRL);
+    ctrl |= CTRL_ASDE | CTRL_SLU;
+    ctrl &= ~(CTRL_LRST | CTRL_ILOS | CTRL_VME | CTRL_PHY_RST);
+    PCI_wr32(pci, 0, REG_CTRL, ctrl);
 
-    pci->bar[0].mmio = (uint32_t)kmap(pci->bar[0].size, NULL, pci->bar[0].base & ~7, VM_RW | VMA_PHYS | VM_UNCACHABLE);
-    kprintf(KL_DBG, "%s MMIO mapped at %x\n", name, pci->bar[0].mmio);
+    /* Disables flow control */
+    PCI_wr32(pci, 0, REG_FCAL, 0);
+    PCI_wr32(pci, 0, REG_FCAH, 0);
+    PCI_wr32(pci, 0, REG_FCT, 0);
+    PCI_wr32(pci, 0, REG_FCTTV, 0);
 
-    /* PCI Init command */
+    /* Only our address, and no multicast */
+    PCI_wr32(pci, 0, REG_RA, mac[0] | (mac[1] << 8) | (mac[2] << 16) | ((uint32_t)mac[3] << 24));
+    PCI_wr32(pci, 0, REG_RA + 4, mac[4] | (mac[5] << 8) | RAH_AV);
+    for (int i = 0; i < 0x80; i++)
+        PCI_wr32(pci, 0, REG_MTA + i * 4, 0);
+
+    // Descriptors must be aligned on 16 bytes, and the length on 128 bytes! Min is 8 descriptors!
+    // All of them are given to the device, but the one of the tail.
+    PCI_wr32(pci, 0, REG_RDBAL, ifnet->rx_phys);
+    PCI_wr32(pci, 0, REG_RDBAH, 0);
+    PCI_wr32(pci, 0, REG_RDLEN, NUM_RX_DESC * sizeof(struct rx_desc));
+    PCI_wr32(pci, 0, REG_RDH, 0);
+    PCI_wr32(pci, 0, REG_RDT, NUM_RX_DESC - 1);
+    PCI_wr32(pci, 0, REG_RCTL, RCTL_EN | RCTL_BAM | RCTL_SECRC | RCTL_BSIZE_2048);
+
+    PCI_wr32(pci, 0, REG_TDBAL, ifnet->tx_phys);
+    PCI_wr32(pci, 0, REG_TDBAH, 0);
+    PCI_wr32(pci, 0, REG_TDLEN, NUM_TX_DESC * sizeof(struct tx_desc));
+    PCI_wr32(pci, 0, REG_TDH, 0);
+    PCI_wr32(pci, 0, REG_TDT, 0);
+    PCI_wr32(pci, 0, REG_TIPG, 0x0060200A); // Values of the manual
+    PCI_wr32(pci, 0, REG_TCTL, TCTL_EN | TCTL_PSP | (15 << TCTL_CT_SHIFT) | (64 << TCTL_COLD_SHIFT));
+
+    PCI_wr32(pci, 0, REG_RDTR, 0); // No delay for rx
+    PCI_wr32(pci, 0, REG_ITR, 500); // But no more than 8000 interrupts per second
+
+    // Enable Interrupt
+    PCI_wr32(pci, 0, REG_IMS, ICR_TXDW | ICR_LSC | ICR_RXDMT0 | ICR_RXO | ICR_RXT0);
+    PCI_rd32(pci, 0, REG_STATUS); // Flush
+}
+
+net_ops_t e1000_ops = {
+    .send = e1000_send,
+};
+
+static int e1000_startup(struct PCI_device *pci, const char *name)
+{
+    if (!(pci->bar[0].base & 1)) {
+        pci->bar[0].mmio = (uint32_t)kmap(pci->bar[0].size, NULL, pci->bar[0].base & ~15, VM_RW | VMA_PHYS | VM_UNCACHABLE);
+        kprintf(KL_DBG, "%s MMIO mapped at %x\n", name, pci->bar[0].mmio);
+    }
+
+    /* PCI Init command: ports, memory and access to the memory by the device */
     uint16_t cmd = PCI_cfg_rd16(pci, PCI_COMMAND);
-    cmd |= (1 << 2) | (1 << 0);
-    PCI_cfg_wr32(pci, PCI_COMMAND, cmd);
-
-    sleep_timer(MSEC_TO_USEC(500));
+    PCI_cfg_wr32(pci, PCI_COMMAND, cmd | (1 << 2) | (1 << 1) | (1 << 0));
+    e1000_reset(pci);
 
     /* Find MAC address */
     uint8_t hwaddr[6];
     if (e1000_read_mac(pci, hwaddr) != 0) {
-        mtx_unlock(&pci->mtx);
-        // TODO -- Clean
-        return;
+        kprintf(-1, "[e1000] No address found for %s\n", name);
+        return -1;
     }
 
-    /* initialize */
+    e1000_device_t *ifnet = kalloc(sizeof(e1000_device_t));
+    ifnet->pci = pci;
+    ifnet->name = strdup(name);
+    mtx_init(&ifnet->tx_lock, mtx_plain);
+
     ifnet_t *net = net_device(net_stack(), NET_AF_ETH, hwaddr, &e1000_ops, ifnet);
     if (net == NULL) {
         kprintf(-1, "[e1000] Error creating ethernet device: %s\n", name);
+        kfree(ifnet->name);
         kfree(ifnet);
-        mtx_unlock(&pci->mtx);
-        return;
+        return -1;
     }
 
-    net->drv_data = ifnet;
+    net->mtu = 1500; // TODO - Support for jumbo frames
     ifnet->dev = net;
-    net->mtu = 1500; // Wild guess! TODO - Support for jumbo frames
+    e1000_alloc_rings(ifnet);
+    irq_register(pci->irq, (irq_handler_t)e1000_irq_handler, ifnet);
+    e1000_init_hw(ifnet);
+
     char tmp[32];
-    snprintf(tmp, 32, "e1000.eth%d.init", net->idx);
-    task_start(tmp, e1000_init_hw_task, ifnet);
-    mtx_unlock(&pci->mtx);
+    snprintf(tmp, 32, "e1000.eth%d", net->idx);
+    task_start(tmp, e1000_task, ifnet);
+    return 0;
 }
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
@@ -568,26 +439,14 @@ int e1000_match_pci_device(uint16_t vendor, uint32_t class, uint16_t device)
 
 void e1000_setup()
 {
-    struct PCI_device *pci = NULL;
-    char name[48];
-
     int i;
-    // for (;;) {
-    pci = pci_search(e1000_match_pci_device, &i);
-    if (pci == NULL)
-        return;
-
-    struct e1000_id *info = &__e1000_ids[i];
-    strcpy(name, "Intel PRO/1000");
-    if (info) {
-        strcat(name, " ");
-        strcat(name, info->name);
+    char name[64];
+    struct PCI_device *pci;
+    while ((pci = pci_search(e1000_match_pci_device, &i)) != NULL) {
+        snprintf(name, sizeof(name), "Intel PRO/1000 %s", __e1000_ids[i].name);
+        kprintf(-1, "Found %s (PCI.%02d.%02d)\n", name, pci->bus, pci->slot);
+        e1000_startup(pci, name);
     }
-    // name = "Intel PRO/1000 ";
-    kprintf(0, "Found %s (PCI.%02d.%02d)\n", name, pci->bus, pci->slot);
-    e1000_startup(pci, name);
-    kprintf(0, "DONE %s (PCI.%02d.%02d)\n", name, pci->bus, pci->slot);
-    // }
 }
 
 void e1000_teardown()

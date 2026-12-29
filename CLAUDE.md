@@ -43,7 +43,7 @@ kora-kernel/
 │   │   ├── isofs/     # ISO 9660 read-only
 │   │   └── vfat/      # FAT12/16/32 (partial write support)
 │   ├── misc/vbox/     # VirtualBox guest additions
-│   ├── net/ip4/       # IPv4 stack: ARP, DHCP, ICMP, UDP (working); TCP (stub)
+│   ├── net/ip4/       # IPv4 stack: ARP, DHCP, ICMP, UDP, DNS (working); TCP (stub)
 │   └── pc/
 │       ├── ata/       # PATA/PATAPI block driver
 │       ├── e1000/     # Intel e1000 NIC driver
@@ -85,6 +85,7 @@ kora-kernel/
 │   ├── stub/          # Stubs/mocks replacing arch and mm for host testing
 │   ├── vfs/           # VFS CLI test harness sources
 │   ├── net/           # Network CLI test harness sources
+│   ├── netkrn/        # Module used by scripts/test-net.sh, on the kernel
 │   ├── mem/           # Memory CLI test harness sources
 │   ├── tasks/         # Task CLI test harness sources
 │   ├── *.sh           # Shell test scripts run by the CLI programs
@@ -129,6 +130,7 @@ scripts/test-libm.sh   # Check openlibm and the FPU on the kernel, the same way
 scripts/test-user.sh   # Run programs on the kernel, under QEMU (needs Docker), `-c 4` for 4 processors
 scripts/run-app.sh calc  # Run a graphical program of kora-utils alone, under QEMU (needs Docker and xorriso)
 scripts/test-disk.sh   # Check ata and ext2 on the kernel, under QEMU (needs Docker and e2fsprogs)
+scripts/test-net.sh    # Check the network and e1000 on the kernel, under QEMU (needs Docker)
 make coverage          # Run tests and generate lcov coverage report
 
 make cli-vfs           # Build the VFS test harness
@@ -331,11 +333,26 @@ IPv4 and higher protocols live in `drivers/net/ip4/`:
 - `ip4_sock.c` — port allocation and socket lookup
 - `arp.c` — ARP (request / reply / cache)
 - `icmp.c` — ICMP echo request/reply (ping)
-- `dhcp.c` — DHCP client (discover/offer/request/ack)
+- `dhcp.c` — DHCP client (retries, renewal, end of the lease) and a small server
 - `udp.c` — UDP sockets (working)
 - `tcp.c` — TCP **stub** (headers only, no state machine)
-- `dns.c` — DNS **stub** (disabled)
-- `route.c` — IPv4 routing table
+- `dns.c` — `dns_resolve()`, the IPv4 address of a domain (no cache)
+- `route.c` — selects the interface, our address and the hardware address
+
+Rules of the network:
+
+- A single task, `net_deamon()`, handles all the received packets: it must never
+  wait. `ip4_find_route()`, `arp_resolve()` and `dns_resolve()` wait for a packet,
+  so none of the `*_receive()` can use them. Delays are handled by `nproto_t.tick`.
+- `*_receive()` returns 0 when it has kept or freed the packet, or -1 to let the
+  deamon free it. `net_socket_push()` follows the same rule.
+- What comes from the network is wrong until checked: `net_skb_reserve()` can
+  return NULL, lengths and options must be compared to what is there.
+- An interrupt handler can't call `net_skb_recv()` (it allocates and locks): it
+  wakes a task, see `e1000_task()`.
+- `socket_t.refs` keeps a socket while someone uses it: `ip4_lookfor_socket()`
+  gives one to release. The network doesn't depend on the VFS.
+- `kprintf(KL_NET, ...)` tells each packet, it's hidden on `src/core/common.c`.
 
 ### `src/tasks` — Scheduler and task management
 
@@ -422,6 +439,11 @@ heap, kernel mappings, inode references and tasks, read with
 The driver `vga.ko` is on the ramdisk for the `screen:` tests.
 Run it with `-c 1`, `-c 2` and `-c 4` after a change of the scheduler, the memory
 or a lock: it also checks that the tasks use all those processors.
+
+`scripts/test-net.sh` does the same for `ip4.ko` and `e1000.ko`: the module of
+`tests/netkrn/` uses the network emulated by QEMU (DHCP, pings, TFTP), and a port
+of this computer is sent to the kernel. The packets are on `build/net/network.pcap`.
+With `cli-net`, `LOSE n` loses packets and `FUZZ` sends damaged ones.
 
 `scripts/run-app.sh` builds the kernel, `kora-libc`, `kora-lgfx` and a program
 of `kora-utils/src/ui` (repositories next to this one) into `build/app/`, and
@@ -626,7 +648,9 @@ The `.ksymbols` ELF section holds pointers to all `kapi_t` records;
 ## Known limitations and incomplete areas
 
 - **TCP**: Header parsing present, no connection state machine.
-- **DNS / NTP**: Not implemented (stubs only).
+- **IPv4**: No fragments (a datagram is limited to 1472 bytes), no routing table
+  nor multicast. Programs have no access to the sockets yet.
+- **NTP**: Not implemented.
 - **SMP**: Tested under QEMU up to 4 processors, never on a real computer. No
   affinity, and the times by state (`elapsed_counters`) aren't exact.
 - **Signals**: no stop nor continue (`SIGSTOP` is refused, `SIGTSTP` does nothing

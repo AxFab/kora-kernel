@@ -69,7 +69,10 @@ static eth_info_t *eth_readinfo(netstack_t *stack)
 static net_recv_t eth_receiver(netstack_t *stack, uint16_t protocol)
 {
     eth_info_t *info = eth_readinfo(stack);
-    return hmp_get(&info->recv_map, (char *)&protocol, sizeof(uint16_t));
+    splock_lock(&info->lock);
+    net_recv_t recv = hmp_get(&info->recv_map, (char *)&protocol, sizeof(uint16_t));
+    splock_unlock(&info->lock);
+    return recv;
 }
 
 /* Print as a readable string a MAC address */
@@ -125,7 +128,6 @@ int eth_header(skb_t *skb, const uint8_t *addr, uint16_t protocol)
     }
     memcpy(header->target, addr, ETH_ALEN);
     memcpy(header->source, skb->ifnet->hwaddr, ETH_ALEN);
-    memcpy(header->target, addr, ETH_ALEN);
     header->protocol = protocol;
     return 0;
 }

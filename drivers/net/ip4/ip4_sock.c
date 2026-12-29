@@ -26,163 +26,153 @@ struct ip4_port
     uint16_t port;
     socket_t *sock;
     uint8_t bind[IP4_ALEN];
-    bool binded;
-    bool listen;
     hmap_t clients;
 };
 
 #define IP4_EPHEMERAL_MIN 0xC000
 #define IP4_EPHEMERAL_MAX 0xEE47
+#define IP4_EPHEMERAL_COUNT (IP4_EPHEMERAL_MAX - IP4_EPHEMERAL_MIN + 1)
+
+/* Read the port of an address, which might not be aligned */
+static uint16_t ip4_readport(const uint8_t *addr)
+{
+    return (addr[4] << 8) | addr[5];
+}
+
+/* Give a port to a socket, unless somebody uses it. The lock must be held */
+static int ip4_take_port(bbtree_t *tree, ip4_port_t *nport, socket_t *sock, uint16_t port, const uint8_t *addr)
+{
+    if (bbtree_search_eq(tree, port, ip4_port_t, bnode) != NULL)
+        return -1;
+    nport->sock = sock;
+    nport->bnode.value = nport->port = port;
+    if (addr != NULL)
+        memcpy(nport->bind, addr, IP4_ALEN);
+    bbtree_insert(tree, &nport->bnode);
+    return 0;
+}
 
 /* Bind a socket to a local port in order to redirect incoming packet */
 int ip4_socket_bind(ip4_master_t *master, bbtree_t *tree, socket_t *sock, const uint8_t *addr)
 {
-    int ipclass = ip4_identify(addr);
-    if (ipclass < 0)
+    static const uint8_t any[IP4_ALEN] = { 0 };
+    if (memcmp(addr, any, IP4_ALEN) != 0 && !ip4_islocal(sock->stack, addr))
         return -1;
+    uint16_t port = ip4_readport(addr);
+    if (port == 0)
+        return ip4_ephemeral_port(master, tree, sock) == 0 ? -1 : 0;
+
     ip4_port_t *nport = kalloc(sizeof(ip4_port_t));
-    uint16_t port = ntohs(*((uint16_t *)&addr[4]));
-
-    // Looking for the port
-    splock_lock(&master->plock);
-    ip4_port_t *iport = bbtree_search_eq(tree, port, ip4_port_t, bnode);
-    if (iport != NULL) {
-        splock_unlock(&master->plock);
-        kfree(nport);
-        return -1;
-    }
-
-    nport->sock = sock;
-    nport->bnode.value = nport->port = port;
-    nport->listen = false;
-    nport->binded = true;
     hmp_init(&nport->clients, 8);
-    bbtree_insert(tree, &nport->bnode);
-
+    splock_lock(&master->plock);
+    int ret = ip4_take_port(tree, nport, sock, port, addr);
     splock_unlock(&master->plock);
-    return 0;
+    if (ret != 0) {
+        hmp_destroy(&nport->clients);
+        kfree(nport);
+    }
+    return ret;
 }
 
 /* Look for an ephemeral port on UDP or TCP */
 uint16_t ip4_ephemeral_port(ip4_master_t *master, bbtree_t *tree, socket_t *sock)
 {
     ip4_port_t *nport = kalloc(sizeof(ip4_port_t));
+    hmp_init(&nport->clients, 8);
 
-    // Looking for the next ephemeral port
+    // Looking for the next ephemeral port, those just closed aren't used again
     splock_lock(&master->plock);
-    uint32_t port = IP4_EPHEMERAL_MAX;
-    ip4_port_t *iport = bbtree_search_le(tree, port, ip4_port_t, bnode);
-    if (iport == NULL)
-        port = IP4_EPHEMERAL_MIN;
-    else if (iport->port < port)
-        port = MIN(iport->port + 1, IP4_EPHEMERAL_MIN);
-    else {
-        port = IP4_EPHEMERAL_MIN;
-        iport = bbtree_search_ge(tree, port, ip4_port_t, bnode);
-        ip4_port_t *next = bbtree_next(&iport->bnode, ip4_port_t, bnode);
-        while (next && next->port == iport->port + 1) {
-            iport = next;
-            next = bbtree_next(&iport->bnode, ip4_port_t, bnode);
-        }
-        port = iport->port + 1;
+    int count = IP4_EPHEMERAL_COUNT;
+    while (count-- > 0) {
+        uint16_t port = IP4_EPHEMERAL_MIN + master->ephemeral;
+        master->ephemeral = (master->ephemeral + 1) % IP4_EPHEMERAL_COUNT;
+        if (ip4_take_port(tree, nport, sock, port, sock->laddr) != 0)
+            continue;
+
+        // Bind the socket
+        sock->laddr[4] = port >> 8;
+        sock->laddr[5] = port & 0xFF;
+        sock->flags |= NET_ADDR_BINDED;
+        splock_unlock(&master->plock);
+        return port;
     }
 
-    // Bind the socket
-    *((uint16_t *)&sock->laddr[4]) = htons(port);
-    if (sock->flags & NET_ADDR_CONNECTED)
-        memcpy(sock->laddr, sock->raddr, IP4_ALEN);
-    else
-        memset(sock->laddr, 0, IP4_ALEN);
-    sock->flags |= NET_ADDR_BINDED;
-
-    // Block the port
-    nport->sock = sock;
-    nport->bnode.value = nport->port = port;
-    nport->listen = false;
-    nport->binded = false;
-    hmp_init(&nport->clients, 8);
-    bbtree_insert(tree, &nport->bnode);
-
-
     splock_unlock(&master->plock);
-    return port;
+    hmp_destroy(&nport->clients);
+    kfree(nport);
+    return 0;
 }
 
 int ip4_socket_close(ip4_master_t *master, bbtree_t *tree, socket_t *sock)
 {
-    uint16_t port = ntohs(*((uint16_t *)&sock->laddr[4]));
     splock_lock(&master->plock);
-    ip4_port_t *iport = bbtree_search_le(tree, port, ip4_port_t, bnode);
+    ip4_port_t *iport = bbtree_search_eq(tree, ip4_readport(sock->laddr), ip4_port_t, bnode);
     if (iport == NULL) {
         splock_unlock(&master->plock);
         return 0;
     }
-    if (iport->sock != sock) {
-        socket_t *scpy = hmp_get(&iport->clients, (char *)sock->raddr, 6);
-        if (scpy != sock) {
-            splock_unlock(&master->plock);
-            return -1;
-        }
-        hmp_remove(&iport->clients, (char *)sock->raddr, 6);
 
-    } else {
-        // TODO -- Race condition if recently given away by 'ip4_lookfor_socket'
-        iport->listen = false;
+    if (iport->sock == sock)
         iport->sock = NULL;
+    else if (hmp_get(&iport->clients, (char *)sock->raddr, 6) == sock)
+        hmp_remove(&iport->clients, (char *)sock->raddr, 6);
+    else {
+        splock_unlock(&master->plock);
+        return -1;
     }
 
-    if (iport->sock == NULL && iport->clients.count == 0) {
-        bbtree_remove(tree, port);
+    // The port is still used by the clients when the listening socket is closed
+    bool last = iport->sock == NULL && iport->clients.count == 0;
+    if (last)
+        bbtree_remove(tree, iport->port);
+    splock_unlock(&master->plock);
+    if (last) {
         hmp_destroy(&iport->clients);
         kfree(iport);
     }
-    splock_unlock(&master->plock);
     return 0;
 }
 
-/* Check if a socket is listen a port */
-socket_t *ip4_lookfor_socket(ip4_master_t *master, bbtree_t *tree, ifnet_t *ifnet, uint16_t port)
+/* Check if a socket is listen a port. `raddr` is the address and the port of the sender.
+ * The socket must be released after usage. */
+socket_t *ip4_lookfor_socket(ip4_master_t *master, bbtree_t *tree, const uint8_t *target, uint16_t port, const uint8_t *raddr)
 {
+    static const uint8_t any[IP4_ALEN] = { 0 };
     splock_lock(&master->plock);
-    ip4_port_t *iport = bbtree_search_le(tree, port, ip4_port_t, bnode);
-    if (iport == NULL) {
+    ip4_port_t *iport = bbtree_search_eq(tree, port, ip4_port_t, bnode);
+    if (iport == NULL || (memcmp(iport->bind, any, IP4_ALEN) != 0 && memcmp(iport->bind, target, IP4_ALEN) != 0)) {
         splock_unlock(&master->plock);
         return NULL;
     }
-    socket_t *sock = iport->sock;
-    if (iport->listen) {
-        // TODO -- Look is this a new packet or for a client socket ?
-    }
+
+    // Is this a new client, or one we know already
+    socket_t *sock = hmp_get(&iport->clients, (const char *)raddr, 6);
+    if (sock == NULL)
+        sock = iport->sock;
+    // A connected socket only listens to its peer
+    if (sock != NULL && (sock->flags & NET_ADDR_CONNECTED) && memcmp(sock->raddr, raddr, 6) != 0)
+        sock = NULL;
+    if (sock != NULL)
+        net_socket_open(sock);
     splock_unlock(&master->plock);
-    // TODO -- Check Local address !
     return sock;
 }
 
 /* Accept a new client socket */
 int ip4_socket_accept(ip4_master_t *master, bbtree_t *tree, socket_t *sock, socket_t *model, skb_t *skb)
 {
-    uint16_t port = ntohs(*((uint16_t *)&model->laddr[4]));
-
-    // Connect socket
-    memcpy(sock->raddr, &skb->addr[skb->addrlen - model->proto->addrlen], model->proto->addrlen);
-    sock->flags |= NET_ADDR_CONNECTED;
-
-    // Bind socket
-    memcpy(sock->laddr, sock->raddr, IP4_ALEN);
-    memcpy(&sock->laddr[IP4_ALEN], &model->laddr[4], 2);
-    sock->flags |= NET_ADDR_BINDED;
+    // Connect and bind the socket
+    memcpy(sock->raddr, &skb->addr[skb->addrlen - 6], 6);
+    memcpy(sock->laddr, model->laddr, 6);
+    sock->flags |= NET_ADDR_CONNECTED | NET_ADDR_BINDED;
 
     // Looking for the port
     splock_lock(&master->plock);
-    ip4_port_t *iport = bbtree_search_eq(tree, port, ip4_port_t, bnode);
-    if (iport == NULL) {
-        kprintf(-1, "Error, unable to accept a socket assigned to wrong port\n");
+    ip4_port_t *iport = bbtree_search_eq(tree, ip4_readport(model->laddr), ip4_port_t, bnode);
+    if (iport == NULL || iport->sock != model || hmp_get(&iport->clients, (char *)sock->raddr, 6) != NULL) {
         splock_unlock(&master->plock);
         return -1;
     }
-
-    assert(iport->sock == model);
-    iport->listen = true;
 
     hmp_put(&iport->clients, (char *)sock->raddr, 6, sock);
     splock_unlock(&master->plock);

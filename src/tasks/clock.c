@@ -460,3 +460,5 @@ void clock_handler(masterclock_t *clock)
 
 EXPORT_SYMBOL(itimer_create, 0);
 EXPORT_SYMBOL(sleep_timer, 0);
+EXPORT_SYMBOL(futex_wait, 0);
+EXPORT_SYMBOL(futex_wake, 0);

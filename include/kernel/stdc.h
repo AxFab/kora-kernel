@@ -61,6 +61,7 @@ enum klog {
     KL_FSA, // File system allocation
     KL_BIO, // Block IO
     KL_VMA, // Log on VMA
+    KL_NET, // Packets received or dropped
 
     KL_MAX,
 };

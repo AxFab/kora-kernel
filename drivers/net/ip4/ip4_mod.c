@@ -43,25 +43,20 @@ int ip4_readip(uint8_t *ip, const char *str)
 /* - */
 int ip4_readaddr(uint8_t *addr, const char *str)
 {
-    int i;
-    char *p;
-    uint8_t buf[4];
-    for (i = 0; i < IP4_ALEN; ++i) {
-        long v = strtol(str, &p, 10);
-        if (v < 0 || v > 255)
+    long port = 0;
+    uint8_t ip[IP4_ALEN];
+    if (ip4_readip(ip, str) != 0)
+        return -1;
+    const char *p = strchr(str, ':');
+    if (p != NULL) {
+        char *end;
+        port = strtol(p + 1, &end, 10);
+        if (end == p + 1 || port < 0 || port > 0xFFFF)
             return -1;
-        buf[i] = (uint8_t)v;
-        if (p == str || (i != IP4_ALEN - 1 && *p != '.'))
-            return -1;
-        str = p + 1;
     }
-    memcpy(addr, buf, IP4_ALEN);
-    uint16_t port = 0;
-    if (*p == ':') {
-        p++;
-        port = htons(strtol(str, &p, 10));
-        memcpy(&addr[4], &port, 2);
-    }
+    memcpy(addr, ip, IP4_ALEN);
+    addr[4] = port >> 8;
+    addr[5] = port & 0xFF;
     return 0;
 }
 
@@ -77,22 +72,17 @@ ip4_info_t *ip4_readinfo(ifnet_t *ifnet)
 {
     assert(ifnet && ifnet->stack && ifnet->proto);
     ip4_master_t *master = ip4_readmaster(ifnet->stack);
-    char key[8];
-    int lg = snprintf(key, 8, "%s.%d", ifnet->proto->name, ifnet->idx);
+    char key[24];
+    int lg = snprintf(key, 24, "%s.%d", ifnet->proto->name, ifnet->idx);
     splock_lock(&master->lock);
     ip4_info_t *info = hmp_get(&master->ifinfos, key, lg);
     if (info == NULL) {
         info = kalloc(sizeof(ip4_info_t));
         info->ttl = 128;
         info->use_dhcp = true;
-        /*memset(info->broadcast.ip, 0xff, IP4_ALEN);
-        memset(info->broadcast.addr, 0xff, ETH_ALEN);
-        info->broadcast.net = ifnet;
-        info->broadcast.ttl = info->ttl;*/
-        splock_init(&info->lock);
-        splock_init(&info->qry_lock);
-        bbtree_init(&info->qry_arps);
-        bbtree_init(&info->qry_pings);
+        info->lease_time = DHCP_LEASE_DURATION;
+        mtx_init(&info->qry_lock, mtx_plain);
+        cnd_init(&info->qry_cnd);
         hmp_put(&master->ifinfos, key, lg, info);
     }
     splock_unlock(&master->lock);
@@ -110,26 +100,44 @@ ip4_master_t *ip4_readmaster(netstack_t *stack)
 }
 
 
+/* Wait for the response of a query, and remove it from its list */
+int ip4_qry_wait(ip4_info_t *info, llhead_t *list, net_qry_t *qry, xtime_t delay)
+{
+    xtime_t end = xtime_read(XTIME_CLOCK) + delay;
+    mtx_lock(&info->qry_lock);
+    while (!qry->received) {
+        // The clock might have been changed
+        xtime_t left = end - xtime_read(XTIME_CLOCK);
+        if (left <= 0 || left > delay)
+            break;
+        struct timespec xt = net_timeout(left);
+        cnd_timedwait(&info->qry_cnd, &info->qry_lock, &xt);
+    }
+    if (!qry->received)
+        ll_remove(list, &qry->lnode);
+    mtx_unlock(&info->qry_lock);
+    return qry->success ? 0 : -1;
+}
+
 /* - */
 void ip4_checkup(ifnet_t *net, int event, int param)
 {
-    if (!(net->flags & NET_CONNECTED))
-        return;
-
-    if (event != NET_EV_LINK)
+    if (event == NET_EV_UNLINK)
+        arp_flush(net);
+    if (!(net->flags & NET_CONNECTED) || event != NET_EV_LINK)
         return;
 
     ip4_info_t *info = ip4_readinfo(net);
-
+    ip4_subnet_t subnet;
     if (net->protocol == NET_AF_ETH) {
-        if (info->subnet.ifnet == NULL)
+        // This might be another network than before
+        if (info->use_dhcp)
             dhcp_discovery(net);
-        else
-            arp_whois(net, info->subnet.address, NULL);
+        else if (ip4_getsubnet(net, &subnet))
+            arp_whois(net, subnet.address, NULL);
     } else if (net->protocol == NET_AF_LO) {
-        uint32_t localhost = htonl(0x7f000001);
-        uint32_t subnet = htonl(0xff000000);
-        ip4_setip(net, (uint8_t *)&localhost, (uint8_t *)&subnet, NULL);
+        const uint8_t localhost[IP4_ALEN] = { 127, 0, 0, 1 };
+        ip4_setip(net, localhost, NULL, NULL);
     }
 }
 
@@ -143,41 +151,83 @@ ip4_class_t ip4_classes[] = {
     { "Localhost", { 255, 0, 0, 0} },
 };
 
-/* - */
-void ip4_setip(ifnet_t *net, const uint8_t *ip, const uint8_t *submsk, const uint8_t *gateway)
+/* Configure the address of an interface, without mask we use the one of the IP class */
+int ip4_setip(ifnet_t *net, const uint8_t *ip, const uint8_t *submsk, const uint8_t *gateway)
 {
+    static const uint8_t none[IP4_ALEN] = { 0 };
     char tmp[16];
     ip4_master_t *master = ip4_readmaster(net->stack);
     ip4_info_t *info = ip4_readinfo(net);
-    splock_lock(&info->lock);
 
     int ipclass = ip4_identify(ip);
-    assert(ipclass <= 6);
-    if (ipclass < 0)
-        return; // Invalid IP -- TODO trigger an error
+    if (ipclass <= 0) {
+        kprintf(-1, "Invalid IP for %s:%d, %s\n", net->stack->hostname, net->idx, ip4_writeip(ip, tmp, 16));
+        return -1;
+    }
+    if (submsk == NULL || memcmp(submsk, none, IP4_ALEN) == 0)
+        submsk = ip4_classes[ipclass].mask;
 
-    memcpy(info->subnet.address, ip, IP4_ALEN);
-    memcpy(info->subnet.submask, ip4_classes[ipclass].mask, IP4_ALEN);
+    // The parameters might come from the current configuration
+    ip4_subnet_t subnet;
+    memset(&subnet, 0, sizeof(subnet));
+    memcpy(subnet.address, ip, IP4_ALEN);
+    memcpy(subnet.submask, submsk, IP4_ALEN);
     for (int i = 0; i < IP4_ALEN; ++i)
-        info->subnet.broadcast[i] = info->subnet.address[i] | ~info->subnet.submask[i];
+        subnet.broadcast[i] = subnet.address[i] | ~subnet.submask[i];
     if (gateway != NULL)
-        memcpy(info->subnet.gateway, gateway, IP4_ALEN);
-    else
-        memset(info->subnet.gateway, 0, IP4_ALEN);
-    splock_lock(&master->lock);
+        memcpy(subnet.gateway, gateway, IP4_ALEN);
+    subnet.ifnet = net;
+
+    splock_lock(&master->rlock);
     if (info->subnet.ifnet != NULL)
         ll_remove(&master->subnets, &info->subnet.node);
-    info->subnet.ifnet = net;
+    info->subnet = subnet;
     ll_append(&master->subnets, &info->subnet.node);
-    splock_unlock(&master->lock);
+    splock_unlock(&master->rlock);
 
-    ip4_writeip(ip, tmp, 16);
-    kprintf(-1, "Setup IP %s:%d, %s\n", net->stack->hostname, net->idx, tmp);
-    splock_unlock(&info->lock);
+    kprintf(-1, "Setup IP %s:%d, %s\n", net->stack->hostname, net->idx, ip4_writeip(subnet.address, tmp, 16));
 
-    arp_whois(net, ip, NULL);
-    if (gateway != 0 && memcmp(ip, gateway, IP4_ALEN) != 0)
-        arp_whois(net, gateway, NULL);
+    // Tell everybody about our address
+    if (net->protocol == NET_AF_ETH && (net->flags & NET_CONNECTED))
+        arp_whois(net, subnet.address, NULL);
+    return 0;
+}
+
+/* Forget the address of an interface */
+void ip4_unsetip(ifnet_t *net)
+{
+    ip4_master_t *master = ip4_readmaster(net->stack);
+    ip4_info_t *info = ip4_readinfo(net);
+    splock_lock(&master->rlock);
+    if (info->subnet.ifnet != NULL)
+        ll_remove(&master->subnets, &info->subnet.node);
+    memset(&info->subnet, 0, sizeof(ip4_subnet_t));
+    splock_unlock(&master->rlock);
+}
+
+/* Copy the configuration of an interface, returns false when it has no address */
+bool ip4_getsubnet(ifnet_t *net, ip4_subnet_t *subnet)
+{
+    ip4_master_t *master = ip4_readmaster(net->stack);
+    ip4_info_t *info = ip4_readinfo(net);
+    splock_lock(&master->rlock);
+    *subnet = info->subnet;
+    splock_unlock(&master->rlock);
+    return subnet->ifnet != NULL;
+}
+
+/* Check if an address is one of ours */
+bool ip4_islocal(netstack_t *stack, const uint8_t *ip)
+{
+    ip4_master_t *master = ip4_readmaster(stack);
+    ip4_subnet_t *subnet;
+    splock_lock(&master->rlock);
+    for ll_each(&master->subnets, subnet, ip4_subnet_t, node) {
+        if (memcmp(subnet->address, ip, IP4_ALEN) == 0)
+            break;
+    }
+    splock_unlock(&master->rlock);
+    return subnet != NULL;
 }
 
 /* - */
@@ -204,8 +254,6 @@ int ip4_teardown_stack(netstack_t *stack)
     lo_unregister(stack, ETH_IP4, ip4_receive);
 
     hmp_destroy(&info->ifinfos);
-    //hmp_destroy(&info->tcp_ports);
-    //hmp_destroy(&info->udp_ports);
     kfree(info);
     kfree(proto);
     kfree(tcp_proto);
@@ -229,6 +277,7 @@ int ip4_start(netstack_t *stack)
     bbtree_init(&master->udp_ports);
     bbtree_init(&master->tcp_ports);
     hmp_init(&master->ifinfos, 8);
+    master->ephemeral = rand16() % 0x2000; // Harder to guess
     proto->data = master;
     ip4_proto(proto);
     proto->teardown = ip4_teardown_stack;
@@ -249,28 +298,53 @@ int ip4_start(netstack_t *stack)
     return 0;
 }
 
-/* - */
+/* Configure an interface: `ip=`, `mask=`, `gateway=`, `dns=`, `dhcp-server` and `lease=` (seconds) */
 void ip4_config(ifnet_t *net, const char *str)
 {
-    uint8_t buf[IP4_ALEN];
+    static const uint8_t server[IP4_ALEN] = { 192, 168, 0, 1 };
+    ip4_subnet_t subnet;
+    uint8_t dns[IP4_ALEN];
     char *ptr;
     char *arg;
     char *cpy = kstrdup(str);
+    int ret = 0;
+    ip4_master_t *master = ip4_readmaster(net->stack);
     ip4_info_t *info = ip4_readinfo(net);
-    for (arg = strtok_r(cpy, " \t\n", &ptr); arg != NULL; arg = strtok_r(NULL, " \t\n", &ptr)) {
+    bool address = false;
+    ip4_getsubnet(net, &subnet);
+    for (arg = strtok_r(cpy, " \t\n", &ptr); arg != NULL && ret == 0; arg = strtok_r(NULL, " \t\n", &ptr)) {
         if (strcmp(arg, "dhcp-server") == 0) {
             info->use_dhcp_server = true;
-            if (info->subnet.address[0] == 0) {
-                ip4_readip(buf, "192.168.0.1");
-                ip4_setip(net, buf, NULL, buf);
-            } else
-                ip4_setip(net, info->subnet.address, NULL, info->subnet.address);
-        } else if (memcmp(arg, "ip=", 3) == 0) {
-            ip4_readip(buf, arg + 3);
-            ip4_setip(net, buf, NULL, NULL);
-        }
+            address = true;
+            if (subnet.address[0] == 0)
+                memcpy(subnet.address, server, IP4_ALEN);
+            memcpy(subnet.gateway, subnet.address, IP4_ALEN);
+        } else if (strncmp(arg, "ip=", 3) == 0) {
+            address = true;
+            ret = ip4_readip(subnet.address, arg + 3);
+            memset(subnet.submask, 0, IP4_ALEN);
+        } else if (strncmp(arg, "mask=", 5) == 0) {
+            address = true;
+            ret = ip4_readip(subnet.submask, arg + 5);
+        } else if (strncmp(arg, "gateway=", 8) == 0) {
+            address = true;
+            ret = ip4_readip(subnet.gateway, arg + 8);
+        } else if (strncmp(arg, "dns=", 4) == 0) {
+            ret = ip4_readip(dns, arg + 4);
+            if (ret == 0)
+                memcpy(master->dns, dns, IP4_ALEN);
+        } else if (strncmp(arg, "lease=", 6) == 0)
+            info->lease_time = MAX(1, strtol(arg + 6, NULL, 10));
+        else
+            ret = -1;
     }
 
+    if (ret != 0)
+        kprintf(-1, "Wrong network configuration '%s'\n", str);
+    else if (address) {
+        info->use_dhcp = false; // The address is fixed
+        ip4_setip(net, subnet.address, subnet.submask, subnet.gateway);
+    }
     kfree(cpy);
 }
 

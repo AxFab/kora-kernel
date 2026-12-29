@@ -19,19 +19,27 @@
  */
 #include "ip4.h"
 
-#define IP4_PORT_DNS_SRV 53
-
 typedef struct dns_header dns_header_t;
-struct dns_header {
+
+// The fields use the network order
+PACK(struct dns_header {
     uint16_t transaction;
     uint16_t flags;
     uint16_t qdcount;
     uint16_t ancount;
     uint16_t nscount;
     uint16_t arcount;
-};
+});
 
 #define DNS_OPT_STANDARD_QRY 0x0100
+#define DNS_OPT_RESPONSE 0x8000
+#define DNS_OPT_ERROR 0x000F
+
+#define DNS_MAX_LENGTH 512 // Of a message on UDP
+#define DNS_MAX_DOMAIN 253
+#define DNS_MAX_LABEL 63
+#define DNS_TRIES 3
+#define DNS_TIMEOUT 2000000LL // For each try, in µs
 
 #define DNS_TYPE_A 0x0001 // Host address IPv4
 #define DNS_TYPE_NS 0x0002 // Server name
@@ -46,51 +54,152 @@ struct dns_header {
 
 #define DNS_CLASS_IN 0x0001 // Internet
 
-/* Prepare a DNS packet */
-static skb_t *dns_packet(ifnet_t* net, ip4_route_t* route, int length, uint16_t lport, dns_header_t** phead)
+/* Write a domain as a list of labels, returns the length or -1 if it isn't valid */
+static int dns_write_domain(uint8_t *buf, const char *domain)
 {
-    length += sizeof(dns_header_t);
-    skb_t* skb = net_packet(net);
-    if (udp_header(skb, route, length, IP4_PORT_DNS_SRV, lport, 0, 0) != 0) {
-        net_skb_trash(skb);
-        return NULL;
+    int len = 0;
+    if (strlen(domain) > DNS_MAX_DOMAIN)
+        return -1;
+    while (*domain != '\0') {
+        const char *dot = strchr(domain, '.');
+        int lg = dot != NULL ? dot - domain : (int)strlen(domain);
+        if (lg == 0 || lg > DNS_MAX_LABEL)
+            return -1;
+        buf[len++] = lg;
+        memcpy(&buf[len], domain, lg);
+        len += lg;
+        domain += dot != NULL ? lg + 1 : lg;
     }
-
-    net_log(skb, ",dns");
-    dns_header_t *head = net_skb_reserve(skb, sizeof(dns_header_t));
-    memset(head, 0, sizeof(dns_header_t));
-    *phead = head;
-    return skb;
+    if (len == 0)
+        return -1;
+    buf[len++] = 0;
+    return len;
 }
 
-/* Send a basic DNS request */
-int dns_query_ip4(ifnet_t *net, const char *domain, uint16_t lport, uint16_t transac)
+/* Skip a domain, which might end by a reference. Returns the new position or -1 */
+static int dns_skip_domain(const uint8_t *buf, int len, int pos)
 {
-    int len = strlen(domain);
-    len += 2; // Count of '.' + 1
-    int length = len + 4;
-    dns_header_t* head;
-    skb_t* skb = dns_packet(net, NULL, length, lport, &head);
-    if (skb == NULL)
+    while (pos < len) {
+        uint8_t lg = buf[pos];
+        if ((lg & 0xC0) == 0xC0)
+            return pos + 2 <= len ? pos + 2 : -1;
+        if (lg & 0xC0)
+            return -1;
+        pos += lg + 1;
+        if (lg == 0)
+            return pos;
+    }
+    return -1;
+}
+
+static int dns_read16(const uint8_t *buf)
+{
+    return (buf[0] << 8) | buf[1];
+}
+
+/* Build a request, returns its length */
+static int dns_request(uint8_t *buf, const char *domain, uint16_t transac)
+{
+    dns_header_t header = {
+        .transaction = transac,
+        .flags = htons(DNS_OPT_STANDARD_QRY),
+        .qdcount = htons(1),
+    };
+    int len = dns_write_domain(&buf[sizeof(header)], domain);
+    if (len < 0)
+        return -1;
+    memcpy(buf, &header, sizeof(header));
+    len += sizeof(header);
+    buf[len++] = 0;
+    buf[len++] = DNS_TYPE_A;
+    buf[len++] = 0;
+    buf[len++] = DNS_CLASS_IN;
+    return len;
+}
+
+/* Read a response: returns 0 with an address, 1 if that's not our response, or -1 if there is no address */
+static int dns_response(const uint8_t *buf, int len, const uint8_t *request, int rlen, uint8_t *ip)
+{
+    dns_header_t header;
+    if (len < rlen)
+        return 1;
+    memcpy(&header, buf, sizeof(header));
+    int flags = ntohs(header.flags);
+    // The question must be the same as ours (domains are always written as we did)
+    if (memcmp(buf, request, sizeof(uint16_t)) != 0 || (flags & DNS_OPT_RESPONSE) == 0 || header.qdcount != htons(1)
+        || memcmp(&buf[sizeof(header)], &request[sizeof(header)], rlen - sizeof(header)) != 0)
+        return 1;
+    if (flags & DNS_OPT_ERROR)
         return -1;
 
-    head->transaction = transac;
-    head->flags = DNS_OPT_STANDARD_QRY;
-    head->qdcount = 1;
+    // An alias comes with the address of its target
+    int pos = rlen;
+    int count = ntohs(header.ancount);
+    while (count-- > 0) {
+        pos = dns_skip_domain(buf, len, pos);
+        if (pos < 0 || pos + 10 > len)
+            return -1;
+        int type = dns_read16(&buf[pos]);
+        int class = dns_read16(&buf[pos + 2]);
+        int lg = dns_read16(&buf[pos + 8]);
+        pos += 10;
+        if (pos + lg > len)
+            return -1;
+        if (type == DNS_TYPE_A && class == DNS_CLASS_IN && lg == IP4_ALEN) {
+            memcpy(ip, &buf[pos], IP4_ALEN);
+            return 0;
+        }
+        pos += lg;
+    }
+    return -1;
+}
 
-    uint8_t l;
-    l = (uint8_t)strlen(domain);
-    net_skb_write(skb, &l, 1);
-    net_skb_write(skb, domain, l);
+/* Look for the address of a domain, using the DNS server of the network */
+int dns_resolve(netstack_t *stack, const char *domain, uint8_t *ip)
+{
+    static const uint8_t none[IP4_ALEN] = { 0 };
+    // It might be an address already
+    const char *p = domain;
+    while ((*p >= '0' && *p <= '9') || *p == '.')
+        p++;
+    if (*p == '\0')
+        return ip4_readip(ip, domain);
 
-    l = (uint8_t)strlen(domain);
-    net_skb_write(skb, &l, 1);
-    net_skb_write(skb, domain, l);
+    uint8_t server[6] = { 0 };
+    memcpy(server, ip4_readmaster(stack)->dns, IP4_ALEN);
+    server[5] = IP4_PORT_DNS;
+    if (memcmp(server, none, IP4_ALEN) == 0)
+        return -1;
 
-    uint16_t tmp;
-    tmp = htons(DNS_TYPE_A);
-    net_skb_write(skb, &tmp, 2);
-    tmp = htons(DNS_CLASS_IN);
-    net_skb_write(skb, &tmp, 2);
-    return net_skb_send(skb);
+    uint8_t *request = kalloc(DNS_MAX_LENGTH);
+    uint16_t transac = rand16();
+    int rlen = dns_request(request, domain, transac);
+    socket_t *sock = rlen < 0 ? NULL : net_socket(stack, NET_AF_UDP, 0);
+    if (sock == NULL || net_socket_connect(sock, server, 6) != 0) {
+        if (sock != NULL)
+            net_socket_close(sock);
+        kfree(request);
+        return -1;
+    }
+
+    int ret = 1;
+    for (int i = 0; i < DNS_TRIES && ret > 0; ++i) {
+        if (net_socket_write(sock, (char *)request, rlen, 0) != rlen)
+            break;
+        xtime_t end = xtime_read(XTIME_CLOCK) + DNS_TIMEOUT;
+        while (ret > 0) {
+            xtime_t left = end - xtime_read(XTIME_CLOCK);
+            if (left <= 0 || left > DNS_TIMEOUT)
+                break;
+            skb_t *skb = net_socket_pull(sock, NULL, 0, left);
+            if (skb == NULL)
+                continue;
+            ret = dns_response(&skb->buf[skb->pen], skb->length - skb->pen, request, rlen, ip);
+            kfree(skb);
+        }
+    }
+
+    net_socket_close(sock);
+    kfree(request);
+    return ret == 0 ? 0 : -1;
 }

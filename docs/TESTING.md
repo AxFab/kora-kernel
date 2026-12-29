@@ -15,6 +15,7 @@ make check TESTS="fs_ext2"      # Only one
 scripts/test-user.sh            # Programs of tests/user, on the kernel with QEMU
 scripts/test-user.sh -s -c 4    # Same, without the build, with 4 processors
 scripts/test-libm.sh            # openlibm and the FPU, on the kernel with QEMU
+scripts/test-net.sh             # Network and driver e1000, on the kernel with QEMU
 scripts/test-disk.sh            # Drivers ata and ext2 with disk images, on the kernel with QEMU
 ```
 
@@ -84,6 +85,10 @@ The interactive netowrk test program is capable to instantiate several network s
 
 > _Update on 2023-05-11_: Currently I tested DHCP, ARP and ping command of ICMP. I also have a proper implementation for UDP sockets.
 
+
+The scenarios `net_udp1`, `net_ping1`, `net_dhcp0`, `net_dns0` and `net_fuzz0` cover the sizes of the messages, the lost packets, the leases, the domains and the damaged packets.
+
+`scripts/test-net.sh` checks the same stack on the kernel, with the driver e1000. The packets are saved on `build/net/network.pcap`, to be read with Wireshark.
 
 ## Tasks (threads and processes)
 

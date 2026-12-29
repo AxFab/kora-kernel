@@ -126,6 +126,7 @@ EXPORT_SYMBOL(sem_destroy, 0);
 EXPORT_SYMBOL(sem_acquire, 0);
 EXPORT_SYMBOL(sem_acquire_many, 0);
 EXPORT_SYMBOL(sem_tryacquire, 0);
+EXPORT_SYMBOL(sem_timedacquire, 0);
 EXPORT_SYMBOL(sem_release, 0);
 EXPORT_SYMBOL(sem_release_many, 0);
 EXPORT_SYMBOL(sem_drain, 0);

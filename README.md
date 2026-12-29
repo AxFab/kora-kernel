@@ -88,7 +88,7 @@ The kernel provide numerous types of files and devices: block devices, char devi
 
 All those files and devices can be access through an evolved VFS (virtual file system) with good caching facilities.
 
-The network stack support the protocols: Ethernet, ARP, IPv4, ICMP, DHCP, UDP, ~~TCP, DNS and NTP~~.
+The network stack support the protocols: Ethernet, ARP, IPv4, ICMP, DHCP, UDP, DNS, ~~TCP and NTP~~.
 The kernel provided a basic DHCP client which allow for automatic IP configuration.
 
 

@@ -30,28 +30,10 @@ PACK(struct icmp_header {
     uint32_t data;
 });
 
-struct icmp_ping {
-    mtx_t mtx;
-    cnd_t cnd;
-    uint32_t data;
-    uint16_t id;
-    xtime_t time;
-    char *buf;
-    int len;
-    bool received;
-};
-
 #define ICMP_PONG 0
 #define ICMP_PING 8
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
-
-static void icmp_forget_with(ip4_info_t *info, net_qry_t *qry)
-{
-    splock_lock(&info->qry_lock);
-    bbtree_remove(&info->qry_pings, qry->bnode.value);
-    splock_unlock(&info->qry_lock);
-}
 
 /* Build and send an ICMP packet from provided parameters */
 static int icmp_packet(ifnet_t *ifnet, ip4_route_t *route, int type, int code, uint32_t data, const char *buf, int len)
@@ -60,81 +42,76 @@ static int icmp_packet(ifnet_t *ifnet, ip4_route_t *route, int type, int code, u
     skb_t *skb = net_packet(ifnet);
     if (unlikely(skb == NULL))
         return -1;
-    if (ip4_header(skb, route, IP4_ICMP, len + sizeof(icmp_header_t), 0, 0) != 0)
+    if (ip4_header(skb, route, IP4_ICMP, len + sizeof(icmp_header_t)) != 0)
         return net_skb_trash(skb);
 
     net_log(skb, ",icmp");
     icmp_header_t *header = net_skb_reserve(skb, sizeof(icmp_header_t));
     if (unlikely(header == NULL)) {
         net_log(skb, ":Unexpected end of data");
-        return -1;
+        return net_skb_trash(skb);
     }
 
     header->type = type;
     header->code = code;
     header->data = data;
     header->checksum = 0;
-    header->checksum = ip4_checksum((void*)header, sizeof(icmp_header_t));
-    if (len > 0)
-        net_skb_write(skb, buf, len);
+    if (len > 0 && net_skb_write(skb, buf, len) != 0)
+        return net_skb_trash(skb);
+    header->checksum = ip4_checksum(header, sizeof(icmp_header_t) + len);
     return net_skb_send(skb);
 }
 
 /* Handle an ICMP package and respond if required */
-int icmp_receive(skb_t *skb, unsigned length)
+int icmp_receive(skb_t *skb, const ip4_header_t *ip, unsigned length, bool broadcast)
 {
     assert(skb && skb->ifnet);
     net_log(skb, ",icmp");
     icmp_header_t *header = net_skb_reserve(skb, sizeof(icmp_header_t));
-    if (header == NULL) {
+    if (header == NULL || length < sizeof(icmp_header_t)) {
         net_log(skb, ":Unexpected end of data");
         return -1;
     }
 
-    length -= sizeof(icmp_header_t);
-    char *buf = NULL;
-    if (length > 0)
-        buf = net_skb_reserve(skb, length);
+    if (ip4_checksum(header, length) != 0) {
+        net_log(skb, ":Bad checksum");
+        return -1;
+    }
 
-    if (header->type == ICMP_PING) {
+    length -= sizeof(icmp_header_t);
+    const char *buf = (const char *)&skb->buf[skb->pen];
+    ip4_info_t *info = ip4_readinfo(skb->ifnet);
+
+    // Never respond to a broadcast, everybody would do so
+    if (header->type == ICMP_PING && !broadcast) {
         ip4_route_t route;
-        memcpy(route.ip, &skb->addr[skb->addrlen - IP4_ALEN], IP4_ALEN);
+        memset(&route, 0, sizeof(route));
+        memcpy(route.ip, ip->source, IP4_ALEN);
+        memcpy(route.src, ip->target, IP4_ALEN);
         route.net = skb->ifnet;
-        route.ttl = ip4_readinfo(skb->ifnet)->ttl;
+        route.ttl = info->ttl;
         if (route.net->protocol == NET_AF_ETH)
             memcpy(route.addr, skb->addr, ETH_ALEN);
-        else if (route.net->protocol == NET_AF_LO)
-            return -1;
         icmp_packet(skb->ifnet, &route, ICMP_PONG, 0, header->data, buf, length);
 
     } else if (header->type == ICMP_PONG) {
-        ip4_info_t *info = ip4_readinfo(skb->ifnet);
-        // uint16_t id = header->data & 0xFFFF;
-        // uint32_t data = header->data;
-        splock_lock(&info->qry_lock);
-        net_qry_t *qry = bbtree_search_eq(&info->qry_pings, header->data, net_qry_t, bnode);
-        if (qry != NULL)
-            bbtree_remove(&info->qry_pings, qry->bnode.value);
-        splock_unlock(&info->qry_lock);
-
+        net_qry_t *qry;
+        mtx_lock(&info->qry_lock);
+        for ll_each(&info->qry_pings, qry, net_qry_t, lnode) {
+            if (qry->key == header->data)
+                break;
+        }
         if (qry != NULL) {
             // Check the payload!
-            bool match = true;
-            if (qry->len > 0) {
-                unsigned len = MIN3(qry->len, length, NET_MAX_RESPONSE);
-                match = length == len && buf != NULL && memcmp(qry->res, buf, len) == 0;
-                qry->len = len;
-                if (buf != NULL)
-                    memcpy(qry->res, buf, len);
-                else
-                    qry->len = 0;
-            }
-            mtx_lock(&qry->mtx);
+            ll_remove(&info->qry_pings, &qry->lnode);
+            qry->elapsed = xtime_read(XTIME_CLOCK) - qry->start;
+            qry->success = qry->len == length && memcmp(qry->res, buf, length) == 0;
+            qry->len = MIN(length, NET_MAX_RESPONSE);
+            memcpy(qry->res, buf, qry->len);
             qry->received = true;
-            qry->success = match;
-            cnd_signal(&qry->cnd);
-            mtx_unlock(&qry->mtx);
+            cnd_broadcast(&info->qry_cnd);
         }
+        mtx_unlock(&info->qry_lock);
     }
 
     kfree(skb);
@@ -143,50 +120,39 @@ int icmp_receive(skb_t *skb, unsigned length)
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
 
-/* Send a PING request to the following IP route */
+/* Send a PING request to the following IP route, `icmp_wait` must follow if there is a query */
 int icmp_ping(ip4_route_t *route, const char *buf, unsigned len, net_qry_t *qry)
 {
-    if (route == NULL)
+    if (route == NULL || route->net == NULL)
         return -1;
-    uint16_t id = rand16();
-    short seq = 1;
-    uint32_t data = id | (seq << 16);
+    uint16_t seq = 1;
+    uint32_t data = rand16() | (htons(seq) << 16);
     ip4_info_t *info = ip4_readinfo(route->net);
 
     if (qry != NULL) {
+        // The payload is kept in order to check the response
+        if (len > NET_MAX_RESPONSE)
+            return -1;
         memset(qry, 0, sizeof(net_qry_t));
-        cnd_init(&qry->cnd);
-        mtx_init(&qry->mtx, mtx_plain);
         qry->start = xtime_read(XTIME_CLOCK);
-        if (len > 0) {
-            len = MIN(len, NET_MAX_RESPONSE);
-            qry->len = len;
-            memcpy(qry->res, buf, len);
-        }
-
-        splock_lock(&info->qry_lock);
-        qry->bnode.value = data;
-        bbtree_insert(&info->qry_pings, &qry->bnode);
-        splock_unlock(&info->qry_lock);
-        mtx_lock(&qry->mtx);
+        qry->len = len;
+        memcpy(qry->res, buf, len);
+        qry->key = data;
+        mtx_lock(&info->qry_lock);
+        ll_append(&info->qry_pings, &qry->lnode);
+        mtx_unlock(&info->qry_lock);
     }
 
-    int ret = icmp_packet(route->net, route, ICMP_PING, 0, data, buf, len);
-    if (ret == 0)
+    if (icmp_packet(route->net, route, ICMP_PING, 0, data, buf, len) == 0)
         return 0;
-
-    if (qry != NULL) {
-        mtx_unlock(&qry->mtx);
-        icmp_forget_with(info, qry);
-    }
-
+    if (qry != NULL)
+        ip4_qry_wait(info, &info->qry_pings, qry, 0);
     return -1;
 }
 
-/* Unregistered a timedout ARP query */
-void icmp_forget(ip4_route_t *route, net_qry_t *qry)
+/* Wait for the response of a PING request, and forget the query */
+int icmp_wait(ip4_route_t *route, net_qry_t *qry, xtime_t delay)
 {
     ip4_info_t *info = ip4_readinfo(route->net);
-    assert(info != NULL && qry != NULL);
-    icmp_forget_with(info, qry);
+    return ip4_qry_wait(info, &info->qry_pings, qry, delay);
 }

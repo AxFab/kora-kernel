@@ -26,6 +26,7 @@
 void lo_link(ifnet_t *net)
 {
     net->flags |= NET_CONNECTED;
+    net_event(net, NET_EV_LINK, 0);
 }
 
 int lo_send(ifnet_t *net, skb_t *skb)
@@ -62,7 +63,10 @@ static lo_info_t *lo_readinfo(netstack_t *stack)
 static net_recv_t lo_receiver(netstack_t *stack, uint16_t protocol)
 {
     lo_info_t *info = lo_readinfo(stack);
-    return hmp_get(&info->recv_map, (char *)&protocol, sizeof(uint16_t));
+    splock_lock(&info->lock);
+    net_recv_t recv = hmp_get(&info->recv_map, (char *)&protocol, sizeof(uint16_t));
+    splock_unlock(&info->lock);
+    return recv;
 }
 
 /* Registers a new protocol capable of using loopback */
@@ -123,7 +127,10 @@ int lo_receive(skb_t *skb)
     uint16_t protocol;
     uint16_t port;
     net_skb_read(skb, &port, sizeof(uint16_t));
-    net_skb_read(skb, &protocol, sizeof(uint16_t));
+    if (net_skb_read(skb, &protocol, sizeof(uint16_t)) != 0) {
+        net_log(skb, ":Unexpected end of data");
+        return -1;
+    }
     skb->addrlen = 0;
 
     netstack_t *stack = skb->ifnet->stack;
@@ -134,18 +141,6 @@ int lo_receive(skb_t *skb)
     }
 
     return recv(skb);
-}
-
-int lo_destroy(netstack_t *stack)
-{
-    nproto_t *proto = net_protocol(stack, NET_AF_LO);
-    lo_info_t *info = proto->data;
-    if (info->recv_map.count > 0)
-        return -1;
-    kfree(info);
-    hmp_destroy(&info->recv_map);
-    kfree(proto);
-    return 0;
 }
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
@@ -184,7 +179,9 @@ int lo_setup(netstack_t *stack)
     proto->teardown = lo_teardown;
     net_set_protocol(stack, NET_AF_LO, proto);
 
-    net_device(stack, NET_AF_LO, NULL, &lo_ops, NULL);
+    // There is no cable, it's always connected
+    ifnet_t *net = net_device(stack, NET_AF_LO, NULL, &lo_ops, NULL);
+    lo_link(net);
     return 0;
 }
 

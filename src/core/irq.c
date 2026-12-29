@@ -137,7 +137,7 @@ void irq_unregister(int no, irq_handler_t func, void *data)
     irq_record_t *record;
     splock_lock(&irqv[no].lock);
     for ll_each(&irqv[no].list, record, irq_record_t, node) {
-        if (record->func == func || record->data == data) {
+        if (record->func == func && record->data == data) {
             ll_remove(&irqv[no].list, &record->node);
             kfree(record);
             break;

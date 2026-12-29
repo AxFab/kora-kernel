@@ -36,6 +36,7 @@
 #define DHCP_RELEASE 7
 #define DHCP_INFORM 8
 
+#define DHCP_OPT_PAD 0
 #define DHCP_OPT_SUBNETMASK 1
 #define DHCP_OPT_ROUTER 3
 #define DHCP_OPT_DNSIP 6
@@ -51,20 +52,46 @@
 #define DHCP_OPT_REBINDINGTIME 59
 #define DHCP_OPT_VENDOR 60
 #define DHCP_OPT_CLIENTMAC 61
+#define DHCP_OPT_END 255
 
 typedef struct dhcp_header dhcp_header_t;
 typedef struct dhcp_msg dhcp_msg_t;
 typedef struct dhcp_lease dhcp_lease_t;
 
+#define DHCP_MAX_LEASES 16
+#define DHCP_FIRST_HOST 4 // Number of the first address we give on the network
+#define DHCP_MIN_LENGTH 300 // Smaller packets might be lost by old equipments
+#define DHCP_MAX_OPTIONS 128
+#define DHCP_TRIES 3 // To send a request, before looking for another server
+#define DHCP_BROADCAST_FLAG htons(0x8000)
+
+#define SECONDS(n) ((xtime_t)(n) * 1000000LL)
+
+/* The address given by our server to one of its clients */
+struct dhcp_lease {
+    uint8_t mac[ETH_ALEN];
+    uint8_t ip[IP4_ALEN];
+    xtime_t expired; // Nobody has it when zero
+};
+
+/* Mode of the client:
+ *   0 - Doesn't run
+ *   DHCP_DISCOVER - Looks for a server
+ *   DHCP_REQUEST - Asks for the address of an offer
+ *   DHCP_PACK - Has an address
+ */
 struct dhcp_info {
     int mode;
+    int tries;
     uint32_t transaction;
     xtime_t last_request;
     xtime_t expire;
     xtime_t renewal;
+    uint8_t ip[IP4_ALEN]; // Address offered
+    uint8_t server[IP4_ALEN];
     splock_t lock;
 
-    dhcp_lease_t *lease_range[16];
+    dhcp_lease_t leases[DHCP_MAX_LEASES];
 };
 
 PACK(struct dhcp_header {
@@ -89,21 +116,19 @@ PACK(struct dhcp_header {
 struct dhcp_msg {
     int mode;
     uint32_t uid;
-    uint64_t qry;
-    uint8_t chaddr[16];
-    uint8_t yiaddr[4];
-
-    uint8_t siaddr[4];
-    uint8_t submsk[4];
-    uint8_t gateway[4];
+    bool broadcast; // The client can't receive anything else
+    uint8_t chaddr[ETH_ALEN];
+    uint8_t ciaddr[IP4_ALEN]; // Address used by the client
+    uint8_t yiaddr[IP4_ALEN]; // Address given to the client
+    uint8_t qryip[IP4_ALEN]; // Address requested by the client
+    uint8_t server[IP4_ALEN];
+    uint8_t submsk[IP4_ALEN];
+    uint8_t gateway[IP4_ALEN];
+    uint8_t dns[IP4_ALEN];
     uint32_t lease_time;
 };
 
-struct dhcp_lease {
-    uint8_t ip[4];
-    uint8_t sr[4];
-    xtime_t expired;
-};
+static const uint8_t dhcp_none[IP4_ALEN] = { 0 };
 
 static char dhcp2boot[] = {
     0,
@@ -124,326 +149,401 @@ static dhcp_info_t *dhcp_readinfo(ifnet_t *ifnet)
 {
     ip4_info_t *ipinfo = ip4_readinfo(ifnet);
     assert(ipinfo != NULL);
-    dhcp_info_t *info = ipinfo->dhcp;
-    if (info == NULL) {
-        info = kalloc(sizeof(dhcp_info_t));
-        info->mode = 0;
-        info->last_request = 0;
-        splock_init(&info->lock);
-        ipinfo->dhcp = info;
-    }
-    return info;
+    if (ipinfo->dhcp != NULL)
+        return ipinfo->dhcp;
+    dhcp_info_t *info = kalloc(sizeof(dhcp_info_t));
+    splock_init(&info->lock);
+    if (atomic_ptr_cmpxchg((void *)&ipinfo->dhcp, NULL, info) != NULL)
+        kfree(info); // Somebody else was faster
+    return ipinfo->dhcp;
 }
 
-static void dhcp_parse_msg(dhcp_msg_t *msg, skb_t *skb, dhcp_header_t *header)
+/* Read the first address of an option */
+static void dhcp_read_address(uint8_t *ip, const uint8_t *value, unsigned len)
 {
-    msg->uid = header->xid;
-    memcpy(msg->chaddr, header->chaddr, ETH_ALEN);
-    memcpy(msg->yiaddr, header->yiaddr, IP4_ALEN);
-    memcpy(msg->siaddr, header->siaddr, IP4_ALEN);
-    memcpy(msg->gateway, header->giaddr, IP4_ALEN);
+    if (len >= IP4_ALEN)
+        memcpy(ip, value, IP4_ALEN);
+}
 
-    int i;
-    uint8_t type;
-    uint8_t len;
-    uint8_t value[32];
-    for (;;) {
-        if (net_skb_read(skb, &type, 1) != 0 || type == 0xff)
-            return;
-        net_skb_read(skb, &len, 1);
-        net_skb_read(skb, value, len);
+/* Read the content of a message, returns -1 if it's malformed */
+static int dhcp_parse_msg(dhcp_msg_t *msg, skb_t *skb, const dhcp_header_t *header)
+{
+    memset(msg, 0, sizeof(dhcp_msg_t));
+    msg->uid = header->xid;
+    msg->broadcast = (header->flags & DHCP_BROADCAST_FLAG) != 0;
+    memcpy(msg->chaddr, header->chaddr, ETH_ALEN);
+    memcpy(msg->ciaddr, header->ciaddr, IP4_ALEN);
+    memcpy(msg->yiaddr, header->yiaddr, IP4_ALEN);
+
+    uint8_t type, len;
+    uint8_t value[255];
+    while (skb->pen < skb->length) {
+        if (net_skb_read(skb, &type, 1) != 0)
+            return -1;
+        if (type == DHCP_OPT_END)
+            break;
+        if (type == DHCP_OPT_PAD)
+            continue;
+        if (net_skb_read(skb, &len, 1) != 0 || net_skb_read(skb, value, len) != 0)
+            return -1;
 
         switch (type) {
         case DHCP_OPT_MSGTYPE:
-            msg->mode = value[0];
+            if (len >= 1)
+                msg->mode = value[0];
             break;
-        case DHCP_OPT_CLIENTMAC:
-            memcpy(msg->chaddr, &value[1], ETH_ALEN);
-            break;
-        case DHCP_OPT_QRYLIST:
-            msg->qry = 0;
-            for (i = 0; i < len; ++i) {
-                if (value[0] < 64)
-                    msg->qry |= (1ULL << value[0]);
-            }
-            break;
-
         case DHCP_OPT_QRYIP:
-            memcpy(msg->yiaddr, value, IP4_ALEN);
+            dhcp_read_address(msg->qryip, value, len);
             break;
         case DHCP_OPT_SERVERIP:
-            memcpy(msg->siaddr, value, IP4_ALEN);
+            dhcp_read_address(msg->server, value, len);
             break;
         case DHCP_OPT_SUBNETMASK:
-            memcpy(msg->submsk, value, IP4_ALEN);
+            dhcp_read_address(msg->submsk, value, len);
             break;
         case DHCP_OPT_ROUTER:
-            memcpy(msg->gateway, value, IP4_ALEN);
+            dhcp_read_address(msg->gateway, value, len);
+            break;
+        case DHCP_OPT_DNSIP:
+            dhcp_read_address(msg->dns, value, len);
             break;
         case DHCP_OPT_LEASETIME:
-            msg->lease_time = htonl(*((uint32_t *)(value)));
+            if (len >= sizeof(uint32_t)) {
+                memcpy(&msg->lease_time, value, sizeof(uint32_t));
+                msg->lease_time = ntohl(msg->lease_time);
+            }
+            break;
         }
     }
-}
 
-static void dhcp_clean_msg(dhcp_msg_t *msg)
-{
-
-}
-
-// -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
-
-static void dhcp_option_value(skb_t *skb, uint8_t typ, uint8_t len, uint8_t val)
-{
-    uint8_t option[3];
-    option[0] = typ;
-    option[1] = len;
-    option[2] = val;
-    net_skb_write(skb, option, 3);
-}
-
-static void dhcp_option_buf(skb_t *skb, uint8_t typ, uint8_t len, const void *buf)
-{
-    uint8_t option[2];
-    option[0] = typ;
-    option[1] = len;
-    net_skb_write(skb, option, 2);
-    net_skb_write(skb, buf, len);
-}
-
-static int dhcp_opts_length_req(ifnet_t *net, dhcp_lease_t *lease)
-{
-    int len = 0;
-    len += 5 + 2;
-    if (lease)
-        len += 6 + 6;
-    return len;
-}
-
-static int dhcp_opts_write_req(ifnet_t *net, skb_t *skb, dhcp_lease_t *lease)
-{
-    uint8_t option[12];
-
-    if (lease) {
-        dhcp_option_buf(skb, DHCP_OPT_QRYIP, IP4_ALEN, lease->ip);
-        dhcp_option_buf(skb, DHCP_OPT_SERVERIP, IP4_ALEN, lease->sr);
-    }
-
-    // HOSTNAME
-
-    option[0] = DHCP_OPT_QRYLIST;
-    option[1] = 5;
-    option[2] = DHCP_OPT_SUBNETMASK;
-    option[3] = DHCP_OPT_DOMAIN;
-    option[4] = DHCP_OPT_ROUTER;
-    option[5] = DHCP_OPT_DNSIP;
-    option[6] = DHCP_OPT_LEASETIME;
-    net_skb_write(skb, option, option[1] + 2);
-    return 0;
-}
-
-static int dhcp_opts_length_res(ifnet_t *net, dhcp_lease_t *lease)
-{
-    int len = 0;
-    len += 6 + 6 + 6;
-    if (lease)
-        len += 6;
-    return len;
-}
-
-static int dhcp_opts_write_res(ifnet_t *net, skb_t *skb, dhcp_lease_t *lease)
-{
-    // dhcp_info_t *info = dhcp_readinfo(net);
-    ip4_info_t *ip4 = ip4_readinfo(net);
-
-    dhcp_option_buf(skb, DHCP_OPT_SERVERIP, IP4_ALEN, ip4->subnet.address);
-    dhcp_option_buf(skb, DHCP_OPT_SUBNETMASK, IP4_ALEN, ip4->subnet.submask);
-    dhcp_option_buf(skb, DHCP_OPT_ROUTER, IP4_ALEN, ip4->subnet.gateway);
-
-    // TODO - Add the domain if we have one.
-
-    if (lease) {
-        uint32_t leasetime = htonl(DHCP_LEASE_DURATION);
-        dhcp_option_buf(skb, DHCP_OPT_LEASETIME, sizeof(uint32_t), &leasetime);
-    }
-
-    return 0;
+    if (msg->mode < DHCP_DISCOVER || msg->mode > DHCP_INFORM)
+        return -1;
+    return header->opcode == dhcp2boot[msg->mode] ? 0 : -1;
 }
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
+
+/* Write an option, and returns the length used */
+static int dhcp_option(uint8_t *opts, uint8_t type, uint8_t len, const void *value)
+{
+    opts[0] = type;
+    opts[1] = len;
+    memcpy(&opts[2], value, len);
+    return len + 2;
+}
+
+/* Write the options of a client. The message has the address we would like to have, if any */
+static int dhcp_opts_write_req(uint8_t *opts, const dhcp_msg_t *msg)
+{
+    static const uint8_t query[] = {
+        DHCP_OPT_SUBNETMASK, DHCP_OPT_DOMAIN, DHCP_OPT_ROUTER, DHCP_OPT_DNSIP, DHCP_OPT_LEASETIME
+    };
+    int len = 0;
+    if (memcmp(msg->qryip, dhcp_none, IP4_ALEN) != 0)
+        len += dhcp_option(&opts[len], DHCP_OPT_QRYIP, IP4_ALEN, msg->qryip);
+    if (memcmp(msg->server, dhcp_none, IP4_ALEN) != 0)
+        len += dhcp_option(&opts[len], DHCP_OPT_SERVERIP, IP4_ALEN, msg->server);
+    // TODO -- HOSTNAME
+    len += dhcp_option(&opts[len], DHCP_OPT_QRYLIST, sizeof(query), query);
+    return len;
+}
+
+/* Write the options of a server */
+static int dhcp_opts_write_res(uint8_t *opts, const dhcp_msg_t *msg)
+{
+    int len = dhcp_option(opts, DHCP_OPT_SERVERIP, IP4_ALEN, msg->server);
+    if (msg->mode == DHCP_PNACK)
+        return len;
+
+    uint32_t leasetime = htonl(msg->lease_time);
+    len += dhcp_option(&opts[len], DHCP_OPT_LEASETIME, sizeof(uint32_t), &leasetime);
+    len += dhcp_option(&opts[len], DHCP_OPT_SUBNETMASK, IP4_ALEN, msg->submsk);
+    if (memcmp(msg->gateway, dhcp_none, IP4_ALEN) != 0)
+        len += dhcp_option(&opts[len], DHCP_OPT_ROUTER, IP4_ALEN, msg->gateway);
+    if (memcmp(msg->dns, dhcp_none, IP4_ALEN) != 0)
+        len += dhcp_option(&opts[len], DHCP_OPT_DNSIP, IP4_ALEN, msg->dns);
+    // TODO -- Add the domain if we have one.
+    return len;
+}
 
 /* Build and send a new DHCP packet */
-static int dhcp_packet(ifnet_t *net, ip4_route_t *route, uint32_t uid, int mode, dhcp_lease_t *lease)
+static int dhcp_packet(ifnet_t *net, ip4_route_t *route, const dhcp_msg_t *msg)
 {
-    int opcode = dhcp2boot[mode];
+    static const char vendor[] = "KoraOS";
+    int opcode = dhcp2boot[msg->mode];
+    uint8_t opts[DHCP_MAX_OPTIONS];
+    uint8_t mode = msg->mode;
+    uint8_t mac[ETH_ALEN + 1] = { 1 };
+    memcpy(&mac[1], msg->chaddr, ETH_ALEN);
 
-    int packet_length = sizeof(dhcp_header_t) + 3 + 9 + 8 + 1; // MSGTYPE, CLIENT, VENDOR, ?, END
-    if (opcode == BOOT_REQUEST)
-        packet_length += dhcp_opts_length_req(net, lease);
-    else
-        packet_length += dhcp_opts_length_res(net, lease);
+    int len = dhcp_option(opts, DHCP_OPT_MSGTYPE, 1, &mode);
+    if (opcode == BOOT_REQUEST) {
+        len += dhcp_option(&opts[len], DHCP_OPT_CLIENTMAC, ETH_ALEN + 1, mac);
+        len += dhcp_option(&opts[len], DHCP_OPT_VENDOR, sizeof(vendor) - 1, vendor);
+        len += dhcp_opts_write_req(&opts[len], msg);
+    } else
+        len += dhcp_opts_write_res(&opts[len], msg);
+    opts[len++] = DHCP_OPT_END;
+    while (len + sizeof(dhcp_header_t) < DHCP_MIN_LENGTH)
+        opts[len++] = DHCP_OPT_PAD;
+    assert(len <= DHCP_MAX_OPTIONS);
 
+    int length = sizeof(dhcp_header_t) + len;
+    int rport = opcode == BOOT_REQUEST ? IP4_PORT_DHCP_SRV : IP4_PORT_DHCP;
+    int lport = opcode == BOOT_REQUEST ? IP4_PORT_DHCP : IP4_PORT_DHCP_SRV;
     skb_t *skb = net_packet(net);
-    if (udp_header(skb, route, packet_length, IP4_PORT_DHCP, IP4_PORT_DHCP_SRV, 0, 0) != 0)
+    if (udp_header(skb, route, length, rport, lport) != 0)
         return net_skb_trash(skb);
 
     net_log(skb, ",dhcp");
     dhcp_header_t *header = net_skb_reserve(skb, sizeof(dhcp_header_t));
     if (header == NULL) {
         net_log(skb, ":Unexpected end of data");
-        return -1;
+        return net_skb_trash(skb);
     }
 
     memset(header, 0, sizeof(dhcp_header_t));
     header->opcode = opcode;
     header->htype = 1;
-    header->hlen = 6;
-    header->xid = uid;
-
-    ip4_info_t *info = ip4_readinfo(skb->ifnet);
-    memcpy(header->ciaddr, info->subnet.address, IP4_ALEN);
-    if (opcode == BOOT_REPLY)
-        memcpy(header->yiaddr, lease->ip, IP4_ALEN);
-    if (mode == DHCP_DISCOVER)
-        memset(header->siaddr, 0, IP4_ALEN);
-    else
-        memcpy(header->siaddr, opcode == BOOT_REQUEST ? route->ip : info->subnet.address, IP4_ALEN);
-    memcpy(&header->chaddr, opcode == BOOT_REQUEST ? net->hwaddr : route->addr, ETH_ALEN);
+    header->hlen = ETH_ALEN;
+    header->xid = msg->uid;
+    header->flags = msg->broadcast ? DHCP_BROADCAST_FLAG : 0;
+    memcpy(header->ciaddr, msg->ciaddr, IP4_ALEN);
+    memcpy(header->yiaddr, msg->yiaddr, IP4_ALEN);
+    memcpy(header->chaddr, msg->chaddr, ETH_ALEN);
     header->magic = DHCP_MAGIC;
-
-    // Write options
-    dhcp_option_value(skb, DHCP_OPT_MSGTYPE, 1, mode);
-
-    dhcp_option_value(skb, DHCP_OPT_CLIENTMAC, ETH_ALEN + 1, 1);
-    net_skb_write(skb, opcode == BOOT_REQUEST ? net->hwaddr : route->addr, ETH_ALEN);
-
-    const char *vendor = "KoraOS";
-    dhcp_option_buf(skb, DHCP_OPT_VENDOR, (uint8_t)strlen(vendor), vendor);
-
-    if (opcode == BOOT_REQUEST)
-        dhcp_opts_write_req(net, skb, lease);
-    else
-        dhcp_opts_write_res(net, skb, lease);
-
-    uint8_t end_of_options = 0xFF;
-    net_skb_write(skb, &end_of_options, 1);
-
-    udp_checksum(skb, route, packet_length);
+    net_skb_write(skb, opts, len);
+    udp_checksum(skb, route, length);
     return net_skb_send(skb);
 }
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
+// Server
+
+/* Send the response of a server */
+static void dhcp_respond(ifnet_t *net, const dhcp_msg_t *msg, int mode, const uint8_t *ip)
+{
+    ip4_subnet_t subnet;
+    if (!ip4_getsubnet(net, &subnet))
+        return;
+
+    dhcp_msg_t res;
+    memset(&res, 0, sizeof(res));
+    res.mode = mode;
+    res.uid = msg->uid;
+    res.broadcast = msg->broadcast;
+    memcpy(res.chaddr, msg->chaddr, ETH_ALEN);
+    memcpy(res.server, subnet.address, IP4_ALEN);
+
+    ip4_route_t route;
+    ip4_broadcast_route(net->stack, &route, net);
+    if (mode != DHCP_PNACK) {
+        memcpy(res.yiaddr, ip, IP4_ALEN);
+        memcpy(res.submsk, subnet.submask, IP4_ALEN);
+        memcpy(res.gateway, subnet.gateway, IP4_ALEN);
+        memcpy(res.dns, ip4_readmaster(net->stack)->dns, IP4_ALEN);
+        res.lease_time = ip4_readinfo(net)->lease_time;
+        if (!msg->broadcast) {
+            memcpy(route.ip, ip, IP4_ALEN);
+            memcpy(route.addr, msg->chaddr, ETH_ALEN);
+        }
+    }
+    dhcp_packet(net, &route, &res);
+}
+
+/* Look for the lease of a client. The lock must be held */
+static dhcp_lease_t *dhcp_find_lease(dhcp_info_t *info, const uint8_t *mac)
+{
+    for (int i = 0; i < DHCP_MAX_LEASES; ++i) {
+        if (info->leases[i].expired != 0 && memcmp(info->leases[i].mac, mac, ETH_ALEN) == 0)
+            return &info->leases[i];
+    }
+    return NULL;
+}
+
+/* Look for an available address: those never used, then those of an old lease. The lock must be held */
+static dhcp_lease_t *dhcp_new_lease(dhcp_info_t *info, const ip4_subnet_t *subnet, const uint8_t *mac)
+{
+    dhcp_lease_t *lease = NULL;
+    xtime_t now = xtime_read(XTIME_CLOCK);
+    uint32_t mask, address;
+    memcpy(&mask, subnet->submask, IP4_ALEN);
+    memcpy(&address, subnet->address, IP4_ALEN);
+    mask = ntohl(mask);
+    address = ntohl(address);
+    for (int i = 0; i < DHCP_MAX_LEASES; ++i) {
+        uint32_t host = DHCP_FIRST_HOST + i;
+        if (host >= ~mask || host == (address & ~mask))
+            continue; // Too big for this network, or that's our own
+        dhcp_lease_t *slot = &info->leases[i];
+        if (slot->expired > now || (lease != NULL && lease->expired <= slot->expired))
+            continue;
+        lease = slot;
+        uint32_t ip = htonl((address & mask) | host);
+        memcpy(lease->ip, &ip, IP4_ALEN);
+    }
+    if (lease != NULL)
+        memcpy(lease->mac, mac, ETH_ALEN);
+    return lease;
+}
 
 /* As a server, handle a DHCP_DISCOVERY message and propose an IP addresses */
 static void dhcp_on_discovery(ifnet_t *net, dhcp_msg_t *msg)
 {
     dhcp_info_t *info = dhcp_readinfo(net);
-    ip4_info_t *ip4 = ip4_readinfo(net);
-
-    dhcp_lease_t *lease = NULL;
-    // TODO
-    // Does this guy have choosed an IP ?
-    // If yes check availability (get lease)
-    // Is this configured (by MAC, by hostname...)
-
-    splock_lock(&info->lock);
-    int i, idx = -1;
-    for (i = 0; i < 16; ++i) {
-        if (info->lease_range[i] == NULL) {
-            idx = i;
-            break;
-        }
-    }
-
-    if (idx < 0) {
-        kprintf(-1, "No more IP available on thus sub-network\n");
-        splock_unlock(&info->lock);
+    ip4_subnet_t subnet;
+    uint8_t ip[IP4_ALEN];
+    if (!ip4_getsubnet(net, &subnet))
         return;
+
+    // A client always gets the same address
+    splock_lock(&info->lock);
+    dhcp_lease_t *lease = dhcp_find_lease(info, msg->chaddr);
+    if (lease == NULL)
+        lease = dhcp_new_lease(info, &subnet, msg->chaddr);
+    if (lease != NULL) {
+        // It's only reserved for a short time, until the request
+        lease->expired = MAX(lease->expired, xtime_read(XTIME_CLOCK) + SECONDS(30));
+        memcpy(ip, lease->ip, IP4_ALEN);
     }
-
-
-    // If not create a lease on new IP
-    lease = kalloc(sizeof(dhcp_lease_t));
-    memcpy(lease->ip, ip4->subnet.address, IP4_ALEN);
-    lease->ip[3] = idx + 4;
-    lease->expired = xtime_read(XTIME_CLOCK) + SEC_TO_USEC(DHCP_LEASE_DURATION);
-    info->lease_range[idx] = lease;
-
     splock_unlock(&info->lock);
 
-    ip4_route_t route;
-    memcpy(route.ip, lease->ip, IP4_ALEN);
-    memcpy(route.addr, msg->chaddr, ETH_ALEN);
-    route.ttl = ip4->ttl;
-    route.net = net;
-    dhcp_packet(net, &route, msg->uid, DHCP_OFFER, lease);
+    if (lease == NULL)
+        kprintf(-1, "No more IP available on this sub-network\n");
+    else
+        dhcp_respond(net, msg, DHCP_OFFER, ip);
 }
 
 /* As a server, handle DHCP_REQUEST and give lease for the requested IP */
 static void dhcp_on_request(ifnet_t *net, dhcp_msg_t *msg)
 {
     dhcp_info_t *info = dhcp_readinfo(net);
-    ip4_info_t *ip4 = ip4_readinfo(net);
-
-    dhcp_lease_t *lease = info->lease_range[msg->yiaddr[3] - 4];
-    if (lease == NULL) {
-        ip4_route_t route;
-        ip4_broadcast_route(net->stack, &route, net);
-        dhcp_packet(net, &route, msg->uid, DHCP_PNACK, NULL);
+    ip4_subnet_t subnet;
+    if (!ip4_getsubnet(net, &subnet))
         return;
+    bool other = memcmp(msg->server, dhcp_none, IP4_ALEN) != 0 && memcmp(msg->server, subnet.address, IP4_ALEN) != 0;
+
+    // A client which already uses its address doesn't write it as an option
+    uint8_t ip[IP4_ALEN];
+    bool known = memcmp(msg->qryip, dhcp_none, IP4_ALEN) != 0;
+    memcpy(ip, known ? msg->qryip : msg->ciaddr, IP4_ALEN);
+
+    splock_lock(&info->lock);
+    dhcp_lease_t *lease = dhcp_find_lease(info, msg->chaddr);
+    bool valid = lease != NULL && memcmp(lease->ip, ip, IP4_ALEN) == 0;
+    if (other && lease != NULL)
+        lease->expired = 1; // The client selected another server
+    else if (valid)
+        lease->expired = xtime_read(XTIME_CLOCK) + SECONDS(ip4_readinfo(net)->lease_time);
+    splock_unlock(&info->lock);
+
+    if (!other)
+        dhcp_respond(net, msg, valid ? DHCP_PACK : DHCP_PNACK, ip);
+}
+
+/* As a server, handle DHCP_RELEASE or DHCP_DECLINE */
+static void dhcp_on_release(ifnet_t *net, dhcp_msg_t *msg)
+{
+    dhcp_info_t *info = dhcp_readinfo(net);
+    splock_lock(&info->lock);
+    dhcp_lease_t *lease = dhcp_find_lease(info, msg->chaddr);
+    if (lease != NULL && msg->mode == DHCP_RELEASE)
+        lease->expired = 1; // Still the preferred one of this client
+    else if (lease != NULL) {
+        // Somebody else uses this address, don't give it for a while
+        memset(lease->mac, 0, ETH_ALEN);
+        lease->expired = xtime_read(XTIME_CLOCK) + SECONDS(DHCP_LEASE_DURATION);
     }
+    splock_unlock(&info->lock);
+}
 
-    // TODO -- Get lease, check it's been proposed, check time is OK, check the state is at proposal...
+// -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
+// Client
 
+/* Send a request, according to the state of the client */
+static int dhcp_query(ifnet_t *net, dhcp_info_t *info)
+{
+    dhcp_msg_t msg;
     ip4_route_t route;
-    memcpy(route.ip, lease->ip, IP4_ALEN);
-    memcpy(route.addr, msg->chaddr, ETH_ALEN);
-    route.ttl = ip4->ttl;
-    route.net = net;
-    dhcp_packet(net, &route, msg->uid, DHCP_PACK, lease);
+    memset(&msg, 0, sizeof(msg));
+    memcpy(msg.chaddr, net->hwaddr, ETH_ALEN);
+    ip4_broadcast_route(net->stack, &route, net);
+
+    splock_lock(&info->lock);
+    info->tries++;
+    info->last_request = xtime_read(XTIME_CLOCK);
+    msg.uid = info->transaction;
+    msg.mode = info->mode == DHCP_DISCOVER ? DHCP_DISCOVER : DHCP_REQUEST;
+    if (info->mode == DHCP_REQUEST) {
+        memcpy(msg.qryip, info->ip, IP4_ALEN);
+        memcpy(msg.server, info->server, IP4_ALEN);
+    } else if (info->mode == DHCP_PACK)
+        memcpy(msg.ciaddr, info->ip, IP4_ALEN); // To renew the lease
+    splock_unlock(&info->lock);
+    return dhcp_packet(net, &route, &msg);
 }
 
 /* As client, handle the recepion of a DHCP_OFFER message which propose an IP address */
 static void dhcp_on_offer(ifnet_t *net, dhcp_msg_t *msg)
 {
     dhcp_info_t *info = dhcp_readinfo(net);
-
-    // Ignore unsolicited packets
-    if (msg->uid != info->transaction || info->mode != DHCP_DISCOVER) // || REQUEST
+    if (ip4_identify(msg->yiaddr) <= 0 || memcmp(msg->server, dhcp_none, IP4_ALEN) == 0)
         return;
 
-    // TODO -- Check proposal validity
-    // TODO -- If not interested, decline ASAP
-
+    // Ignore unsolicited packets
     splock_lock(&info->lock);
-    info->mode = DHCP_REQUEST;
-    info->last_request = xtime_read(XTIME_CLOCK);
+    bool expected = msg->uid == info->transaction && info->mode == DHCP_DISCOVER;
+    if (expected) {
+        info->mode = DHCP_REQUEST;
+        info->tries = 0;
+        memcpy(info->ip, msg->yiaddr, IP4_ALEN);
+        memcpy(info->server, msg->server, IP4_ALEN);
+    }
     splock_unlock(&info->lock);
-
-    dhcp_lease_t lease;
-    memcpy(lease.ip, msg->yiaddr, IP4_ALEN);
-    memcpy(lease.sr, msg->siaddr, IP4_ALEN);
-
-    ip4_route_t route;
-    ip4_broadcast_route(net->stack, &route, net);
-    dhcp_packet(net, &route, msg->uid, DHCP_REQUEST, &lease);
+    if (expected)
+        dhcp_query(net, info);
 }
 
-/* As client, handle the recepion of a DHCP_NACK message by taking the proposed lease */
-static void dhcp_on_ack(ifnet_t *ifnet, dhcp_msg_t *msg)
+/* As client, handle the recepion of a DHCP_ACK message by taking the proposed lease */
+static void dhcp_on_ack(ifnet_t *net, dhcp_msg_t *msg)
 {
-    dhcp_info_t *info = dhcp_readinfo(ifnet);
-    // ip4_info_t *ip4 = ip4_readinfo(ifnet);
-
-    // Ignore unsolicited packets
-    if (msg->uid != info->transaction || info->mode != DHCP_REQUEST)
+    dhcp_info_t *info = dhcp_readinfo(net);
+    if (msg->lease_time == 0)
         return;
 
-    ip4_setip(ifnet, msg->yiaddr, msg->submsk, msg->gateway);
-    info->mode = DHCP_PACK;
-    info->last_request = xtime_read(XTIME_CLOCK);
-    info->expire = info->last_request + SEC_TO_USEC(msg->lease_time);
-    info->renewal = info->last_request + SEC_TO_USEC(msg->lease_time / 2);
+    // Ignore unsolicited packets
+    splock_lock(&info->lock);
+    bool renew = info->mode == DHCP_PACK && info->tries > 0;
+    bool expected = msg->uid == info->transaction && (info->mode == DHCP_REQUEST || renew);
+    expected = expected && memcmp(info->ip, msg->yiaddr, IP4_ALEN) == 0;
+    if (expected) {
+        // The lease starts when we asked for it
+        info->mode = DHCP_PACK;
+        info->tries = 0;
+        info->expire = info->last_request + SECONDS(msg->lease_time);
+        info->renewal = info->last_request + SECONDS(msg->lease_time) / 2;
+    }
+    splock_unlock(&info->lock);
+    if (!expected)
+        return;
+
+    if (memcmp(msg->dns, dhcp_none, IP4_ALEN) != 0)
+        memcpy(ip4_readmaster(net->stack)->dns, msg->dns, IP4_ALEN);
+    ip4_subnet_t subnet;
+    if (!renew || !ip4_getsubnet(net, &subnet) || memcmp(subnet.address, msg->yiaddr, IP4_ALEN) != 0)
+        ip4_setip(net, msg->yiaddr, msg->submsk, msg->gateway);
+}
+
+/* Forget our address, and look for a new one */
+static int dhcp_restart(ifnet_t *net, dhcp_info_t *info)
+{
+    splock_lock(&info->lock);
+    info->mode = DHCP_DISCOVER;
+    info->tries = 0;
+    info->transaction = rand32();
+    splock_unlock(&info->lock);
+    ip4_unsetip(net);
+    return dhcp_query(net, info);
 }
 
 /* As client, handle the recepion of a DHCP_NACK message */
@@ -452,10 +552,11 @@ static void dhcp_on_nack(ifnet_t *net, dhcp_msg_t *msg)
     dhcp_info_t *info = dhcp_readinfo(net);
 
     // Ignore unsolicited packets
-    if (msg->uid != info->transaction || info->mode != DHCP_REQUEST)
-        return;
-
-    info->mode = DHCP_DISCOVER;
+    splock_lock(&info->lock);
+    bool expected = msg->uid == info->transaction && info->tries > 0 && info->mode != DHCP_DISCOVER;
+    splock_unlock(&info->lock);
+    if (expected)
+        dhcp_restart(net, info);
 }
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
@@ -463,23 +564,38 @@ static void dhcp_on_nack(ifnet_t *net, dhcp_msg_t *msg)
 /* Start the discovery process of a DHCP client in order to set IP address */
 int dhcp_discovery(ifnet_t *ifnet)
 {
-    /* Check if this is relevant */
+    /* The link might be signaled twice */
     dhcp_info_t *info = dhcp_readinfo(ifnet);
-    splock_lock(&info->lock);
-    if (info->last_request > MAX(0, xtime_read(XTIME_CLOCK) - SEC_TO_USEC(DHCP_DELAY)) || info->mode > DHCP_DISCOVER) {
-        splock_unlock(&info->lock);
+    xtime_t now = xtime_read(XTIME_CLOCK);
+    if (info->mode == DHCP_DISCOVER && now >= info->last_request && now - info->last_request < SECONDS(1))
         return -1;
-    }
+    return dhcp_restart(ifnet, info);
+}
 
-    // Send the packet DHCP_DISCOVER
-    info->mode = DHCP_DISCOVER;
-    info->last_request = xtime_read(XTIME_CLOCK);
-    info->transaction = rand32();
+/* Look at the delays of the DHCP client: missing response, renewal or end of the lease */
+void dhcp_tick(ifnet_t *ifnet)
+{
+    ip4_info_t *ip4 = ip4_readinfo(ifnet);
+    if (!ip4->use_dhcp || ifnet->protocol != NET_AF_ETH)
+        return;
+    dhcp_info_t *info = dhcp_readinfo(ifnet);
+    xtime_t now = xtime_read(XTIME_CLOCK);
+
+    splock_lock(&info->lock);
+    int mode = info->mode;
+    int tries = info->tries;
+    xtime_t elapsed = now - info->last_request;
+    bool expired = mode == DHCP_PACK && now >= info->expire;
+    bool renew = mode == DHCP_PACK && now >= info->renewal;
+    // Wait longer each time: 2s, 4s, 8s... up to 32s
+    xtime_t delay = SECONDS(2 << MIN(4, MAX(0, tries - 1)));
+    bool late = tries == 0 || elapsed >= delay || elapsed < 0;
     splock_unlock(&info->lock);
 
-    ip4_route_t route;
-    ip4_broadcast_route(ifnet->stack, &route, ifnet);
-    return dhcp_packet(ifnet, &route, info->transaction, DHCP_DISCOVER, NULL);
+    if (expired || (mode == DHCP_REQUEST && late && tries >= DHCP_TRIES))
+        dhcp_restart(ifnet, info);
+    else if (late && (mode == DHCP_DISCOVER || mode == DHCP_REQUEST || renew))
+        dhcp_query(ifnet, info);
 }
 
 /* Handle the reception of a DHCP packet */
@@ -493,17 +609,29 @@ int dhcp_receive(skb_t *skb, int length)
         return -1;
     }
 
-    if (header->htype != 1 || header->hlen != 6 || header->magic != DHCP_MAGIC)
+    if (header->htype != 1 || header->hlen != ETH_ALEN || header->magic != DHCP_MAGIC) {
+        net_log(skb, ":Unsupported format");
         return -1;
+    }
 
     ip4_info_t *ip4 = ip4_readinfo(skb->ifnet);
-    if (header->opcode == BOOT_REQUEST && !ip4->use_dhcp_server) {
-        net_log(skb, ":No server");
+    if (header->opcode == BOOT_REQUEST ? !ip4->use_dhcp_server : !ip4->use_dhcp) {
+        net_log(skb, header->opcode == BOOT_REQUEST ? ":No server" : ":No client");
         return -1;
     }
 
     dhcp_msg_t msg;
-    dhcp_parse_msg(&msg, skb, header);
+    if (dhcp_parse_msg(&msg, skb, header) != 0) {
+        net_log(skb, ":Malformed message");
+        return -1;
+    }
+
+    // That's the response of another client
+    if (header->opcode == BOOT_REPLY && memcmp(msg.chaddr, skb->ifnet->hwaddr, ETH_ALEN) != 0) {
+        net_log(skb, ":Wrong recipient");
+        return -1;
+    }
+
     switch (msg.mode) {
     case DHCP_DISCOVER:
         dhcp_on_discovery(skb->ifnet, &msg);
@@ -514,40 +642,30 @@ int dhcp_receive(skb_t *skb, int length)
     case DHCP_REQUEST:
         dhcp_on_request(skb->ifnet, &msg);
         break;
-    case DHCP_DECLINE:
-        // TODO
-        break;
     case DHCP_PACK:
         dhcp_on_ack(skb->ifnet, &msg);
         break;
     case DHCP_PNACK:
         dhcp_on_nack(skb->ifnet, &msg);
         break;
+    case DHCP_DECLINE:
     case DHCP_RELEASE:
-        // TODO
+        dhcp_on_release(skb->ifnet, &msg);
         break;
     case DHCP_INFORM:
+        // TODO
         break;
     }
 
-    dhcp_clean_msg(&msg);
     kfree(skb);
     return 0;
 }
-
 
 int dhcmp_clear(ifnet_t *ifnet, ip4_info_t *info)
 {
     info->use_dhcp = false;
     info->use_dhcp_server = false;
-    dhcp_info_t *dinfo = info->dhcp;
+    kfree(info->dhcp);
     info->dhcp = NULL;
-    for (int i = 0; i < 16; ++i) {
-        if (dinfo->lease_range[i] != NULL) {
-            kfree(dinfo->lease_range[i]);
-            dinfo->lease_range[i] = NULL;
-        }
-    }
-    kfree(dinfo);
     return 0;
 }

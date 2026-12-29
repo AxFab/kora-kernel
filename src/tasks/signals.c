@@ -269,6 +269,8 @@ unsigned signal_next(sigact_t *action, uint32_t *mask)
             continue;
         *action = set->actions[signum];
         if (action->handler == SIG_DFL) {
+            // Now, or another thread might still go back to the program and end it
+            set->fatal = signum;
             splock_unlock(&set->lock);
             signal_terminate(set, signum);
         }

@@ -134,7 +134,12 @@ void net_set_protocol(netstack_t *stack, int protocol, nproto_t *proto)
     splock_lock(&stack->lock);
     proto->bnode.value = protocol;
     bbtree_insert(&stack->protocols, &proto->bnode);
+    bool ticks = proto->tick != NULL && !stack->ticks;
+    if (ticks)
+        stack->ticks = true;
     splock_unlock(&stack->lock);
+    if (ticks) // The deamon might be waiting without any limit
+        sem_release(&stack->rx_sem);
     kprintf(-1, "New protocol for %s: %d (%s)\n", stack->hostname, protocol, proto->name);
 }
 
@@ -170,7 +175,6 @@ ifnet_t *net_device(netstack_t *stack, int protocol, uint8_t *hwaddr, net_ops_t 
     char buf[64];
     assert(stack != NULL);
     nproto_t *proto = net_protocol(stack, protocol);
-    int hwlen = proto->addrlen;
     if (proto == NULL) {
         kprintf(-1, "\033[31mUnsupported protocol %d\033[0m\n", protocol);
         return NULL;
@@ -178,14 +182,15 @@ ifnet_t *net_device(netstack_t *stack, int protocol, uint8_t *hwaddr, net_ops_t 
         kprintf(-1, "\033[31mProtocol is not capable to receive packet%d\033[0m\n", protocol);
         return NULL;
     } else if (ops == NULL || ops->send == NULL) {
-        kprintf(-1, "\033[31mNetwork device doesn't provide `send` operation method%d\033[0m\n");
+        kprintf(-1, "\033[31mNetwork device doesn't provide `send` operation method\033[0m\n");
         return NULL;
-    } else if (hwlen != 0 && hwaddr == NULL) {
+    } else if (proto->addrlen != 0 && hwaddr == NULL) {
         kprintf(-1, "Missing address to register device with this protocol %d\n", protocol);
         return NULL;
     }
 
     // Allocate the new interface
+    int hwlen = proto->addrlen;
     int uid = atomic_xadd(&stack->id_max, 1);
     ifnet_t *net = kalloc(sizeof(ifnet_t));
     net->protocol = protocol;
@@ -220,6 +225,7 @@ netstack_t *net_create_stack()
 {
     netstack_t *stack = kalloc(sizeof(netstack_t));
     sem_init(&stack->rx_sem, 0);
+    sem_init(&stack->end_sem, 0);
     splock_init(&stack->rx_lock);
     splock_init(&stack->lock);
     bbtree_init(&stack->protocols);
@@ -254,11 +260,7 @@ int net_destroy_stack(netstack_t *stack)
     sem_release(&stack->rx_sem);
 
     // Check deamon is stopped
-    while (stack->running != -1) {
-        // TODO -- sleep
-        kprintf(-1, "Waiting...\n");
-    }
-
+    sem_acquire(&stack->end_sem);
 
     // Remove all interfaces
     for (;;) {
@@ -317,17 +319,46 @@ int net_destroy_stack(netstack_t *stack)
         kfree(stack->hostname);
     if (stack->domain)
         kfree(stack->domain);
+    sem_destroy(&stack->rx_sem);
+    sem_destroy(&stack->end_sem);
     kfree(stack);
     return 0;
+}
+
+/* Let the protocols look at their delays */
+static void net_tick(netstack_t *stack)
+{
+    splock_lock(&stack->lock);
+    nproto_t *proto = bbtree_first(&stack->protocols, nproto_t, bnode);
+    while (proto) {
+        splock_unlock(&stack->lock);
+        if (proto->tick)
+            proto->tick(stack);
+        splock_lock(&stack->lock);
+        proto = bbtree_next(&proto->bnode, nproto_t, bnode);
+    }
+    splock_unlock(&stack->lock);
 }
 
 /* Deamon thread to watch over incoming package and other
    device events (non static only for testing) */
 void net_deamon(netstack_t *stack)
 {
+    xtime_t last = xtime_read(XTIME_CLOCK);
     while (stack->running) {
         // Wait for some new content
-        sem_acquire(&stack->rx_sem);
+        struct timespec delay = net_timeout(NET_TICK);
+        if (stack->ticks)
+            sem_timedacquire(&stack->rx_sem, &delay);
+        else
+            sem_acquire(&stack->rx_sem);
+
+        // The clock might have been changed
+        xtime_t now = xtime_read(XTIME_CLOCK);
+        if (now - last >= NET_TICK || now < last) {
+            last = now;
+            net_tick(stack);
+        }
 
         // Look for incoming packet
         splock_lock(&stack->rx_lock);
@@ -346,15 +377,15 @@ void net_deamon(netstack_t *stack)
         assert(skb->ifnet != NULL);
         nproto_t *proto = skb->ifnet->proto;
         assert(proto != NULL && proto->receive != NULL);
-        kprintf(-1, "Rx %s:%s%d\n", skb->ifnet->stack->hostname, proto->name, skb->ifnet->idx);
+        kprintf(KL_NET, "Rx %s:%s%d\n", skb->ifnet->stack->hostname, proto->name, skb->ifnet->idx);
         if (proto->receive(skb) != 0) {
             skb->ifnet->rx_dropped++;
-            kprintf(-1, "Rx dropped %s:%s%d %s\n",
+            kprintf(KL_NET, "Rx dropped %s:%s%d %s\n",
                 skb->ifnet->stack->hostname, skb->ifnet->proto->name, skb->ifnet->idx, skb->log);
             kfree(skb);
         }
     }
-    stack->running = -1;
+    sem_release(&stack->end_sem);
 }
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=

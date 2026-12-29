@@ -18,7 +18,9 @@
  *   - - - - - - - - - - - - - - -
  */
 #include <stdio.h>
+#include <stdlib.h>
 #include <kernel/net.h>
+#include <kernel/threads.h>
 #include <kernel/core.h>
 
 
@@ -33,11 +35,33 @@ struct subnet
 netstack_t *lan_init(const char *name, int cards);
 int lan_connect(subnet_t *subnet, ifnet_t *ifnet);
 int lan_disconnect(subnet_t *subnet, ifnet_t *ifnet);
+void lan_lose(int count);
+int lan_fuzz(subnet_t *subnet, int count, unsigned seed);
 void eth_setup(netstack_t *);
 int ip4_start(netstack_t *);
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
 #define ETH_ALEN 6
+
+// The last packets, used as models for the malformed ones
+#define LAN_SAVED 32
+#define LAN_MAX_PACKET 1600
+
+static struct {
+    unsigned length;
+    uint8_t buf[LAN_MAX_PACKET];
+} lan_saved[LAN_SAVED];
+static int lan_count = 0;
+static int lan_lost = 0; // Number of packets to lose
+
+// The devices are used by the deamon of each stack
+static mtx_t lan_lock;
+static once_flag lan_once = ONCE_FLAG_INIT;
+
+static void lan_lock_init()
+{
+    mtx_init(&lan_lock, mtx_plain);
+}
 
 /* Fake ethernet controller, method called to check connection */
 void fake_eth_link(ifnet_t *net)
@@ -67,16 +91,29 @@ static int fake_eth_send(ifnet_t *net, skb_t *skb)
         return -1;
     }
 
-    printf("Tx %s: %s\n", net->stack->hostname, skb->log);
     // kdump2(skb->buf, skb->length);
+    mtx_lock(&lan_lock);
     subnet_t *subnet = (subnet_t *)net->drv_data;
-    if (subnet == NULL)
+    if (subnet == NULL) {
+        mtx_unlock(&lan_lock);
         return -1;
+    }
 
-    for (unsigned i = 0; i < subnet->len; ++i) {
+    bool lost = lan_lost > 0;
+    if (lost)
+        lan_lost--;
+    printf("Tx %s: %s%s\n", net->stack->hostname, skb->log, lost ? " (lost)" : "");
+    if (skb->length <= LAN_MAX_PACKET) {
+        int idx = lan_count++ % LAN_SAVED;
+        lan_saved[idx].length = skb->length;
+        memcpy(lan_saved[idx].buf, skb->buf, skb->length);
+    }
+
+    for (unsigned i = 0; i < subnet->len && !lost; ++i) {
         if (subnet->slots[i] && subnet->slots[i] != net)
             net_skb_recv(subnet->slots[i], skb->buf, skb->length);
     }
+    mtx_unlock(&lan_lock);
     return 0;
 }
 
@@ -100,6 +137,7 @@ void fake_eth_setup(netstack_t *stack)
 
 netstack_t *lan_init(const char *name, int cards)
 {
+    call_once(&lan_once, lan_lock_init);
     // Create the network stack
     netstack_t *stack = net_create_stack();
     stack->hostname = kstrdup(name);
@@ -124,15 +162,18 @@ int lan_connect(subnet_t *subnet, ifnet_t *ifnet)
             ifnet->stack->hostname, ifnet->proto->name, ifnet->idx);
         return -1;
     }
+    mtx_lock(&lan_lock);
     for (unsigned i = 0; i < subnet->len; ++i) {
         if (subnet->slots[i] == NULL) {
             subnet->slots[i] = ifnet;
             ifnet->drv_data = subnet;
+            mtx_unlock(&lan_lock);
             ifnet->ops->link(ifnet);
             return 0;
         }
     }
     ifnet->drv_data = NULL;
+    mtx_unlock(&lan_lock);
     printf("Error, no place for the device %s:%s:%d on this subnet\n",
         ifnet->stack->hostname, ifnet->proto->name, ifnet->idx);
     return -1;
@@ -146,6 +187,7 @@ int lan_disconnect(subnet_t *subnet, ifnet_t *ifnet)
         return -1;
     }
     int count = 0;
+    mtx_lock(&lan_lock);
     for (unsigned i = 0; i < subnet->len; ++i) {
         if (subnet->slots[i] == ifnet)
             subnet->slots[i] = NULL;
@@ -153,10 +195,94 @@ int lan_disconnect(subnet_t *subnet, ifnet_t *ifnet)
             count++;
     }
 
-    fake_eth_unlink(ifnet);
     ifnet->drv_data = NULL;
+    mtx_unlock(&lan_lock);
+    fake_eth_unlink(ifnet);
     return count;
 }
 
 
-// -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
+/* The next packets will be lost, on all networks */
+void lan_lose(int count)
+{
+    mtx_lock(&lan_lock);
+    lan_lost = count;
+    mtx_unlock(&lan_lock);
+}
+
+static uint16_t lan_checksum(const uint8_t *data, unsigned len, uint32_t sum)
+{
+    for (unsigned i = 0; i < len; ++i)
+        sum += i & 1 ? data[i] : data[i] << 8;
+    while (sum > 0xFFFF)
+        sum = (sum >> 16) + (sum & 0xFFFF);
+    return ~sum;
+}
+
+/* Write valid checksums, or most of the malformed packets will be rejected too soon */
+static void lan_fix_packet(uint8_t *buf, unsigned len)
+{
+    uint8_t *ip = &buf[14];
+    if (len < 34 || buf[12] != 8 || buf[13] != 0)
+        return;
+    unsigned hdlen = (ip[0] & 0xF) * 4;
+    unsigned total = (ip[2] << 8) | ip[3];
+    if (hdlen < 20 || hdlen + 14 > len)
+        return;
+    ip[10] = ip[11] = 0;
+    uint16_t sum = lan_checksum(ip, hdlen, 0);
+    ip[10] = sum >> 8;
+    ip[11] = sum & 0xFF;
+    if (total + 14 > len || total < hdlen + 8)
+        return;
+    uint8_t *data = &ip[hdlen];
+    if (ip[9] == 1) { // ICMP
+        data[2] = data[3] = 0;
+        sum = lan_checksum(data, total - hdlen, 0);
+        data[2] = sum >> 8;
+        data[3] = sum & 0xFF;
+    } else if (ip[9] == 17) // UDP, zero means there is no checksum
+        data[6] = data[7] = 0;
+}
+
+/* Send malformed packets to everybody, made from those already seen */
+int lan_fuzz(subnet_t *subnet, int count, unsigned seed)
+{
+    uint8_t buf[LAN_MAX_PACKET];
+    static const uint8_t values[] = { 0, 1, 3, 4, 5, 0x7F, 0x80, 0xFF };
+    srand(seed);
+    for (int n = 0; n < count; ++n) {
+        mtx_lock(&lan_lock);
+        int saved = MIN(lan_count, LAN_SAVED);
+        if (saved == 0) {
+            mtx_unlock(&lan_lock);
+            return -1;
+        }
+        int idx = rand() % saved;
+        unsigned len = lan_saved[idx].length;
+        memcpy(buf, lan_saved[idx].buf, len);
+        // Keep the ethernet header, or it will not go anywhere
+        int changes = rand() % 4;
+        for (int i = 0; i < changes && len > 14; ++i) {
+            // More often on the headers
+            unsigned pos = 14 + rand() % MIN(len - 14, rand() % 2 ? 32 : len);
+            buf[pos] = rand() % 2 ? values[rand() % sizeof(values)] : rand();
+        }
+        if (rand() % 3 == 0)
+            len = rand() % (len + 1);
+        if (rand() % 4 != 0)
+            lan_fix_packet(buf, len);
+        for (unsigned i = 0; i < subnet->len; ++i) {
+            if (subnet->slots[i])
+                net_skb_recv(subnet->slots[i], buf, len);
+        }
+        mtx_unlock(&lan_lock);
+        if (n % 32 == 0) {
+            // Don't fill the queues
+            struct timespec sl = { .tv_sec = 0, .tv_nsec = 10000000 };
+            thrd_sleep(&sl, NULL);
+        }
+    }
+    return 0;
+}
+

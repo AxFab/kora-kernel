@@ -29,30 +29,9 @@
 
 int alloc_check();
 
-#define ETH_ALEN 6
-#define IP4_ALEN 4
-
-void ip4_config(ifnet_t* net, const char* str);
-void ip4_start(netstack_t* stack);
-int ip4_readip(uint8_t* ip, const char* str);
-
-typedef struct ip4_route ip4_route_t;
-typedef struct icmp_ping icmp_ping_t;
-int icmp_ping(ip4_route_t *route, const char *buf, unsigned len, net_qry_t *qry);
-int ip4_find_route(netstack_t *stack, ip4_route_t *route, const uint8_t *ip);
+#include "../../drivers/net/ip4/ip4.h"
 
 int ip4_readaddr(uint8_t *addr, const char *str);
-void icmp_forget(ip4_route_t *route, net_qry_t *qry);
-
-
-struct ip4_route
-{
-    uint8_t ip[IP4_ALEN];
-    uint8_t addr[8];
-    ifnet_t *net;
-    int ttl;
-};
-
 
 // ======================================================
 
@@ -65,9 +44,13 @@ typedef struct
 
 typedef struct subnet subnet_t;
 
+int task_start(const char *name, void *func, void *arg);
+
 netstack_t *lan_init(const char *name, int cards);
 int lan_connect(subnet_t *subnet, ifnet_t *ifnet);
 int lan_disconnect(subnet_t *subnet, ifnet_t *ifnet);
+void lan_lose(int count);
+int lan_fuzz(subnet_t *subnet, int count, unsigned seed);
 
 struct subnet
 {
@@ -89,7 +72,6 @@ const char *ksymbol(size_t ptr, char *buf, size_t len)
     return buf;
 }
 
-typedef int64_t xoff_t;
 //size_t block_fetch(void *ino, xoff_t off) { return 0; }
 //int block_release(void *ino, xoff_t off, size_t page, bool dirty) { return -1; }
 
@@ -350,6 +332,13 @@ int do_tempo(void *cfg, size_t *params)
     return 0;
 }
 
+int do_wait(void *cfg, size_t *params)
+{
+    struct timespec sl = { .tv_sec = params[0] / 1000, .tv_nsec = (params[0] % 1000) * 1000000 };
+    thrd_sleep(&sl, NULL);
+    return 0;
+}
+
 int do_text(void *cfg, size_t *params)
 {
     char *name = (char *)params[0];
@@ -394,6 +383,9 @@ int do_expect(void *cfg, size_t * params)
         if (buf0->len != buf1->len || memcmp(buf0->ptr, buf1->ptr, buf0->len) != 0)
             return -1;
         return 0;
+
+    } else if (strcmp(cmd, "NULL") == 0) {
+        return cli_fetch(oprd0, OBJ_SOCKET) == NULL ? 0 : -1;
 
     } else if (strcmp(cmd, "NONULL") == 0) {
         socket_t *sock = cli_fetch(oprd0, OBJ_SOCKET);
@@ -457,9 +449,9 @@ int do_bind(void *cfg, size_t *params)
         printf("Unknwon socket\n");
         return -1;
     }
-    ip4_readaddr(haddr, addr);
-    net_socket_bind(sock, haddr, 6);
-    return 0;
+    if (ip4_readaddr(haddr, addr) != 0)
+        return cli_error("Wrong address\n");
+    return net_socket_bind(sock, haddr, 6);
 }
 
 int do_connect(void *cfg, size_t *params)
@@ -472,9 +464,9 @@ int do_connect(void *cfg, size_t *params)
         printf("Unknwon socket\n");
         return -1;
     }
-    ip4_readaddr(haddr, addr);
-    net_socket_connect(sock, haddr, 6);
-    return 0;
+    if (ip4_readaddr(haddr, addr) != 0)
+        return cli_error("Wrong address\n");
+    return net_socket_connect(sock, haddr, 6);
 }
 
 int do_send(void *cfg, size_t *params)
@@ -506,10 +498,193 @@ int do_recv(void *cfg, size_t *params)
     if (sock == NULL || buffer == NULL)
         return cli_error("Unknwon element");
     long ret = net_socket_read(sock, buffer->ptr, buffer->len, 0);
-    if (ret == 0)
-        cli_warn("Did not received any data\n");
-    buffer->len = ret;
+    buffer->len = MAX(0, ret);
+    if (ret < 0)
+        return cli_error("Did not received any data\n");
     return 0;
+}
+
+/* The message is made of several parts */
+int do_sendto(void *cfg, size_t *params)
+{
+    socket_t *sock = cli_fetch((char *)params[0], OBJ_SOCKET);
+    buffer_t *buffer = cli_fetch((char *)params[2], OBJ_BUFFER);
+    if (sock == NULL || buffer == NULL)
+        return cli_error("Unknwon element");
+    netmsg_t *msg = calloc(1, sizeof(netmsg_t) + 2 * sizeof(iovec_t));
+    msg->addrlen = 6;
+    msg->iolven = 2;
+    msg->iov[0].buf = buffer->ptr;
+    msg->iov[0].len = buffer->len / 3;
+    msg->iov[1].buf = (char *)buffer->ptr + buffer->len / 3;
+    msg->iov[1].len = buffer->len - buffer->len / 3;
+    long bytes = -1;
+    if (ip4_readaddr(msg->addr, (char *)params[1]) == 0)
+        bytes = net_socket_send(sock, msg, 0);
+    free(msg);
+    return bytes == (long)buffer->len ? 0 : -1;
+}
+
+/* Receive a message on several parts, and check the address of the sender (the port only if provided) */
+int do_recvfrom(void *cfg, size_t *params)
+{
+    socket_t *sock = cli_fetch((char *)params[0], OBJ_SOCKET);
+    buffer_t *buffer = cli_fetch((char *)params[1], OBJ_BUFFER);
+    uint8_t addr[6];
+    if (sock == NULL || buffer == NULL || ip4_readaddr(addr, (char *)params[2]) != 0)
+        return cli_error("Unknwon element");
+    char *buf = malloc(1500);
+    netmsg_t *msg = calloc(1, sizeof(netmsg_t) + 2 * sizeof(iovec_t));
+    msg->addrlen = 6;
+    msg->iolven = 2;
+    msg->iov[0].buf = buf;
+    msg->iov[0].len = 7;
+    msg->iov[1].buf = &buf[7];
+    msg->iov[1].len = 1500 - 7;
+    long ret = net_socket_recv(sock, msg, 0);
+    bool match = memcmp(addr, msg->addr, addr[4] || addr[5] ? 6 : 4) == 0;
+    free(msg);
+    free(buffer->ptr);
+    buffer->ptr = buf;
+    buffer->len = MAX(0, ret);
+    return ret >= 0 && match ? 0 : -1;
+}
+
+/* Those which must be refused */
+int do_sendko(void *cfg, size_t *params)
+{
+    return do_send(cfg, params) == 0 ? cli_error("Should not be sent\n") : 0;
+}
+
+int do_bindko(void *cfg, size_t *params)
+{
+    return do_bind(cfg, params) == 0 ? cli_error("Should be refused\n") : 0;
+}
+
+/* Create a buffer of a given size */
+int do_data(void *cfg, size_t *params)
+{
+    char *name = (char *)params[0];
+    buffer_t *buffer = cli_fetch(name, OBJ_BUFFER);
+    if (buffer == NULL)
+        buffer = calloc(1, sizeof(buffer_t));
+    free(buffer->ptr);
+    buffer->len = (int)params[1];
+    buffer->ptr = malloc(buffer->len + 1);
+    buffer->type = 1;
+    for (size_t i = 0; i < buffer->len; ++i)
+        ((char *)buffer->ptr)[i] = rand();
+    cli_store(name, buffer, OBJ_BUFFER);
+    return 0;
+}
+
+int do_lose(void *cfg, size_t *params)
+{
+    lan_lose((int)params[0]);
+    return 0;
+}
+
+int do_fuzz(void *cfg, size_t *params)
+{
+    return lan_fuzz(fetch_subnet((char *)params[0]), (int)params[1], (unsigned)params[2]);
+}
+
+/* Wait for an interface to get an address, or to lose it with `none` */
+int do_address(void *cfg, size_t *params)
+{
+    char *expected = (char *)params[1];
+    ifnet_t *ifnet = fetch_ifnet((char *)params[0]);
+    if (ifnet == NULL)
+        return -1;
+    char tmp[16] = "none";
+    struct timespec sl = { .tv_sec = 0, .tv_nsec = 50 * 1000 * 1000 };
+    for (int i = 0; i < 400; ++i) {
+        ip4_subnet_t subnet;
+        strcpy(tmp, "none");
+        if (ip4_getsubnet(ifnet, &subnet))
+            ip4_writeip(subnet.address, tmp, 16);
+        if (strcmp(tmp, expected) == 0)
+            return 0;
+        thrd_sleep(&sl, NULL);
+    }
+    return cli_error("The address is %s instead of %s\n", tmp, expected);
+}
+
+struct dns_server
+{
+    socket_t *sock;
+    const char *domain;
+    uint8_t ip[4];
+};
+
+/* Small DNS server, which ends with its socket. The response starts by an alias. */
+static void dns_server(struct dns_server *srv)
+{
+    netmsg_t *msg = calloc(1, sizeof(netmsg_t) + sizeof(iovec_t));
+    uint8_t buf[600];
+    for (;;) {
+        msg->addrlen = 6;
+        msg->iolven = 1;
+        msg->iov[0].buf = (char *)buf;
+        msg->iov[0].len = 512;
+        long len = net_socket_recv(srv->sock, msg, 0);
+        if (len < 0)
+            break;
+        if (len < 18)
+            continue;
+        // Compare the domain
+        char name[256] = "";
+        for (int i = 12; i < len && buf[i] != 0; i += buf[i] + 1) {
+            strncat(name, (char *)&buf[i + 1], buf[i]);
+            strcat(name, ".");
+        }
+        bool found = strlen(name) == strlen(srv->domain) + 1 && memcmp(name, srv->domain, strlen(srv->domain)) == 0;
+        buf[2] = 0x81;
+        buf[3] = found ? 0x80 : 0x83;
+        if (found) {
+            const uint8_t cname[] = { 0xC0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 4, 1, 'x', 0xC0, 12 };
+            const uint8_t answer[] = { 0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4 };
+            buf[7] = 2;
+            memcpy(&buf[len], cname, sizeof(cname));
+            len += sizeof(cname);
+            memcpy(&buf[len], answer, sizeof(answer));
+            len += sizeof(answer);
+            memcpy(&buf[len], srv->ip, 4);
+            len += 4;
+        }
+        msg->iov[0].len = len;
+        net_socket_send(srv->sock, msg, 0);
+    }
+    net_socket_release(srv->sock);
+    free(msg);
+    free((void *)srv->domain);
+    free(srv);
+}
+
+int do_dnsd(void *cfg, size_t *params)
+{
+    socket_t *sock = cli_fetch((char *)params[0], OBJ_SOCKET);
+    if (sock == NULL)
+        return cli_error("Unknwon socket\n");
+    struct dns_server *srv = malloc(sizeof(struct dns_server));
+    srv->sock = net_socket_open(sock);
+    srv->domain = strdup((char *)params[1]);
+    ip4_readip(srv->ip, (char *)params[2]);
+    task_start("DNS server", dns_server, srv);
+    return 0;
+}
+
+int do_resolve(void *cfg, size_t *params)
+{
+    netstack_t *stack = cli_fetch((char *)params[0], OBJ_NSTACK);
+    if (stack == NULL)
+        return cli_error("Unknown stack\n");
+    uint8_t ip[4];
+    char tmp[16] = "none";
+    if (dns_resolve(stack, (char *)params[1], ip) == 0)
+        ip4_writeip(ip, tmp, 16);
+    printf("Domain %s: %s\n", (char *)params[1], tmp);
+    return strcmp(tmp, (char *)params[2]) == 0 ? 0 : -1;
 }
 
 int do_accept(void *cfg, size_t *params)
@@ -543,7 +718,7 @@ int do_ping(void *cfg, size_t *params)
 {
     char *host = (char *)params[0];
     char *target = (char *)params[1];
-    int len = MAX(4, MIN(64, (int )params[2]));
+    int len = params[2] == 0 ? 4 : MIN(64, (int)params[2]);
     netstack_t *stack = cli_fetch(host, OBJ_NSTACK);
     if (stack == NULL)
         return cli_error("The stack '%s' doesn't exist\n", host);
@@ -562,22 +737,20 @@ int do_ping(void *cfg, size_t *params)
     if (ret != 0)
         return cli_error("Unable to complete ping request on %s\n", host);
 
-#if defined WIN32 || defined KORA_KRN
-    struct timespec wt = { .tv_sec = 1, .tv_nsec = 0 };
-#else
-    xtime_t rl = xtime_read(XTIME_CLOCK);
-    struct timespec wt = { .tv_sec = rl / 1000000LL + 1, .tv_nsec = 0 };
-#endif
-    cnd_timedwait(&qry.cnd, &qry.mtx, &wt);
+    icmp_wait(&route, &qry, 5000000);
     if (qry.success)
         printf("Ping request completed with success\n");
     else if (qry.received)
         printf("Ping request completed but wrong payload\n");
-    else {
+    else
         printf("Ping request timeout\n");
-        icmp_forget(&route, &qry);
-    }
-    return 0;
+    return qry.success ? 0 : -1;
+}
+
+/* Nobody should respond */
+int do_noping(void *cfg, size_t *params)
+{
+    return do_ping(cfg, params) == 0 ? cli_error("Unexpected response\n") : 0;
 }
 
 int do_test(void *cfg, size_t *params)
@@ -602,6 +775,7 @@ cli_cmd_t __commands[] = {
     { "LINK", "", { ARG_STR, ARG_STR, 0, 0, 0 }, do_link, 1 },
     { "UNLINK", "", { ARG_STR, ARG_STR, 0, 0, 0 }, do_unlink, 1 },
     { "TEMPO", "", { 0, 0, 0, 0, 0 }, do_tempo, 1 },
+    { "WAIT", "", { ARG_INT, 0, 0, 0, 0 }, do_wait, 1 },
     { "TEXT", "", { ARG_STR, ARG_STR, 0, 0, 0 }, do_text, 1 },
     { "RMBUF", "", { ARG_STR, 0, 0, 0, 0 }, do_rmbuf, 1 },
     // SOCK
@@ -612,9 +786,20 @@ cli_cmd_t __commands[] = {
     { "SEND", "", { ARG_STR, ARG_STR, 0, 0, 0 }, do_send, 2 },
     { "RECV", "", { ARG_STR, ARG_STR, 0, 0, 0 }, do_recv, 2 },
     { "ACCEPT", "", { ARG_STR, ARG_STR, ARG_INT, 0, 0 }, do_accept, 2 },
+    { "SENDTO", "", { ARG_STR, ARG_STR, ARG_STR, 0, 0 }, do_sendto, 3 },
+    { "RECVFROM", "", { ARG_STR, ARG_STR, ARG_STR, 0, 0 }, do_recvfrom, 3 },
+    { "SEND_KO", "", { ARG_STR, ARG_STR, 0, 0, 0 }, do_sendko, 2 },
+    { "BIND_KO", "", { ARG_STR, ARG_STR, 0, 0, 0 }, do_bindko, 2 },
+    { "DATA", "", { ARG_STR, ARG_INT, 0, 0, 0 }, do_data, 2 },
+    { "LOSE", "", { ARG_INT, 0, 0, 0, 0 }, do_lose, 1 },
+    { "FUZZ", "", { ARG_STR, ARG_INT, ARG_INT, 0, 0 }, do_fuzz, 3 },
     // IP4
+    { "ADDRESS", "", { ARG_STR, ARG_STR, 0, 0, 0 }, do_address, 2 },
+    { "DNSD", "", { ARG_STR, ARG_STR, ARG_STR, 0, 0 }, do_dnsd, 3 },
+    { "RESOLVE", "", { ARG_STR, ARG_STR, ARG_STR, 0, 0 }, do_resolve, 3 },
     { "IP4_CONFIG", "", { ARG_STR, ARG_STR, 0, 0, 0 }, do_ip4_config, 1 },
-    { "PING", "", { ARG_STR, ARG_STR, 0, 0, 0 }, do_ping, 1 },
+    { "PING", "", { ARG_STR, ARG_STR, ARG_INT, 0, 0 }, do_ping, 2 },
+    { "NOPING", "", { ARG_STR, ARG_STR, ARG_INT, 0, 0 }, do_noping, 2 },
 
     { "TEST", "", { 0, 0, 0, 0, 0 }, do_test, 0 },
     { "EXPECT", "", { ARG_STR, ARG_STR, ARG_STR, 0, 0 }, do_expect, 2 },

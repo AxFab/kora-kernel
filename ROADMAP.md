@@ -93,12 +93,14 @@ File: `drivers/net/ip4/tcp.c`.
 
 ---
 
-### NET-2 — DNS is a stub
+### NET-2 — No socket for the programs
 
-`drivers/net/ip4/dns.c` exists but DNS resolution is not implemented.
-It is commented out in the README as ~~DNS~~.
+The kernel has working UDP sockets and a DNS resolver (`dns_resolve()`), but no
+system call gives them to the programs: `socket()` and the others always fail
+in `kora-libc`. A socket should be a file descriptor (`FL_SOCK`), so `read`, `write`,
+`close` and `poll` work on it.
 
-File: `drivers/net/ip4/dns.c`.
+Files: `src/net/sock.c`, `src/vfs/sock.c`, `kora-libc/src/net/socket.c`.
 
 ---
 
@@ -109,22 +111,20 @@ exists.
 
 ---
 
-### NET-4 — DHCP acknowledgement handling is incomplete
+### NET-4 — IPv4 fragments
 
-Multiple `// TODO` in `drivers/net/ip4/dhcp.c` around lease validation,
-the proposal state check, and the DHCP DECLINE path.  The kernel can
-receive an OFFER but the full four-way handshake is fragile.
+Received fragments are dropped, and a datagram bigger than the MTU is refused.
 
-File: `drivers/net/ip4/dhcp.c`.
+File: `drivers/net/ip4/ip4.c`.
 
 ---
 
 ### NET-5 — ARP lacks protection
 
 `drivers/net/ip4/arp.c` has open TODOs:
-- No ARP poisoning protection
+- No ARP poisoning protection: a request or an unsolicited reply can still
+  change an address already on the cache
 - No subnet membership check before responding
-- No unsolicited ARP reply detection
 
 File: `drivers/net/ip4/arp.c`.
 
@@ -436,7 +436,7 @@ File: `docs/Home.md`.
 
 ### v0.3 — "Multi-user + networking"
 
-- [ ] DNS (NET-2)
+- [ ] Sockets for the programs (NET-2)
 - [ ] NTP (NET-3)
 - [ ] ACL enforcement (SEC-1 full)
 - [ ] SMP on a real computer (TASKS-4)

@@ -121,6 +121,7 @@ EXPORT_SYMBOL(kalloc_, 0);
 EXPORT_SYMBOL(kalloc, 0);
 EXPORT_SYMBOL(kfree, 0);
 EXPORT_SYMBOL(kstrdup, 0);
+EXPORT_SYMBOL(heap_used, 0);
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
@@ -133,6 +134,7 @@ char kpbuf2[1024];
 char *klog_lvl[KL_MAX] = {
     [KL_FSA] = KL_NONE, // "\033[35m%s\033[0m",
     [KL_BIO] = KL_NONE,
+    [KL_NET] = KL_NONE,
 };
 
 
