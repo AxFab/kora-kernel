@@ -112,6 +112,14 @@ static task_t *task_create(scheduler_t *sch, task_t *parent, const char *name, i
 /* Free what remains of a task, once it has been removed from the scheduler */
 static void task_free(task_t *task)
 {
+    // It might still use its stack on another processor, see scheduler_switch()
+    scheduler_t *sch = &__scheduler;
+    for (bool ended = false; !ended;) {
+        splock_lock(&sch->sch_lock);
+        ended = task->status == TS_ZOMBIE;
+        splock_unlock(&sch->sch_lock);
+    }
+
     signal_release(task);
     kunmap(task->stack, KSTACK_PAGES * PAGE_SIZE);
     if (task->name != NULL)

@@ -405,29 +405,43 @@ void clock_ticks(masterclock_t *clock, unsigned elapsed)
 }
 
 
+/* What each processor is doing */
+#define CLOCK_CPUS 16
+static struct {
+    int last_state;
+    xtime_t last_time;
+} clock_cpus[CLOCK_CPUS];
+
 int clock_state(int state)
 {
-    int prev = __clock.last_state;
+    irq_disable();
+#ifdef KORA_KRN
+    int no = cpu_no();
+#else
+    int no = 0;
+#endif
+    int prev = clock_cpus[no].last_state;
     assert(state >= CKS_NONE && state < CKS_MAX);
     // static char *__state_names[] = { "none", "idle", "user", "system", "irq" };
     xtime_t now = xtime_read(XTIME_CLOCK);
-    if (__clock.last_state != CKS_NONE) {
-        xtime_t elapsed = now - __clock.last_time;
+    if (clock_cpus[no].last_state != CKS_NONE) {
+        xtime_t elapsed = now - clock_cpus[no].last_time;
         __clock.elapsed_counters[0] += elapsed;
-        __clock.elapsed_counters[__clock.last_state] += elapsed;
-        if (__clock.last_state == CKS_SYS || __clock.last_state == CKS_USER) {
+        __clock.elapsed_counters[clock_cpus[no].last_state] += elapsed;
+        if (clock_cpus[no].last_state == CKS_SYS || clock_cpus[no].last_state == CKS_USER) {
             assert(__current != NULL);
             __current->elapsed_counters[0] += elapsed;
-            __current->elapsed_counters[__clock.last_state] += elapsed;
+            __current->elapsed_counters[clock_cpus[no].last_state] += elapsed;
             // kprintf(-1, "Last state was '%s on %d', elapsed %d us... going %s\n",
-            //     __state_names[__clock.last_state], __current->pid, (int)elapsed, __state_names[state]);
-        } else if (__clock.last_state != CKS_IDLE || state != CKS_IDLE) {
+            //     __state_names[clock_cpus[no].last_state], __current->pid, (int)elapsed, __state_names[state]);
+        } else if (clock_cpus[no].last_state != CKS_IDLE || state != CKS_IDLE) {
             // kprintf(-1, "Last state was '%s', elapsed %d us... going %s\n",
-            //     __state_names[__clock.last_state], (int)elapsed, __state_names[state]);
+            //     __state_names[clock_cpus[no].last_state], (int)elapsed, __state_names[state]);
         }
     }
-    __clock.last_time = now;
-    __clock.last_state = state;
+    clock_cpus[no].last_time = now;
+    clock_cpus[no].last_state = state;
+    irq_enable();
     return prev;
 }
 
@@ -437,6 +451,9 @@ void clock_handler(masterclock_t *clock)
     if (clock == NULL)
         clock = &__clock;
     clock_ticks(clock, CLOCK_TICK);
+#ifdef KORA_KRN
+    cpu_tick();
+#endif
     scheduler_switch(TS_READY);
 }
 

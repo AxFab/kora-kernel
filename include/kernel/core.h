@@ -34,6 +34,7 @@ struct cpu_info {
     int irq_semaphore;
     int mode;
     void *stack;
+    struct task *task; /* Running now, see task_current() */
     acpu_info_t *arch;
     uint64_t ticks_system;
     uint64_t ticks_user;

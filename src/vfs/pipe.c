@@ -139,8 +139,12 @@ static int pipe_lock(pipe_t *pipe, int flags)
 {
     if ((flags & IO_NOBLOCK) == 0)
         return mtx_lock(&pipe->mutex);
-    if (mtx_trylock(&pipe->mutex) == thrd_success)
-        return 0;
+    // The task might be on another processor, then it's done with it very soon
+    int tries = 20;
+    while (tries-- > 0) {
+        if (mtx_trylock(&pipe->mutex) == thrd_success)
+            return 0;
+    }
     errno = EWOULDBLOCK;
     return -1;
 }

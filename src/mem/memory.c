@@ -25,6 +25,7 @@
 #include <kernel/errno.h>
 #include <string.h>
 #include <kernel/dlib.h>
+#include <kernel/tasks.h>
 
 
 vmsp_t kernel_space;
@@ -60,14 +61,26 @@ void memory_sweep()
 
 }
 
+/* Memory of the current application, or NULL */
+vmsp_t *memory_uspace(void)
+{
+#ifdef KORA_KRN
+    // Each processor has its own
+    return __current != NULL ? __current->vmsp : NULL;
+#else
+    return __mmu.uspace;
+#endif
+}
+
 vmsp_t *memory_space_at(size_t address)
 {
     if (address >= __mmu.kspace->lower_bound && address < __mmu.kspace->upper_bound)
         return __mmu.kspace;
-    if (__mmu.uspace == NULL)
+    vmsp_t *uspace = memory_uspace();
+    if (uspace == NULL)
         return NULL;
-    if (address >= __mmu.uspace->lower_bound && address < __mmu.uspace->upper_bound)
-        return __mmu.uspace;
+    if (address >= uspace->lower_bound && address < uspace->upper_bound)
+        return uspace;
     return NULL;
 }
 

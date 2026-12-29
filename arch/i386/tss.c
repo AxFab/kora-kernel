@@ -36,7 +36,7 @@ void tss_setup(sys_info_t *sysinfo)
 
     tss[no].debug_flag = 0;
     tss[no].io_map = 0x68;
-    tss[no].esp0 = (size_t)cpu->stack + 0xFFC;
+    tss[no].esp0 = (size_t)cpu->stack + PAGE_SIZE - 16;
     tss[no].ss0 = 0x18;
 
     x86_write_gdesc(no + 7, (uint32_t)&tss[no], 0x68, 0x89, 4);

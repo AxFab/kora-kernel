@@ -52,7 +52,9 @@ void stackdump(size_t frame)
         if (usermode == 0 && (bp[0] & STACK_MASK) != kstack) {
             usermode++;
             ip = 0;
-            for (int i = 1; i < 15 && ip == 0;++i) {
+            // The registers saved for the application are at the top of the stack
+            size_t end = ALIGN_UP((size_t)bp, PAGE_SIZE);
+            for (int i = 1; i < 15 && ip == 0 && (size_t)&bp[i + 5] <= end; ++i) {
                 if (bp[i + 1] == 0x23 && bp[i + 4] == 0x33)
                     ip = bp[i];
             }

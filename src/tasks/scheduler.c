@@ -22,9 +22,24 @@
 #include <kora/llist.h>
 #include <kora/splock.h>
 #include <kernel/signum.h>
+#include <kernel/core.h>
 
 scheduler_t __scheduler;
+
+#ifdef KORA_KRN
+/* An interruption can move us to another processor, but we remain the same task */
+task_t *task_current(void)
+{
+    size_t flags;
+    asm volatile("pushf; pop %0; cli" : "=r"(flags) : : "memory");
+    cpu_info_t *cpu = kcpu();
+    task_t *task = cpu != NULL ? cpu->task : NULL;
+    asm volatile("push %0; popf" : : "r"(flags) : "memory", "cc");
+    return task;
+}
+#else
 task_t *__current = NULL;
+#endif
 
 
 void scheduler_init(void)
@@ -55,6 +70,9 @@ void scheduler_add(scheduler_t *sch, task_t *task)
     task->status = TS_READY;
     if (task->start_time == 0)
         task->start_time = xtime_read(XTIME_CLOCK);
+#ifdef KORA_KRN
+    cpu_notify();
+#endif
     splock_unlock(&sch->sch_lock);
 }
 
@@ -126,18 +144,25 @@ void scheduler_switch(int status)
     task = ll_dequeue(&sch->sch_queue, task_t, sch_node);
     if (task)
         task->status = TS_RUNNING;
+#ifdef KORA_KRN
+    // The lock is kept until we have left this stack: another processor could take
+    // the previous task, or release it if it has ended.
+    clock_state(task == NULL ? CKS_IDLE : CKS_SYS);
+    kcpu()->task = task;
+    irq_zero();
+    if (task == NULL) {
+        mmu_context(NULL);
+        smp_sleep();
+        cpu_halt(&sch->sch_lock);
+    } else {
+        fpu_load(&task->fpu);
+        cpu_restore(&task->jmpbuf, &sch->sch_lock, mmu_switch(task->vmsp));
+    }
+#else
     splock_unlock(&sch->sch_lock);
     irq_zero();
     clock_state(task == NULL ? CKS_IDLE : CKS_SYS);
     __current = task;
-#ifdef KORA_KRN
-    if (task == NULL) {
-        cpu_halt();
-    } else {
-        mmu_context(task->vmsp);
-        fpu_load(&task->fpu);
-        cpu_restore(&task->jmpbuf);
-    }
 #endif
 }
 EXPORT_SYMBOL(scheduler_switch, 0);

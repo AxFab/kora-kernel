@@ -95,8 +95,6 @@ struct masterclock {
     xtime_t monotonic;
     xtime_t next_advent; /* Time of the next timer, or zero */
 
-    int last_state;
-    xtime_t last_time;
     xtime_t elapsed_counters[CKS_MAX];
 };
 
@@ -168,19 +166,32 @@ struct advent
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 extern scheduler_t __scheduler;
-extern task_t *__current; // TODO - Per CPU
+#ifdef KORA_KRN
+/* Each processor has its own */
+task_t *task_current(void);
+# define __current task_current()
+#else
+extern task_t *__current;
+#endif
 extern masterclock_t __clock;
 
 // void cpu_setjmp(cpu_state_t *buf, void *stack, void *func, void *arg);
 void cpu_prepare(cpu_state_t *buf, void *stack, void *func, void *arg);
 int cpu_save(cpu_state_t *buf);
-_Noreturn void cpu_restore(cpu_state_t *buf);
+/* Those release the lock once the stack of the current task isn't used anymore */
+_Noreturn void cpu_restore(cpu_state_t *buf, splock_t *lock, size_t directory);
 // void cpu_prepare(task_t *task, void *func, void *arg);
 // int cpu_save(task_t *task);
 // _Noreturn void cpu_restore(task_t *task);
-_Noreturn void cpu_halt();
+_Noreturn void cpu_halt(splock_t *lock);
 _Noreturn void cpu_usermode(void *start, void *stack);
 int cpu_no();
+
+/* Other processors */
+void cpu_notify(void);
+void cpu_tick(void);
+void cpu_poll(void);
+void smp_sleep(void);
 
 /* Floating-point registers */
 void fpu_setup(void);

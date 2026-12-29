@@ -73,6 +73,10 @@ void page_range(long long base, long long length)
 		zn->available = pgs;
 		zn->count = ALIGN_UP(pgs + j, 8);
 		zn->free = pgs;
+		/* Not done on the first use: page_new() is called to grow the heap */
+		zn->ptr = kalloc(zn->count / 8);
+		memset(zn->ptr, 0xFF, zn->count / 8);
+		bitsclr(zn->ptr, zn->reserved, zn->available);
 		ll_append(&lzone, &zn->node);
 		kprintf(-1, "Found %d pages at %d[%d.%d]\n", pgs, start, i, j);
 		count -= pgs;
@@ -114,13 +118,6 @@ size_t page_new()
 			splock_unlock(&mz->lock);
 			continue;
 		}
-		/* Allocate bitmap if required */
-		if (mz->ptr == NULL) {
-			mz->ptr = kalloc(mz->count / 8);
-			memset(mz->ptr, 0xFF, mz->count / 8);
-			bitsclr(mz->ptr, mz->reserved, mz->available);
-		}
-
 		/* Look for available page */
 		long idx = bitschrz(mz->ptr, mz->count);
 		assert(idx >= 0);

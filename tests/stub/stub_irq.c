@@ -18,6 +18,7 @@
  *   - - - - - - - - - - - - - - -
  */
 #include <stdlib.h>
+#include <bits/atomic.h>
 #include <kernel/core.h>
 #include <kernel/stdc.h>
 
@@ -38,6 +39,11 @@ bool irq_enable()
 void irq_disable()
 {
     ++__irq_semaphore;
+}
+
+void irq_wait()
+{
+    atomic_break(); // Also tells valgrind to run another thread
 }
 
 void might_sleep(void)

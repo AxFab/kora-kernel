@@ -34,6 +34,7 @@ void irq_unregister(int no, irq_handler_t func, void *data);
 void irq_ack(int no);
 
 void irq_enter(int no);
+void irq_sched(void);
 void irq_fault(const char *name, unsigned signum, bool usermode);
 long irq_syscall(unsigned no, long a1, long a2, long a3, long a4, long a5);
 

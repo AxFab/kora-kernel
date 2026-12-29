@@ -34,8 +34,11 @@ void irq_zero()
     pc->irq_semaphore = 0;
 }
 
+/* A task can move to another processor at each interruption, so all of those
+ * block them first, and only then look for the current processor. */
 void irq_reset(bool enable)
 {
+    __asm_irq_off_;
     cpu_info_t * pc = kcpu();
     assert(pc == NULL || pc->irq_semaphore <= 1);
     if (enable) {
@@ -45,7 +48,6 @@ void irq_reset(bool enable)
     } else {
         if (pc)
             pc->irq_semaphore = 1;
-        __asm_irq_off_;
     }
 }
 
@@ -65,11 +67,22 @@ bool irq_enable()
 
 void irq_disable()
 {
+    if (!sysinfo.is_ready)
+        return;
+    __asm_irq_off_;
     cpu_info_t * pc = kcpu();
-    if (pc != NULL && sysinfo.is_ready) {
-        __asm_irq_off_;
+    if (pc != NULL)
         ++pc->irq_semaphore;
-    }
+}
+
+/* Pause of a loop done without interruptions, until another processor changes
+ * something. It might wait for us too. */
+void irq_wait()
+{
+    atomic_break();
+#ifdef KORA_KRN
+    cpu_poll();
+#endif
 }
 
 
@@ -155,10 +168,23 @@ void irq_enter(int no)
 
     if (no != 0)
         clock_state(pstatus);
-    irq_zero();
     assert(__current == task);
-    __current = task;
     errno = err;
+    // If there was a task switch, the interruptions are back and we might be on
+    // another processor
+    irq_reset(false);
+    irq_zero();
+}
+
+/* Asked by another processor: give its turn to the next task */
+void irq_sched(void)
+{
+    irq_disable();
+    int err = errno;
+    scheduler_switch(TS_READY);
+    errno = err;
+    irq_reset(false);
+    irq_zero();
 }
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
@@ -185,5 +211,6 @@ void irq_fault(const char *name, unsigned signum, bool usermode)
 
 EXPORT_SYMBOL(irq_enable, 0);
 EXPORT_SYMBOL(irq_disable, 0);
+EXPORT_SYMBOL(irq_wait, 0);
 EXPORT_SYMBOL(irq_register, 0);
 EXPORT_SYMBOL(irq_unregister, 0);

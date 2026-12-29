@@ -126,7 +126,7 @@ make check             # Build and run all hosted unit tests (scripts/check.sh)
 make check TESTS="fs_ext2 net_ip0"  # Only some scenarios
 scripts/test-libc.sh   # Check signals and processes of kora-libc (C89), the same way
 scripts/test-libm.sh   # Check openlibm and the FPU on the kernel, the same way
-scripts/test-user.sh   # Run programs on the kernel, under QEMU (needs Docker)
+scripts/test-user.sh   # Run programs on the kernel, under QEMU (needs Docker), `-c 4` for 4 processors
 scripts/run-app.sh calc  # Run a graphical program of kora-utils alone, under QEMU (needs Docker and xorriso)
 scripts/test-disk.sh   # Check ata and ext2 on the kernel, under QEMU (needs Docker and e2fsprogs)
 make coverage          # Run tests and generate lcov coverage report
@@ -208,7 +208,7 @@ GitLab CI (`.gitlab-ci.yml`) runs:
    mounts a CD-ROM as root, mounts `devfs`, then `task_spawn()`s the
    first userspace program (`krish`).
 5. **Secondary CPUs** call `kready()` — minimal CPU init then spin until
-   `sysinfo.is_ready` is set.
+   `sysinfo.is_ready` is set, and take tasks like the first one.
 
 ---
 
@@ -420,6 +420,8 @@ call: add a line there for each new one.  The `leak:` tests repeat an action and
 heap, kernel mappings, inode references and tasks, read with
 `sys_ginfo(SNFO_RESOURCES)`; nothing must remain.
 The driver `vga.ko` is on the ramdisk for the `screen:` tests.
+Run it with `-c 1`, `-c 2` and `-c 4` after a change of the scheduler, the memory
+or a lock: it also checks that the tasks use all those processors.
 
 `scripts/run-app.sh` builds the kernel, `kora-libc`, `kora-lgfx` and a program
 of `kora-utils/src/ui` (repositories next to this one) into `build/app/`, and
@@ -504,6 +506,24 @@ to be used as the streams of a program: there is no `/dev/pts`, nor `/dev/tty`.
 - QEMU (without KVM) never raises the exceptions of SSE, and version 8.2 gives a
   wrong quotient with FPREM1: `remquo()` fails there only.
 
+### Several processors (`arch/i386/smp.c`)
+
+- `__current` is the task of the current processor: `task_current()` reads
+  `kcpu()->task`. On the host tests it's still a global variable.
+- Call `kcpu()` or `cpu_no()` with the interruptions off, or the task might
+  continue on another processor.
+- A single queue of tasks for all of them. `sch_lock` is taken by
+  `scheduler_switch()` and released by `cpu_restore()` or `cpu_halt()`, once the
+  stack of the previous task isn't used anymore.
+- The devices and the clock only interrupt the processor 0. It gives the ticks to
+  the others (IPI 123), which is also used to call an idle one.
+- Removing or restricting a page waits until all the processors using this memory
+  have flushed their TLB (IPI 124). So any loop done without interruptions must
+  call `irq_wait()`, as `splock_lock()` does, or they wait for each other.
+- Never use the heap (`kalloc`, `kfree`) with the lock of a memory space: a page
+  of the heap might be missing, and its fault takes the lock of the kernel space.
+  `vmsp.c` allocates the VMAs before (`vma_spares_t`).
+
 ### Files of the processes
 
 - `sys_spawn` shares the three `file_t` with the child: same position, `O_APPEND`
@@ -540,13 +560,16 @@ in `arch/$(target)/`:
 | `cpu_no()` | Return current CPU index |
 | `cpu_save(cpu_state_t *)` | Save context (setjmp-like) |
 | `cpu_prepare(cpu_state_t *, stack, func, arg)` | Init context for new task |
-| `cpu_restore(cpu_state_t *)` | Restore context (`_Noreturn`) |
-| `cpu_halt()` | CPU idle loop |
+| `cpu_restore(cpu_state_t *, splock_t *, directory)` | Restore context and memory space, then release the lock (`_Noreturn`) |
+| `cpu_halt(splock_t *)` | Release the lock from the idle stack, CPU idle loop |
+| `cpu_poll()` | Answer to the other processors, called while waiting without interruptions |
+| `cpu_notify()` / `cpu_tick()` | Call an idle processor / give the tick to the others |
 | `fpu_init(fpu_state_t *, inherit)` | Floating-point registers of a new task |
 | `fpu_save(fpu_state_t *)` / `fpu_load(const fpu_state_t *)` | Save and load them |
 | `cpu_usermode(start, stack)` | Jump to userspace |
 | `mmu_enable()` / `mmu_leave()` | Switch MMU on/off |
-| `mmu_context(vmsp_t *)` | Load page directory |
+| `mmu_context(vmsp_t *)` | Load page directory (`NULL` for the kernel only) |
+| `mmu_switch(vmsp_t *)` | Same, but only returns the directory to load |
 | `mmu_resolve(vaddr, phys, flags)` | Map virtual → physical |
 | `mmu_read(vaddr)` / `mmu_drop(vaddr)` | PTE read / unmap |
 | `mmu_protect(vaddr, flags)` | Change PTE flags |
@@ -604,8 +627,8 @@ The `.ksymbols` ELF section holds pointers to all `kapi_t` records;
 
 - **TCP**: Header parsing present, no connection state machine.
 - **DNS / NTP**: Not implemented (stubs only).
-- **SMP**: Data structures are lock-protected and SMP-ready, but
-  `kready()` / multi-CPU scheduling is untested.
+- **SMP**: Tested under QEMU up to 4 processors, never on a real computer. No
+  affinity, and the times by state (`elapsed_counters`) aren't exact.
 - **Signals**: no stop nor continue (`SIGSTOP` is refused, `SIGTSTP` does nothing
   by default), no `SA_SIGINFO`, no alarm.
 - **Process end**: `exit` only ends the calling task, the other threads of

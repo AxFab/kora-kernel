@@ -90,6 +90,7 @@ int vmsp_resolve(vmsp_t *vmsp, size_t address, bool missing, bool write);
 void vmsp_display(vmsp_t *vmsp);
 
 vmsp_t *memory_space_at(size_t address);
+vmsp_t *memory_uspace(void);
 
 ///* Create a memory space for a user application */
 //vmsp_t *mspace_create();
@@ -136,6 +137,7 @@ void mmu_enable();
 void mmu_leave();
 /* - */
 void mmu_context(vmsp_t *mspace);
+size_t mmu_switch(vmsp_t *vmsp);
 /* - */
 size_t mmu_resolve(size_t vaddr, size_t phys, int falgs);
 /* - */

@@ -74,8 +74,8 @@ void kready()
     kprintf(-1, "\033[32mCpu %d ready and waiting...\033[0m\n", cpu_no());
 
     while (sysinfo.is_ready == 0)
-        atomic_break();
-    irq_zero();
+        irq_wait();
+    scheduler_switch(TS_READY); // Never returns
 }
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=

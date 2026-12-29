@@ -30,11 +30,22 @@ extern apic_ptr, cpu_kstacks
 %define TSS_SIZE 128
 %define TSS_SHIFT 7
 %define TSS_ESP0 4
+%define TSS_GDT 7
+
+%define KSTACK_TOP 0x1FF0 ; KSTACK_PAGES * PAGE_SIZE - 16
 
 
 ; -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
+; The TSS of each processor gives its number, reading the local APIC is slower
 global cpu_no
 cpu_no:
+    str ax
+    movzx eax, ax
+    shr eax, 3
+    jz .apic
+    sub eax, TSS_GDT
+    ret
+.apic:
     mov eax, [apic_ptr]
     test eax, eax
     jnz .n
@@ -54,7 +65,7 @@ cpu_prepare:
     mov edi, [ebp + 8] ; Get buffer
     mov eax, [ebp + 12] ; Read stack
     mov ecx, [ebp + 16] ; Read entry point
-    add eax, 0xFF0
+    add eax, KSTACK_TOP
     mov [edi + 20], ecx
     mov [edi + 12], eax
     mov [edi + 24], eax
@@ -84,6 +95,10 @@ cpu_save:
 
 
 ; -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
+; cpu_restore(cpu_state_t *buf, splock_t *lock, size_t directory)
+; The lock is released once we have left the stack of the previous task: from there
+; another processor can run it. The new stack might be missing on the directory of
+; the previous task, and the other way: use the kernel tables shared by both.
 global cpu_restore
 cpu_restore:
     mov edx, [esp + 4] ; Get buffer
@@ -95,24 +110,29 @@ cpu_restore:
     mov eax, [edx + 24]
     mov [ecx], eax
 
+    mov eax, [esp + 12] ; Directory
+    mov ecx, [esp + 8] ; Lock
+    mov esp, [edx + 16] ; Restore ESP
+    mov cr3, eax
+    push dword [edx + 20] ; EIP
     mov ebx, [edx] ; Restore EBX
     mov esi, [edx + 4] ; Restore ESI
     mov edi, [edx + 8] ; Restore EDI
     mov ebp, [edx + 12] ; Restore EBP
-    mov ecx, [edx + 16] ; Restore ESP
-    mov esp, ecx
-    mov ecx, [edx + 20] ; Restore EIP
+    mov dword [ecx], 0 ; Last use of the previous task, and of this buffer
 
     xor eax, eax
     inc eax
     sti
-    jmp ecx
+    ret
 
 
 ; -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
+; cpu_halt(splock_t *lock)
 global cpu_halt
 cpu_halt:
     cli
+    mov esi, [esp + 4]
     ; Get TSS Address
     call cpu_no
     mov ecx, eax
@@ -125,8 +145,10 @@ cpu_halt:
     mov eax, [ebx + ecx * 4]
     mov esp, eax
 
+    ; We have left the stack of the previous task
+    mov dword [esi], 0
+
     ; Prepare stack
-    mov esp, eax
     mov dword [esp + 0], cpu_halt.halt  ; eip
     mov dword [esp + 4], KCS  ; cs
     mov dword [esp + 8], 0x200  ; eflags
@@ -139,9 +161,6 @@ cpu_halt:
     mov ds, ax
     mov es, ax
 
-    ; End of interupt
-    mov al,0x20
-    out 0x20,al
     iret
 
 .halt:

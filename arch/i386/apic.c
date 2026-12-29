@@ -210,9 +210,13 @@ size_t *cpu_kstacks;
 
 static void lapic_register(sys_info_t *sysinfo, madt_lapic_t *info)
 {
-    int no = info->acpi_id;
+    int no = info->apic_id; // As cpu_no()
     kprintf(-1, " - lapic: acpi:%d apic:%d, flags %x\n",
-            no, info->apic_id, info->flags);
+            info->acpi_id, no, info->flags);
+    if (no >= sysinfo->cpu_count) {
+        kprintf(KL_ERR, "The processor %d can't be used\n", no);
+        return;
+    }
 
     cpu_info_t *cpu = &sysinfo->cpu_table[no];
 
@@ -221,7 +225,7 @@ static void lapic_register(sys_info_t *sysinfo, madt_lapic_t *info)
         cpu->stack = (void *)0x4000;
     else
         cpu->stack = kmap(PAGE_SIZE, NULL, 0, VMA_STACK | VM_RW | VM_RESOLVE);
-    cpu_kstacks[no] = (size_t)cpu->stack + 0xFFC;
+    cpu_kstacks[no] = (size_t)cpu->stack + PAGE_SIZE - 16;
 }
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
@@ -274,9 +278,9 @@ static void ioapic_register(sys_info_t *sysinfo, madt_ioapic_t *info)
     int i;
     uint64_t flags;
     for (i = 0; i < irq_count; ++i) {
-        /* Edge-triggered, active-high, unmasked, physical destination CPU 0.
-         * Pins 0 and 23 use broadcast logical delivery (legacy special-case). */
-        flags = (i == 0 || i == 23) ? (0xFFULL << 56) | 0x800 : 0;
+        /* Edge-triggered, active-high, unmasked, physical destination CPU 0:
+         * the clock counts the time only once. */
+        flags = 0;
         ioapic_write_irq(info->apic_id, ioapic, i, flags);
     }
 
@@ -412,7 +416,7 @@ void acpi_setup(sys_info_t *sysinfo)
         sysinfo->cpu_table->arch = kalloc(sizeof(x86_cpu_t));
         cpu_kstacks = kalloc(sizeof(size_t));
         sysinfo->cpu_table->stack = (void *)0x4000;
-        cpu_kstacks = (void *)0x4000;
+        cpu_kstacks[0] = 0x4000 + PAGE_SIZE - 16;
         return;
     }
 

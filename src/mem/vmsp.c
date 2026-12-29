@@ -45,10 +45,43 @@ static void vma_release(vmsp_t *vmsp, vma_t *vma)
     splock_lock(&vmsp->lock);
 }
 
-static void vma_create(vmsp_t *vmsp, size_t address, size_t length, void *ptr, xoff_t offset, int flags)
+/* The lock of a memory space must not be held while using the heap: growing it,
+ * or touching one of its pages for the first time, requires to lock the kernel
+ * memory space. So the VMAs an operation might need are allocated before. */
+#define VMA_SPARES  3
+typedef struct vma_spares {
+    vma_t *vma[VMA_SPARES];
+} vma_spares_t;
+
+static void vma_spares_fill(vma_spares_t *spares, int count)
+{
+    for (int i = 0; i < VMA_SPARES; ++i)
+        spares->vma[i] = i < count ? kalloc(sizeof(vma_t)) : NULL;
+}
+
+static vma_t *vma_spares_take(vma_spares_t *spares)
+{
+    for (int i = 0; i < VMA_SPARES; ++i) {
+        vma_t *vma = spares->vma[i];
+        spares->vma[i] = NULL;
+        if (vma != NULL)
+            return vma;
+    }
+    assert(false);
+    return NULL;
+}
+
+static void vma_spares_free(vma_spares_t *spares)
+{
+    for (int i = 0; i < VMA_SPARES; ++i) {
+        if (spares->vma[i] != NULL)
+            kfree(spares->vma[i]);
+    }
+}
+
+static void vma_create(vmsp_t *vmsp, vma_t *vma, size_t address, size_t length, void *ptr, xoff_t offset, int flags)
 {
     assert(splock_locked(&vmsp->lock));
-    vma_t *vma = kalloc(sizeof(vma_t));
     vma->node.value = address;
     vma->length = length;
     vma->usage = 1;
@@ -372,12 +405,12 @@ bool vmsp_is_shared(vmsp_t *vmsp, size_t address)
 }
 
 /* Cut a VMA in two parts, returns the second one which starts at `address` */
-static vma_t *vma_split(vmsp_t *vmsp, vma_t *vma, size_t address)
+static vma_t *vma_split(vmsp_t *vmsp, vma_t *vma, size_t address, vma_spares_t *spares)
 {
     assert(splock_locked(&vmsp->lock));
     assert(address > vma->node.value && vma_is_valid(vma, address));
     size_t length = address - vma->node.value;
-    vma_t *sec = kalloc(sizeof(vma_t));
+    vma_t *sec = vma_spares_take(spares);
     sec->usage = 1;
     sec->node.value = address;
     sec->length = vma->length - length;
@@ -397,7 +430,7 @@ static bool vmsp_can_split(vmsp_t *vmsp, size_t address)
 }
 
 /* Remove everything between two addresses, there might be nothing */
-static int vmsp_unmap_range(vmsp_t *vmsp, size_t base, size_t length)
+static int vmsp_unmap_range(vmsp_t *vmsp, size_t base, size_t length, vma_spares_t *spares)
 {
     assert(splock_locked(&vmsp->lock));
     size_t limit = base + length;
@@ -417,10 +450,10 @@ static int vmsp_unmap_range(vmsp_t *vmsp, size_t base, size_t length)
             break;
 
         if (vma->node.value < base)
-            vma = vma_split(vmsp, vma, base);
+            vma = vma_split(vmsp, vma, base, spares);
         base = vma->node.value + vma->length;
         if (base > limit)
-            vma_split(vmsp, vma, limit);
+            vma_split(vmsp, vma, limit, spares);
         // TODO -- Can we merge front, can we merge back if last one close it
         vma_unmap(vmsp, vma);
     }
@@ -450,9 +483,14 @@ size_t vmsp_map(vmsp_t *vmsp, size_t address, size_t length, void *ptr, xoff_t o
         address = ALIGN_DW(address, PAGE_SIZE); // That's only an advice
 
     // Look for a slot
+    vma_spares_t spares;
+    vma_spares_fill(&spares, flags & VMA_REPLACE ? 3 : 1);
     splock_lock(&vmsp->lock);
-    if (flags & VMA_REPLACE && vmsp_unmap_range(vmsp, address, length) != 0) {
+    if (flags & VMA_REPLACE && vmsp_unmap_range(vmsp, address, length, &spares) != 0) {
+        int err = errno;
         splock_unlock(&vmsp->lock);
+        vma_spares_free(&spares);
+        errno = err;
         return 0;
     }
 
@@ -461,8 +499,9 @@ size_t vmsp_map(vmsp_t *vmsp, size_t address, size_t length, void *ptr, xoff_t o
     if (address != 0) {
         base = vmsp_slot_address(vmsp, address, length);
         if (base == 0 && flags & VMA_FIXED) {
-            errno = ERANGE;
             splock_unlock(&vmsp->lock);
+            vma_spares_free(&spares);
+            errno = ERANGE;
             return 0;
         }
     }
@@ -472,15 +511,17 @@ size_t vmsp_map(vmsp_t *vmsp, size_t address, size_t length, void *ptr, xoff_t o
         base = vmsp_find_slot(vmsp, length);
 
     if (base == 0) {
-        errno = ENOMEM;
         splock_unlock(&vmsp->lock);
+        vma_spares_free(&spares);
+        errno = ENOMEM;
         return 0;
     }
 
     // Create the VMA
-    vma_create(vmsp, base, length, ptr, offset, flags);
-    errno = 0;
+    vma_create(vmsp, vma_spares_take(&spares), base, length, ptr, offset, flags);
     splock_unlock(&vmsp->lock);
+    vma_spares_free(&spares);
+    errno = 0;
     return base;
 }
 
@@ -492,9 +533,14 @@ int vmsp_unmap(vmsp_t *vmsp, size_t base, size_t length)
         return -1;
     }
 
+    vma_spares_t spares;
+    vma_spares_fill(&spares, 2);
     splock_lock(&vmsp->lock);
-    int ret = vmsp_unmap_range(vmsp, base, ALIGN_UP(length, PAGE_SIZE));
+    int ret = vmsp_unmap_range(vmsp, base, ALIGN_UP(length, PAGE_SIZE), &spares);
+    int err = errno;
     splock_unlock(&vmsp->lock);
+    vma_spares_free(&spares);
+    errno = err;
     return ret;
 }
 
@@ -515,6 +561,8 @@ int vmsp_protect(vmsp_t *vmsp, size_t base, size_t length, int flags)
     // Check all of it first, to change nothing in case of error
     size_t limit = base + ALIGN_UP(length, PAGE_SIZE);
     size_t address = base;
+    vma_spares_t spares;
+    vma_spares_fill(&spares, 2);
     splock_lock(&vmsp->lock);
     while (address < limit) {
         vma = vmsp_find_area(vmsp, address);
@@ -527,6 +575,7 @@ int vmsp_protect(vmsp_t *vmsp, size_t base, size_t length, int flags)
             err = EACCES;
         if (err != 0) {
             splock_unlock(&vmsp->lock);
+            vma_spares_free(&spares);
             errno = err;
             return -1;
         }
@@ -536,15 +585,16 @@ int vmsp_protect(vmsp_t *vmsp, size_t base, size_t length, int flags)
     while (base < limit) {
         vma = vmsp_find_area(vmsp, base);
         if (vma->node.value < base)
-            vma = vma_split(vmsp, vma, base);
+            vma = vma_split(vmsp, vma, base, &spares);
         base = vma->node.value + vma->length;
         if (base > limit)
-            vma_split(vmsp, vma, limit);
+            vma_split(vmsp, vma, limit, &spares);
         // TODO -- Can we merge front, can we merge back
         vma->ops->protect(vmsp, vma, flags);
     }
 
     splock_unlock(&vmsp->lock);
+    vma_spares_free(&spares);
     return 0;
 }
 
@@ -724,6 +774,7 @@ void vma_debug(vma_t *vma)
 
 void vmsp_display(vmsp_t *vmsp)
 {
+    char *buf = kalloc(512);
     splock_lock(&vmsp->lock);
     kprintf(KL_DBG, "------------------------------------------------\n");
     kprintf(KL_DBG,
@@ -731,7 +782,6 @@ void vmsp_display(vmsp_t *vmsp)
         vmsp->lower_bound, vmsp->upper_bound,
         vmsp->v_size * KB, vmsp->p_size * KB, vmsp->s_size * KB, vmsp->t_size * KB);
     kprintf(KL_DBG, "------------------------------------------------\n");
-    char *buf = kalloc(512);
     vma_t *vma = bbtree_first(&vmsp->tree, vma_t, node);
     while (vma) {
     vma_print(vma, buf, 512);
@@ -743,6 +793,6 @@ void vmsp_display(vmsp_t *vmsp)
     }
     vma = bbtree_next(&vma->node, vma_t, node);
     }
-    kfree(buf);
     splock_unlock(&vmsp->lock);
+    kfree(buf);
 }

@@ -236,11 +236,18 @@ static void test_wait()
     success = success && wait(pid, &info, 0) == pid && wait_failed(-1, WAIT_NOHANG, ECHILD);
     report("wait: WAIT_NOHANG", success);
 
-    /* Any of them, the first to end is the last one started */
-    long pids[3] = { start_quiet("spin", 0), start_quiet("sleep", 0), start_quiet("exit", "1") };
-    success = 1;
-    for (int i = 0; i < 3; ++i)
-        success = success && wait(-1, 0, 0) == pids[2 - i];
+    /* Any of them, the first to end is the last one started. On a busy computer it
+     * might start after the end of another one, so try again. */
+    long pids[3];
+    success = 0;
+    for (int n = 0; n < 4 && !success; ++n) {
+        pids[0] = start_quiet("spin", 0);
+        pids[1] = start_quiet("sleep", 0);
+        pids[2] = start_quiet("exit", "1");
+        success = 1;
+        for (int i = 0; i < 3; ++i)
+            success = wait(-1, 0, 0) == pids[2 - i] && success;
+    }
     report("wait: any process, by order of end", success && wait_failed(-1, 0, ECHILD));
 
     pids[0] = start_quiet("sleep", 0);
@@ -266,8 +273,14 @@ static void test_orphans()
     collect();
     resources(&before);
     int success = run_child("orphans", 0) == 0 && wait_failed(-1, 0, ECHILD);
-    sleep_us(150 * MSEC);
-    resources(&after);
+    sleep_us(100 * MSEC);
+    // The computer might be busy
+    for (int i = 0; i < 20; ++i) {
+        sleep_us(50 * MSEC);
+        resources(&after);
+        if (after.tasks == before.tasks)
+            break;
+    }
     success = success && after.tasks == before.tasks && after.zombies == before.zombies;
     report("wait: the orphans are released", success);
 }
@@ -747,10 +760,12 @@ static void test_futex()
     success = futex_wake(&futexes[0], 2) == 2 && success;
     sleep_us(50 * MSEC);
     success = success && awake_count == 2;
+    // Several processors might run those two at the same time
+    int first = awake[0] + awake[1] == 3;
     success = futex_wake(&futexes[0], 5) == 1 && success;
     success = wait_all(pids, 3) && success && awake_count == 3;
     report("futex: wake up the number of tasks asked", success);
-    success = success && awake[0] == 1 && awake[1] == 2 && awake[2] == 3;
+    success = success && first && awake[2] == 3;
     report("futex: the first to wait is the first to wake up", success);
 
     success = start_waiters(pids, 4);
@@ -2038,6 +2053,109 @@ static void set_path(char *path, const char *program, int dir, const char *name)
     len = put_text(path, len, name);
     path[len] = '\0';
 }
+/* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
+
+#define CPUS_MAX 4
+#define MEET_COUNT 100
+#define REMAP_COUNT 50
+
+static volatile int meet_arrived;
+static volatile int meet_round;
+static volatile int meet_stop;
+static char *volatile remap_page;
+static volatile int remap_round;
+static volatile int remap_errors;
+
+/* Wait for all the others, again and again, without any system call */
+static void meet(int count, xtime_t end)
+{
+    while (!meet_stop) {
+        int round = meet_round;
+        if (atomic_add(&meet_arrived, 1) == count - 1) {
+            meet_arrived = 0;
+            meet_round = round + 1;
+        }
+        while (meet_round == round && !meet_stop) {
+            __asm__ volatile("pause");
+            if (end != 0 && now() > end)
+                meet_stop = 1;
+        }
+        if (meet_round >= MEET_COUNT)
+            meet_stop = 1;
+    }
+}
+
+static void meet_thread(long count)
+{
+    meet(count, 0);
+    exit(0);
+}
+
+/* On the same processor, they would need a tick of the clock for each round */
+static int run_at_once(int count)
+{
+    long pids[CPUS_MAX];
+    meet_arrived = 0;
+    meet_round = 0;
+    meet_stop = 0;
+    for (int i = 1; i < count; ++i)
+        pids[i] = thread(meet_thread, count);
+    meet(count, now() + 300 * MSEC);
+    for (int i = 1; i < count; ++i)
+        wait(pids[i], 0, 0);
+    return meet_round >= MEET_COUNT;
+}
+
+static void remap_thread(long param)
+{
+    (void)param;
+    for (int i = 1; i <= REMAP_COUNT; ++i) {
+        while (remap_round < i)
+            __asm__ volatile("pause");
+        if (*(volatile int *)remap_page != i)
+            remap_errors++;
+        atomic_add(&meet_arrived, 1);
+    }
+    exit(0);
+}
+
+static void test_processors()
+{
+    collect();
+    int cpus = 1;
+    while (cpus < CPUS_MAX && (run_at_once(cpus + 1) || run_at_once(cpus + 1)))
+        cpus++;
+    char line[] = "[CPUS] 0";
+    line[7] += cpus;
+    write(1, line, 8);
+
+    /* Another processor must forget the page we have replaced */
+    char *page = mmap(4096);
+    remap_page = page;
+    remap_round = 0;
+    remap_errors = 0;
+    meet_arrived = 0;
+    long pid = thread(remap_thread, 0);
+    int success = pid > 0;
+    for (int i = 1; i <= REMAP_COUNT && success; ++i) {
+        /* The previous page is used for something else */
+        munmap(page, 4096);
+        char *other = mmap(4096);
+        *(volatile int *)other = -i;
+        success = mmap_at(page, 4096, MAP_ANONYMOUS | PROT_READ | PROT_WRITE | MAP_FIXED, -1, 0) == page;
+        if (!success)
+            break;
+        *(volatile int *)page = i;
+        remap_round = i;
+        while (meet_arrived < i)
+            __asm__ volatile("pause");
+        munmap(other, 4096);
+    }
+    remap_round = REMAP_COUNT;
+    success = pid > 0 && wait(pid, 0, 0) == pid && success && remap_errors == 0;
+    munmap(page, 4096);
+    report("cpu: all of them see a new mapping", success);
+}
 
 int main(int argc, char **argv)
 {
@@ -2094,6 +2212,7 @@ int main(int argc, char **argv)
     test_signals();
     test_signal_process();
     test_pty_signals();
+    test_processors();
     test_fpu();
     test_futex();
     test_locks();

@@ -60,8 +60,8 @@ The scheduler is a simple **round-robin** queue.  All ready tasks sit in
 2. Moves the current task to `sch_queue` (if `TS_READY`), `sch_zombie`
    (if terminating), or leaves it blocked.
 3. Dequeues the next task from `sch_queue`.
-4. Calls `mmu_context()` to load the new task's page directory.
-5. Calls `cpu_restore()` (`_Noreturn` — restores registers and jumps back
+4. Calls `cpu_restore()` (`_Noreturn` — loads the page directory and the
+   registers of the new task, releases the lock of the queue and jumps back
    into the new task).
 
 If no tasks are ready, `cpu_halt()` is called (x86 `hlt` instruction).
@@ -157,7 +157,7 @@ The handler returns to the `restorer` of the libc, which calls `SYS_SIGRETURN`.
 - A process can't be stopped nor continued by a signal (`SIGSTOP`, `SIGCONT`).
 - Zombie reaping (`sch_zombie` list) never frees task memory (TASKS-2).
 - Elapsed time accounting in `scheduler_switch` is TODO (TASKS-3).
-- SMP: the scheduler lock is in place but multi-CPU testing has not been
-  done (TASKS-4).
+- SMP: tested under QEMU only, with a single queue for all the processors
+  (TASKS-4).
 - `waitpid` / child exit status collection syscall is missing (TASKS-6).
 - The entry-point remapping for userspace tasks is incomplete (TASKS-5).

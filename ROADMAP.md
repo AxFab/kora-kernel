@@ -272,13 +272,14 @@ File: `src/tasks/scheduler.c`.
 
 ---
 
-### TASKS-4 — SMP scheduling is untested
+### TASKS-4 — SMP on a real computer
 
-`kready()` exists and the scheduler queue uses a spinlock, but no
-testing or validation has been done with more than one CPU.  APIC
-inter-processor interrupts for scheduler preemption are not sent.
+The tasks run on all the processors, `scripts/test-user.sh -c 4` checks it under
+QEMU. Left: a test on a real computer or VirtualBox, a queue by processor with
+some affinity, and the interruptions of devices on other processors than the
+first one.
 
-Files: `src/core/launch.c`, `src/tasks/scheduler.c`.
+Files: `arch/i386/smp.c`, `src/tasks/scheduler.c`.
 
 ---
 
@@ -438,5 +439,5 @@ File: `docs/Home.md`.
 - [ ] DNS (NET-2)
 - [ ] NTP (NET-3)
 - [ ] ACL enforcement (SEC-1 full)
-- [ ] SMP validation (TASKS-4)
+- [ ] SMP on a real computer (TASKS-4)
 - [ ] x86_64 port (ARCH-1)

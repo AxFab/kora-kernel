@@ -12,12 +12,13 @@
 # (0xA0000).
 #
 # Usage:
-#   scripts/test-user.sh [-s] [-v] [-t SECONDS]
+#   scripts/test-user.sh [-s] [-v] [-c CPUS] [-t SECONDS]
 #
 # Options:
 #   -s          Skip the build of the kernel
 #   -v          Show all the log of the kernel
-#   -t SECONDS  Stop QEMU after this delay (default: 120)
+#   -c CPUS     Number of processors, from 1 to 4 (default: 2)
+#   -t SECONDS  Stop QEMU after this delay (default: 180)
 #
 # The leak tests print a line '[LEAK]' with what the kernel didn't release.
 #
@@ -31,12 +32,14 @@ CROSS="/i386-kora/bin/i386-kora-"
 OUT="build/user"
 SKIP=false
 VERBOSE=false
-DELAY=120
+DELAY=180
+CPUS=2
 
-while getopts "svt:h" opt; do
+while getopts "svc:t:h" opt; do
     case "$opt" in
         s) SKIP=true ;;
         v) VERBOSE=true ;;
+        c) CPUS="$OPTARG" ;;
         t) DELAY="$OPTARG" ;;
         *) sed -n '/^# Usage:/,/^# ---/p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
     esac
@@ -83,7 +86,7 @@ LOG="$OUT/serial.log"
 : >"$LOG"
 qemu-system-i386 -kernel bin/kora-i386.krn \
     -initrd "$OUT/user.tar" \
-    -serial "file:$LOG" -display none -vga std -no-reboot -net none -smp 2 -m 64 \
+    -serial "file:$LOG" -display none -vga std -no-reboot -net none -smp "$CPUS" -m 64 \
     >"$OUT/qemu.log" 2>&1 &
 QEMU=$!
 trap 'kill $QEMU 2>/dev/null || true' EXIT
@@ -101,7 +104,11 @@ if $VERBOSE; then
 fi
 grep -a -o '\[ OK \].*\|\[FAIL\].*\|\[LEAK\].*\|Assertion failed.*' "$LOG" || true
 
-if grep -aq '\[DONE\] success' "$LOG"; then
+# The tests count how many threads really run at once
+FOUND="$(grep -a -o '\[CPUS\] [0-9]' "$LOG" | tail -n 1 | cut -c 8- || true)"
+if grep -aq '\[DONE\] success' "$LOG" && [ "$FOUND" != "$CPUS" ]; then
+    echo "==> The tasks used ${FOUND:-no} processors instead of $CPUS" >&2
+elif grep -aq '\[DONE\] success' "$LOG"; then
     echo "==> Success"
     exit 0
 elif grep -aq '\[DONE\]' "$LOG"; then

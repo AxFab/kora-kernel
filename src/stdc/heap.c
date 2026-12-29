@@ -32,31 +32,42 @@
 
 
 
-static int __room_arena = 0;
+static atomic_int __room_arena = 0;
 static int __arena_option = HEAP_CHECK;
 static size_t __arena_size = (2 * _Mib_);
 static size_t __arena_chunk_size_limit = (16 * _Kib_);
 static llhead_t __arenas;
 static heap_arena_t __firstArena;
+/* Protects the arenas and their count. It's never held while mapping memory, but
+ * a page of an arena might be resolved: so the lock of a memory space must not be
+ * held while using the heap. */
+static splock_t __heap_lock = INIT_SPLOCK;
+
+static void add_arena(heap_arena_t *arena)
+{
+    splock_lock(&__heap_lock);
+    ll_append(&__arenas, &arena->node_);
+    splock_unlock(&__heap_lock);
+}
 
 static heap_arena_t *new_arena(size_t length)
 {
     /* Counted first, as those allocations come from the other arenas */
-    ++__room_arena;
+    atomic_inc(&__room_arena);
     heap_arena_t *arena = (heap_arena_t *)_PRT(malloc)(sizeof(heap_arena_t));
     if (arena == NULL) {
-        --__room_arena;
+        atomic_dec(&__room_arena);
         return NULL;
     }
     void *map = mmap(length);
     if (map == NULL || map == (void *) - 1) {
-        --__room_arena;
+        atomic_dec(&__room_arena);
         _PRT(free)(arena);
         return NULL;
     }
     setup_arena(arena, (size_t)map, length, __arena_chunk_size_limit,
                 __arena_option);
-    ll_append(&__arenas, &arena->node_);
+    add_arena(arena);
     return arena;
 }
 
@@ -69,19 +80,25 @@ static bool has_room(heap_arena_t *arena)
 static heap_arena_t *find_arena(size_t ptr)
 {
     heap_arena_t *arena;
+    splock_lock(&__heap_lock);
     // printf(" FREE - Look for 0x%zx\n", ptr);
     for ll_each(&__arenas, arena, heap_arena_t, node_) {
         // printf("   |-> Arean 0x%zx - 0x%zx\n", arena->address_, arena->address_ + arena->length_);
         if (arena->address_ > ptr || arena->address_ + arena->length_ <= ptr)
             continue;
-        return arena;
+        break;
     }
-    return NULL;
+    splock_unlock(&__heap_lock);
+    return arena;
 }
 
+/* The arena leaves the list first, its addresses might be reused at once */
 static void kill_arena(heap_arena_t *arena)
 {
+    splock_lock(&__heap_lock);
     ll_remove(&__arenas, &arena->node_);
+    splock_unlock(&__heap_lock);
+    unmap((void *)arena->address_, arena->length_);
     _PRT(free)(arena);
 }
 
@@ -106,7 +123,7 @@ void *_PRT(valloc)(size_t size)
     arena->address_ = (size_t)map;
     arena->length_ = length;
     arena->flags_ = HEAP_MAPPED;
-    ll_append(&__arenas, &arena->node_);
+    add_arena(arena);
     return map;
 }
 
@@ -125,6 +142,7 @@ void *_PRT(malloc)(size_t size)
     if (size > __arena_chunk_size_limit - HEAP_HEADER)
         return _PRT(valloc)(size);
 
+    splock_lock(&__heap_lock);
     for ll_each(&__arenas, arena, heap_arena_t, node_) {
         if (arena->flags_ & HEAP_MAPPED || arena->length_ - arena->used_ < size)
             continue;
@@ -133,10 +151,11 @@ void *_PRT(malloc)(size_t size)
         ptr = malloc_r(arena, size);
         if (ptr != NULL) {
             if (room && !has_room(arena))
-                --__room_arena;
+                atomic_dec(&__room_arena);
             break;
         }
     }
+    splock_unlock(&__heap_lock);
 
     if (ptr == NULL) {
         arena = new_arena(__arena_size);
@@ -217,14 +236,15 @@ void _PRT(free)(void *ptr)
     assert(arena != NULL);
     if (arena->flags_ & HEAP_MAPPED) {
         assert((size_t)ptr == arena->address_);
-        unmap((void *)arena->address_, arena->length_);
         kill_arena(arena);
         // } else if ((size_t)ptr >= arena->address_ && (size_t)ptr < arena->address_ + arena->length_) {
     } else {
+        splock_lock(&__heap_lock);
         bool room = has_room(arena);
         free_r(arena, ptr);
         if (!room && has_room(arena))
-            ++__room_arena;
+            atomic_inc(&__room_arena);
+        splock_unlock(&__heap_lock);
         // __FAIL(-1, ""); /* TODO */
     }
 }
@@ -246,8 +266,10 @@ size_t heap_used()
 {
     size_t used = 0;
     heap_arena_t *arena;
+    splock_lock(&__heap_lock);
     for ll_each(&__arenas, arena, heap_arena_t, node_)
         used += arena->flags_ & HEAP_MAPPED ? arena->length_ : arena->used_;
+    splock_unlock(&__heap_lock);
     return used;
 }
 
@@ -257,8 +279,7 @@ void sweep_allocator()
     while (arena) {
         heap_arena_t *next = ll_next(&arena->node_, heap_arena_t, node_);
         if (arena->used_ == 0 && arena != &__firstArena && !(arena->flags_ & HEAP_MAPPED)) {
-            unmap((void *)arena->address_, arena->length_);
-            --__room_arena;
+            atomic_dec(&__room_arena);
             kill_arena(arena);
         }
         arena = next;

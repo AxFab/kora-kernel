@@ -13,6 +13,7 @@ Here is a list of all ways I used to run and test some part of the kernel.
 make check                      # All scenarios of tests/*.sh, on the host
 make check TESTS="fs_ext2"      # Only one
 scripts/test-user.sh            # Programs of tests/user, on the kernel with QEMU
+scripts/test-user.sh -s -c 4    # Same, without the build, with 4 processors
 scripts/test-libm.sh            # openlibm and the FPU, on the kernel with QEMU
 scripts/test-disk.sh            # Drivers ata and ext2 with disk images, on the kernel with QEMU
 ```

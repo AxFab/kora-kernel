@@ -271,8 +271,8 @@ void x86_pgflt(size_t vaddr, int code, regs_t *regs)
     if (ret != 0) {
         x86fault_t *fault = &x86_exceptions[14];
         vmsp_display(__mmu.kspace);
-        if (__mmu.uspace)
-            vmsp_display(__mmu.uspace);
+        if (memory_uspace())
+            vmsp_display(memory_uspace());
         dump_x86_error_regs(regs);
         irq_fault(fault->name, fault->raise, code & x86_PFEC_USR);
         signal_handle(regs, &regs->eip + 1, NULL);
@@ -295,8 +295,12 @@ void pic_ack(int);
 /* Defined in apic.c — non-NULL when the local APIC is active */
 extern volatile uint32_t *apic_ptr;
 
+void smp_wakeup(void);
+bool smp_message(int no);
+
 void x86_irq(int no, regs_t *regs)
 {
+    smp_wakeup();
     /* When the I/O APIC + local APIC are in use EOI must go to the local APIC,
      * not to the legacy 8259 PIC (which has been masked off). */
     if (apic_ptr)
@@ -310,7 +314,12 @@ void x86_irq(int no, regs_t *regs)
 
 void x86_ipi(int no, regs_t *regs)
 {
-    kprintf(-1, "cpu%d - x86-IPI %d\n", cpu_no(), no);
+    smp_wakeup();
+    if (!smp_message(no))
+        return;
+    irq_sched();
+    // This task might have received a signal from another processor
+    signal_handle(regs, &regs->eip, NULL);
 }
 
 void x86_syscall(regs_t *regs)

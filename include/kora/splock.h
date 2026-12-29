@@ -28,6 +28,7 @@ extern void irq_reset(bool enable);
 extern bool irq_enable();
 extern void irq_disable();
 extern void irq_zero();
+extern void irq_wait();
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
@@ -50,7 +51,7 @@ static inline void splock_lock(splock_t *lock)
         if (atomic_xchg(lock, 1) == 0)
             return;
         while (*lock != 0)
-            atomic_break();
+            irq_wait();
     }
 }
 

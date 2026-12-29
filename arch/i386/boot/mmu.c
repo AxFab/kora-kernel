@@ -19,6 +19,7 @@
  */
 #include <kernel/core.h>
 #include <kernel/memory.h>
+#include <bits/atomic.h>
 
 #define MMU_KRN(vaddr)  (size_t*)(0xFFBFF000 | (((vaddr) >> 20) & ~3))
 #define MMU_DIR(vaddr)  (size_t*)(0xFFFFF000 | (((vaddr) >> 20) & ~3))
@@ -59,6 +60,8 @@ void mboot_memory();
 
 void setup_allocator(void *ptr, size_t len);
 void x86_set_cr3(size_t cr3);
+void smp_uspace(vmsp_t *vmsp);
+void smp_shootdown(bool kernel);
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
 
@@ -89,9 +92,21 @@ void mmu_leave()
 /* Without any memory space, there is only the one of the kernel */
 void mmu_context(vmsp_t *vmsp)
 {
-    page_t dir_pg = vmsp != NULL ? vmsp->directory : __mmu.kspace->directory;
-    __mmu.uspace = vmsp;
-    x86_set_cr3(dir_pg);
+    x86_set_cr3(mmu_switch(vmsp));
+}
+
+/* The same, but the caller has to load this directory */
+size_t mmu_switch(vmsp_t *vmsp)
+{
+    smp_uspace(vmsp);
+    return vmsp != NULL ? vmsp->directory : __mmu.kspace->directory;
+}
+
+/* The entry of a page has been changed, forget the previous one */
+static void mmu_invalidate(size_t vaddr)
+{
+    invalidate_page(vaddr);
+    smp_shootdown(vaddr >= MMU_BOUND_KLOWER);
 }
 
 /* Find the entry of a page, or NULL without any table for it. Each directory
@@ -163,9 +178,13 @@ size_t mmu_protect(size_t vaddr, int flags)
     size_t *tbl = mmu_entry(vaddr);
     if (tbl == NULL || (*tbl & PG_PRESENT) == 0)
         return 0;
-    size_t pg = *tbl & ~(PAGE_SIZE - 1);
-    *tbl = pg | mmu_flags(vaddr, flags) | (*tbl & (PG_ACCESSED | PG_DIRTY));
-    invalidate_page(vaddr);
+    // Another processor might write on the page right now, which changes the entry
+    atomic_int *entry = (atomic_int *)tbl;
+    int prev = *entry, last;
+    size_t pg = prev & ~(PAGE_SIZE - 1);
+    while ((last = atomic_cmpxchg(entry, prev, pg | mmu_flags(vaddr, flags) | (prev & (PG_ACCESSED | PG_DIRTY)))) != prev)
+        prev = last;
+    mmu_invalidate(vaddr);
     return pg;
 }
 
@@ -191,7 +210,7 @@ size_t mmu_drop(size_t vaddr)
     // if (vaddr < 0x500000)
     //     kprintf(-1, "[MMU] Drop page at %p using %p {%p.%p}\n", vaddr, pg, cr3, tbl);
     *tbl = 0;
-    invalidate_page(vaddr);
+    mmu_invalidate(vaddr);
     return pg;
 }
 

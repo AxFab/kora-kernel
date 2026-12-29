@@ -23,6 +23,7 @@
 #include <kernel/stdc.h>
 #include <kernel/irq.h>
 #include <kernel/mods.h>
+#include <kora/splock.h>
 #include <string.h>
 #include <stdbool.h>
 
@@ -34,6 +35,7 @@ void cpuid_setup(sys_info_t *sysinfo);
 void apic_setup(sys_info_t *sysinfo);
 void tss_setup(sys_info_t *sysinfo);
 void fpu_setup(void);
+void smp_online(void);
 
 void mboot_modules();
 void pci_setup();
@@ -65,6 +67,7 @@ void cpu_setup(sys_info_t *sysinfo)
         // acpi ?
         cpuid_setup(sysinfo);
         tss_setup(sysinfo);
+        smp_online();
         return;
     }
 
@@ -84,6 +87,7 @@ void cpu_setup(sys_info_t *sysinfo)
     pit_setup();
 
     tss_setup(sysinfo);
+    smp_online();
     /* Use irq_gsi(0) rather than 0 directly: QEMU's MADT maps ISA IRQ 0
      * (PIT) to GSI 2 via an interrupt source override, so the I/O APIC
      * delivers the clock on pin 2.  irq_gsi() returns the correct slot. */
@@ -155,13 +159,17 @@ void cls_write(const char *buf)
 }
 
 
+static splock_t kwrite_lock = INIT_SPLOCK;
+
 void kwrite(const char *buf)
 {
+    splock_lock(&kwrite_lock);
     // Console
     cls_write(buf);
     // Serial
     size_t len = strlen(buf);
     serial_send(0, buf, len);
+    splock_unlock(&kwrite_lock);
 }
 
 
