@@ -4,7 +4,7 @@
 # Run a graphical program alone on the kernel, under QEMU: one of kora-utils
 # (src/ui), or the terminal with a shell and some commands.
 #
-# The kernel, kora-libc, kora-lgfx and the programs are built inside the
+# The kernel, kora-libc, openlibm, kora-lgfx and the programs are built inside the
 # axfab/kora-gcc Docker image, from the repositories next to this one. Without
 # compositor, the program uses the whole screen.
 #
@@ -15,8 +15,9 @@
 # Usage:
 #   scripts/run-app.sh [-s] [-n] [PROGRAM] [-- QEMU OPTIONS]
 #
-#   PROGRAM     terminal (kora-desktop, with kora-krish and the commands of
-#               kora-utils), calc (default), mine-sweeper...
+#   PROGRAM     terminal (kora-desktop, with kora-krish, the commands of
+#               kora-utils and the tests of libm: test-libm, test-double and
+#               test-float), calc (default), mine-sweeper...
 #   -s          Skip the build
 #   -n          Prepare the files, but don't run QEMU
 #
@@ -62,7 +63,7 @@ else
     echo "'xorriso' not found (brew install xorriso)" >&2
     exit 1
 fi
-REPOS="kora-libc kora-lgfx kora-utils"
+REPOS="kora-libc openlibm kora-lgfx kora-utils"
 [ "$APP" = "terminal" ] && REPOS="$REPOS kora-desktop kora-krish"
 for repo in $REPOS; do
     [ -d "$SOURCES/$repo" ] || { echo "'$SOURCES/$repo' not found" >&2; exit 1; }
@@ -77,27 +78,13 @@ if ! $SKIP; then
     echo "==> Build"
     rm -rf "$OUT"
     mkdir -p "$OUT"/{libc,lgfx,utils,krish,desktop,sys/lib}
-    # The kernel has no libm yet, those are the only functions used by lgfx
-    cat >"$OUT/libm.c" <<'EOF'
-double floor(double x)
-{
-    double t = (double)(long)x;
-    return t > x ? t - 1 : t;
-}
-double ceil(double x)
-{
-    double t = (double)(long)x;
-    return t < x ? t + 1 : t;
-}
-EOF
     BUILD="set -ex
         ARGS='target=i386-pc-kora CROSS=$CROSS NODEPS=y'
         SYS=/src/$OUT/sys
         make -j4 \$ARGS NOCOV=y
         cd /src/$OUT/libc
         make -j4 -f /kora-libc/Makefile \$ARGS prefix=\$SYS install
-        ${CROSS}gcc -O1 -fPIC -fno-builtin -c ../libm.c -o ../libm.o
-        ${CROSS}ar rcs \$SYS/lib/libm.a ../libm.o
+        /src/scripts/openlibm.sh /openlibm /src/$OUT/openlibm \$SYS $CROSS
         cd /src/$OUT/lgfx
         make -j4 -f /kora-lgfx/Makefile \$ARGS disto=kora use_ft=n use_png=n sysdir=\$SYS prefix=\$SYS install
         CC='${CROSS}gcc -B/src/$OUT/sys/lib'"
@@ -108,7 +95,8 @@ EOF
         cd /src/$OUT/krish
         make -f /kora-krish/Makefile \$ARGS CC=\"\$CC\" sysdir=\$SYS krish
         cd /src/$OUT/utils
-        make -f /kora-utils/Makefile \$ARGS CC=\"\$CC\" sysdir=\$SYS $COMMANDS"
+        make -f /kora-utils/Makefile \$ARGS CC=\"\$CC\" sysdir=\$SYS $COMMANDS
+        \$CC -std=gnu11 -Wall -fno-builtin -isystem \$SYS/include -L\$SYS/lib -o bin/test-libm /src/tests/libm/libm.c -lm"
     else
         BUILD="$BUILD
         cd /src/$OUT/utils
@@ -138,11 +126,12 @@ tar cf "$OUT/drivers.tar" -C lib ata.ko isofs.ko ps2.ko vga.ko
 if [ "$APP" = "terminal" ]; then
     cp "$BIN" "$OUT/krish/bin/krish" "$OUT/cd/"
     cp -R "$OUT/utils/bin" "$OUT/cd/bin"
+    cp "$OUT/openlibm/test-double" "$OUT/openlibm/test-float" "$OUT/cd/bin/"
     printf 'Hello from Kora!\n' >"$OUT/cd/readme.txt"
 else
     cp "$BIN" "$OUT/cd/krish"
 fi
-cp "$OUT/sys/lib/libc.so" "$OUT/sys/lib/libgfx.so" "$OUT/cd/"
+cp "$OUT/sys/lib/libc.so" "$OUT/sys/lib/libm.so" "$OUT/sys/lib/libgfx.so" "$OUT/cd/"
 $MKISO -quiet -R -o "$OUT/app.iso" "$OUT/cd" >"$OUT/iso.log" 2>&1 || { cat "$OUT/iso.log" >&2; exit 1; }
 
 # -- Run -----------------------------------------------------------------------

@@ -90,6 +90,9 @@ void scheduler_switch(int status)
     if (task) {
         if (cpu_save(&task->jmpbuf) != 0)
             return;
+#ifdef KORA_KRN
+        fpu_save(&task->fpu);
+#endif
 
         // TODO -- Register elapsed time !
         if (status == TS_ZOMBIE)
@@ -132,6 +135,7 @@ void scheduler_switch(int status)
         cpu_halt();
     } else {
         mmu_context(task->vmsp);
+        fpu_load(&task->fpu);
         cpu_restore(&task->jmpbuf);
     }
 #endif

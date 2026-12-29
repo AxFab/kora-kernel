@@ -125,6 +125,7 @@ make                   # Build the kernel (freestanding, requires cross-compiler
 make check             # Build and run all hosted unit tests (scripts/check.sh)
 make check TESTS="fs_ext2 net_ip0"  # Only some scenarios
 scripts/test-libc.sh   # Check signals and processes of kora-libc (C89), the same way
+scripts/test-libm.sh   # Check openlibm and the FPU on the kernel, the same way
 scripts/test-user.sh   # Run programs on the kernel, under QEMU (needs Docker)
 scripts/run-app.sh calc  # Run a graphical program of kora-utils alone, under QEMU (needs Docker and xorriso)
 scripts/test-disk.sh   # Check ata and ext2 on the kernel, under QEMU (needs Docker and e2fsprogs)
@@ -424,7 +425,8 @@ The driver `vga.ko` is on the ramdisk for the `screen:` tests.
 of `kora-utils/src/ui` (repositories next to this one) into `build/app/`, and
 starts the program instead of `krish`.  The files are on a CD-ROM image as they
 are too large for a ramdisk given by QEMU.  With `terminal`, it takes the one of
-`kora-desktop`, the shell `kora-krish` and some commands of `kora-utils`.
+`kora-desktop`, the shell `kora-krish`, some commands of `kora-utils` and the
+tests of libm (`test-libm`, `test-double`, `test-float`).
 
 Rules met while running them:
 
@@ -488,6 +490,20 @@ to be used as the streams of a program: there is no `/dev/pts`, nor `/dev/tty`.
 - `SPW_GROUP` puts a new process in its own group. Ignored and blocked signals are
   kept by the children, unless `SPW_SIGDFL`.
 
+### Floating-point registers (`arch/i386/fpu.c`)
+
+- They belong to the applications: no `float` nor SSE in the kernel or a driver.
+- `scheduler_switch()` saves and loads all of them at each switch (`task->fpu`,
+  FXSAVE). A task must be saved before it's given to the queue.
+- A new program starts with clean registers, a thread takes the rounding mode of
+  its creator (C11). A signal handler starts with clean ones, the others are on
+  the stack of the program (`x86sigframe`) until `SYS_SIGRETURN`.
+- `kora-libc` has no libm: `scripts/openlibm.sh` builds the one of the repository
+  `openlibm` as `libm.so`. The values of `<math.h>` and `<fenv.h>` in `kora-libc`
+  must be the ones of openlibm.
+- QEMU (without KVM) never raises the exceptions of SSE, and version 8.2 gives a
+  wrong quotient with FPREM1: `remquo()` fails there only.
+
 ### Files of the processes
 
 - `sys_spawn` shares the three `file_t` with the child: same position, `O_APPEND`
@@ -526,6 +542,8 @@ in `arch/$(target)/`:
 | `cpu_prepare(cpu_state_t *, stack, func, arg)` | Init context for new task |
 | `cpu_restore(cpu_state_t *)` | Restore context (`_Noreturn`) |
 | `cpu_halt()` | CPU idle loop |
+| `fpu_init(fpu_state_t *, inherit)` | Floating-point registers of a new task |
+| `fpu_save(fpu_state_t *)` / `fpu_load(const fpu_state_t *)` | Save and load them |
 | `cpu_usermode(start, stack)` | Jump to userspace |
 | `mmu_enable()` / `mmu_leave()` | Switch MMU on/off |
 | `mmu_context(vmsp_t *)` | Load page directory |
@@ -589,8 +607,7 @@ The `.ksymbols` ELF section holds pointers to all `kapi_t` records;
 - **SMP**: Data structures are lock-protected and SMP-ready, but
   `kready()` / multi-CPU scheduling is untested.
 - **Signals**: no stop nor continue (`SIGSTOP` is refused, `SIGTSTP` does nothing
-  by default), no `SA_SIGINFO`, no alarm. The FPU state isn't saved around a
-  handler.
+  by default), no `SA_SIGINFO`, no alarm.
 - **Process end**: `exit` only ends the calling task, the other threads of
   the process continue.  A thread nobody waits for stays a zombie until its
   creator ends.  A fault inside the kernel loses the resources of the task.

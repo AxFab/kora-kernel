@@ -33,6 +33,7 @@ void acpi_setup(sys_info_t *sysinfo);
 void cpuid_setup(sys_info_t *sysinfo);
 void apic_setup(sys_info_t *sysinfo);
 void tss_setup(sys_info_t *sysinfo);
+void fpu_setup(void);
 
 void mboot_modules();
 void pci_setup();
@@ -59,6 +60,7 @@ x86_info_t x86info;
 void cpu_setup(sys_info_t *sysinfo)
 {
     int no = cpu_no();
+    fpu_setup();
     if (no != 0) {
         // acpi ?
         cpuid_setup(sysinfo);

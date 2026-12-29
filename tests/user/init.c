@@ -23,6 +23,7 @@
  * line for each test, which are read by 'scripts/test-user.sh' */
 
 static char child_path[64];
+static char fpu_path[64];
 static char missing_path[64];
 static char invalid_path[64];
 static int tests = 0;
@@ -635,6 +636,47 @@ static void test_signal_process()
     report("signal: a group of processes", success);
     signal(SIGUSR1, SIG_DFL, 0, 0);
     signal(SIGUSR2, SIG_DFL, 0, 0);
+}
+
+/* -- Floating-point -------------------------------------------------------- */
+static long start_fpu(const char *mode, const char *arg)
+{
+    const char *args[] = { mode, arg, 0 };
+    int streams[] = { 0, 1, 1 };
+    return spawn_flags(fpu_path, args, streams, SPW_SIGDFL);
+}
+
+static int fpu(const char *mode, int code, int signum)
+{
+    struct exitinfo info = { -1, -1 };
+    long pid = start_fpu(mode, 0);
+    return pid > 0 && wait(pid, &info, 0) == pid && info.signum == signum && (signum != 0 || info.code == code);
+}
+
+static void test_fpu()
+{
+    struct exitinfo info;
+    collect();
+    report("fpu: a new program has clean registers", fpu("start", 0, 0));
+
+    /* Each one with its own values and rounding mode */
+    const char *names[] = { "1", "2", "3", "4" };
+    long pids[4];
+    int success = 1;
+    for (int i = 0; i < 4; ++i)
+        pids[i] = start_fpu("keep", names[i]);
+    success = fpu("start", 0, 0);
+    for (int i = 0; i < 4; ++i)
+        success = pids[i] > 0 && wait(pids[i], &info, 0) == pids[i] && info.code == 0 && info.signum == 0 && success;
+    report("fpu: four processes keep their registers", success);
+    report("fpu: and four threads too", fpu("threads", 0, 0));
+    report("fpu: a thread takes the rounding mode", fpu("inherit", 0, 0));
+    report("fpu: a signal handler has its own registers", fpu("signal", 0, 0));
+    report("fpu: wrong registers after a handler", fpu("corrupt", 0, 0));
+    report("fpu: stop on a division by zero", fpu("divide", 0, SIGFPE));
+    report("fpu: catch a division by zero", fpu("divide-exit", 40 + SIGFPE, 0));
+    // QEMU never raises the exceptions of SSE when it emulates the processor
+    report("fpu: catch it with SSE", fpu("divide-simd", 40 + SIGFPE, 0) || fpu("divide-simd", 2, 0));
 }
 
 /* -- Futex and timers ------------------------------------------------------ */
@@ -2006,6 +2048,7 @@ int main(int argc, char **argv)
             dir = len + 1;
     }
     set_path(child_path, argv[0], dir, "child");
+    set_path(fpu_path, argv[0], dir, "fpu");
     set_path(missing_path, argv[0], dir, "missing");
     set_path(invalid_path, argv[0], dir, "invalid");
 
@@ -2051,6 +2094,7 @@ int main(int argc, char **argv)
     test_signals();
     test_signal_process();
     test_pty_signals();
+    test_fpu();
     test_futex();
     test_locks();
     test_timers();

@@ -319,9 +319,9 @@ static void fault_thread(long value)
 /* Give our own registers to the kernel, as if a handler was at its end */
 static void fake_return(unsigned eip, unsigned eflags)
 {
-    static unsigned frame[32];
+    static unsigned frame[32 + 128];
     static unsigned stack[1024];
-    // signum, mask, edi, esi, ebp, ebx, edx, ecx, eax, eip, eflags, esp
+    // signum, mask, edi, esi, ebp, ebx, edx, ecx, eax, eip, eflags, esp, then the FPU
     frame[11] = eip;
     frame[12] = eflags;
     frame[13] = (unsigned)&stack[1000];

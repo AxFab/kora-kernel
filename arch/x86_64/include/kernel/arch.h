@@ -26,6 +26,11 @@
 
 typedef size_t cpu_state_t[8];
 
+/* TODO -- Registers of the FPU */
+typedef struct fpu_state {
+    uint8_t raw[16];
+} fpu_state_t;
+
 typedef struct x86_info x86_info_t;
 typedef struct x86_cpu x86_cpu_t;
 

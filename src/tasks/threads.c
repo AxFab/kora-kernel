@@ -83,6 +83,7 @@ static task_t *task_create(scheduler_t *sch, task_t *parent, const char *name, i
     task->parent = parent;
     task->is_thread = flags & KEEP_VM ? true : false;
     task->name = name != NULL ? kstrdup(name) : NULL;
+    fpu_init(&task->fpu, task->is_thread);
 
     // Register
     splock_lock(&sch->lock);

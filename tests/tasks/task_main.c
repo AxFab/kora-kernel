@@ -131,6 +131,8 @@ void irq_zero() {}
 
 int cpu_save(cpu_state_t *jbuf) { return 0; }
 
+void fpu_init(fpu_state_t *state, bool inherit) {}
+
 // _Noreturn void cpu_restore(task_t *task) { for (;;); }
 // _Noreturn void cpu_halt() { for (;;); }
 

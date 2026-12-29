@@ -107,6 +107,7 @@ struct task {
     char *name;
     void *stack;
     cpu_state_t jmpbuf;
+    fpu_state_t fpu;
     task_status_t status;
     bbnode_t node;
     splock_t lock;
@@ -180,6 +181,15 @@ _Noreturn void cpu_restore(cpu_state_t *buf);
 _Noreturn void cpu_halt();
 _Noreturn void cpu_usermode(void *start, void *stack);
 int cpu_no();
+
+/* Floating-point registers */
+void fpu_setup(void);
+void fpu_init(fpu_state_t *state, bool inherit);
+void fpu_save(fpu_state_t *state);
+void fpu_load(const fpu_state_t *state);
+/* Around a signal handler, on the memory of the application */
+void fpu_push(void *ptr);
+void fpu_pull(const void *ptr);
 
 
 // int task_fork(const char *name, void *func, void *arg, int flags);

@@ -26,6 +26,12 @@
 
 typedef size_t cpu_state_t[8];
 
+/* Registers of the FPU, on an area aligned on 16 bytes: see fpu.c */
+#define FPU_AREA_SIZE 512
+typedef struct fpu_state {
+    uint8_t raw[FPU_AREA_SIZE + 16];
+} fpu_state_t;
+
 typedef struct x86_info x86_info_t;
 typedef struct x86_cpu x86_cpu_t;
 

@@ -85,7 +85,7 @@ x86fault_t x86_exceptions[] = {
     { .name = "Overflow", .mnemonic = "#OF", .raise = SIGTRAP }, // 4 - TRAP
     { .name = "Bound Range Exceeded", .mnemonic = "#BR", .raise = SIGABRT }, // 5 - FAULT
     { .name = "Invalid Opcode", .mnemonic = "#UD", .raise = SIGILL }, // 6 - FAULT
-    { .name = "Device Not Available", .mnemonic = "#NM", .raise = SIGKILL }, // 7 - FAULT
+    { .name = "Device Not Available", .mnemonic = "#NM", .raise = SIGFPE }, // 7 - FAULT
     { .name = "Double Fault", .mnemonic = "#DF", .raise = SIGKILL }, // 8 - ABORT, ERR_CODE
     { .name = "Coprocessor Segment Overrun", .mnemonic = NULL, .raise = SIGABRT }, // 9 - FAULT
     { .name = "Invalid TSS", .mnemonic = "#TS", .raise = SIGSEGV }, // 10 - FAULT, ERR_CODE
@@ -135,6 +135,7 @@ struct x86sigframe {
     uint32_t mask;
     uint32_t edi, esi, ebp, ebx, edx, ecx, eax;
     uint32_t eip, eflags, esp;
+    uint8_t fpu[FPU_AREA_SIZE];
 };
 
 /* The flags an application can change: CF PF AF ZF SF TF DF OF AC ID */
@@ -188,6 +189,7 @@ static void signal_handle(regs_t *regs, uint32_t *back, const uint32_t *restart)
         frame->eip = iret->eip;
         frame->eflags = iret->eflags;
         frame->esp = iret->esp;
+        fpu_push(frame->fpu);
         iret->eip = (uint32_t)action.handler;
         iret->esp = (uint32_t)frame;
         iret->eflags &= ~(x86_EFLAGS_DF | x86_EFLAGS_TF);
@@ -214,6 +216,7 @@ static void signal_restore(regs_t *regs)
     regs->eip = frame->eip;
     regs->eflags = (regs->eflags & ~x86_EFLAGS_USER) | (frame->eflags & x86_EFLAGS_USER);
     regs->esp = frame->esp;
+    fpu_pull(frame->fpu);
     signal_return(frame->mask);
 }
 
