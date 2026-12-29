@@ -661,7 +661,7 @@ int __mprotect(vmsp_t *vmsp, size_t *params)
 int __dlib(vmsp_t *vmsp, size_t *params)
 {
     char *name = (char *)params[0];
-    int ret = dlib_open(vmsp, NULL, NULL, name);
+    int ret = dlib_open(vmsp, NULL, NULL, name, NULL);
     if (ret != 0)
         cli_error("Error on loading library %s", name);
     return ret;

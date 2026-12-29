@@ -55,6 +55,20 @@ static int copyresources(char *buf, size_t len)
     return 0;
 }
 
+static int copypid(char *buf, size_t len)
+{
+    if (len < sizeof(int)) {
+        errno = EINVAL;
+        return -1;
+    }
+    // Threads are known by their process
+    task_t *task = __current;
+    while (task->is_thread && task->parent != NULL)
+        task = task->parent;
+    *(int *)buf = task->pid;
+    return 0;
+}
+
 long sys_ginfo(unsigned info, char *buf, size_t len)
 {
     if (vmsp_check(__current->vmsp, buf, len, VM_WR) != 0)
@@ -78,6 +92,8 @@ long sys_ginfo(unsigned info, char *buf, size_t len)
         return vfs_readpath(__current->fsa, ".", __current->user, buf, MIN(len, PAGE_SIZE), false);
     case SNFO_RESOURCES:
         return copyresources(buf, len);
+    case SNFO_PID:
+        return copypid(buf, len);
     // case SNFO_USERNAME:
         // case SNFO_USERMAIL:
         // case SNFO_HOSTNAME:

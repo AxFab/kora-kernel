@@ -26,6 +26,8 @@
 #include <kernel/mman.h>
 #include <bits/io.h>
 
+#define DUP_MAX 1024 // Highest descriptor someone can ask
+
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
 long sys_open(const char *path, int flags, int mode)
@@ -40,6 +42,7 @@ long sys_open(const char *path, int flags, int mode)
     // The options of open (O_RDONLY, O_RDWR...) are not access rights (VM_RD...)
     file_t *file = file_from_inode(ino, vfs_open_access(flags));
     vfs_close_inode(ino); // The file has its own reference
+    file->append = flags & O_APPEND;
     int fd = resx_put(__current->fset, RESX_FILE, file, (void *)file_close);
     return fd;
 }
@@ -133,18 +136,21 @@ long sys_read(int fd, char *buf, int len)
     if (vmsp_check(__current->vmsp, buf, len, VM_WR) != 0)
         return -1;
 
-    file_t *file = resx_get(__current->fset, RESX_FILE, fd);
-    if (file == NULL) {
-        errno = EBADF;
+    file_t *file = file_use(__current->fset, fd);
+    if (file == NULL)
         return -1;
-    }
-    if ((file->oflags & VM_RD) == 0) {
+
+    int ret = -1;
+    if (file->oflags & VM_RD)
+        ret = vfs_read(file->ino, buf, len, file->off, 0);
+    else
         errno = EPERM;
-        return -1;
-    }
-    int ret = vfs_read(file->ino, buf, len, file->off, 0);
     if (ret >= 0)
         file->off += ret;
+
+    int err = errno;
+    file_release(file);
+    errno = err;
     return ret;
 }
 
@@ -163,18 +169,23 @@ long sys_write(int fd, const char *buf, int len)
         kprintf(-1, "Task%d] %.*s\n", __current->pid, len, buf);
     }
 
-    file_t *file = resx_get(__current->fset, RESX_FILE, fd);
-    if (file == NULL) {
-        errno = EBADF;
+    file_t *file = file_use(__current->fset, fd);
+    if (file == NULL)
         return -1;
-    }
-    if ((file->oflags & VM_WR) == 0) {
+
+    int ret = -1;
+    if (file->append)
+        file->off = file->ino->length;
+    if (file->oflags & VM_WR)
+        ret = vfs_write(file->ino, buf, len, file->off, 0);
+    else
         errno = EPERM;
-        return -1;
-    }
-    int ret = vfs_write(file->ino, buf, len, file->off, 0);
     if (ret > 0)
         file->off += ret;
+
+    int err = errno;
+    file_release(file);
+    errno = err;
     return ret;
 }
 
@@ -202,17 +213,38 @@ long sys_access(const char *path, int flags)
 //     return ret;
 // }
 
-long sys_ioctl(int fd, int cmd, void **args)
+/* Give another descriptor to a file, `F_DUP2FD` replaces the one which exists */
+static long sys_dup(file_t *file, int fd, int cmd, long param)
 {
-    file_t *file = resx_get(__current->fset, RESX_FILE, fd);
-    if (file == NULL) {
-        errno = EBADF;
+    if (param < 0 || param >= DUP_MAX) {
+        errno = cmd == F_DUP2FD ? EBADF : EINVAL;
         return -1;
     }
-    // Drivers read only the first parameter, given by value
-    if (vmsp_check(__current->vmsp, args, sizeof(void *), VM_RD) != 0)
+    if (cmd == F_DUP2FD && fd == param)
+        return fd;
+    file_open(file);
+    if (cmd == F_DUP2FD)
+        return resx_put_at(__current->fset, param, RESX_FILE, file, (void *)file_close);
+    return resx_put_from(__current->fset, param, RESX_FILE, file, (void *)file_close);
+}
+
+long sys_ioctl(int fd, int cmd, void **args)
+{
+    file_t *file = file_use(__current->fset, fd);
+    if (file == NULL)
         return -1;
 
-    int ret = vfs_ioctl(file->ino, cmd, args);
+    // Drivers read only the first parameter, given by value
+    int ret = -1;
+    if (vmsp_check(__current->vmsp, args, sizeof(void *), VM_RD) == 0) {
+        if (cmd == F_DUPFD || cmd == F_DUP2FD)
+            ret = sys_dup(file, fd, cmd, (long)args[0]);
+        else
+            ret = vfs_ioctl(file->ino, cmd, args);
+    }
+
+    int err = errno;
+    file_release(file);
+    errno = err;
     return ret;
 }

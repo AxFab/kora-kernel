@@ -422,7 +422,8 @@ The driver `vga.ko` is on the ramdisk for the `screen:` tests.
 `scripts/run-app.sh` builds the kernel, `kora-libc`, `kora-lgfx` and a program
 of `kora-utils/src/ui` (repositories next to this one) into `build/app/`, and
 starts the program instead of `krish`.  The files are on a CD-ROM image as they
-are too large for a ramdisk given by QEMU.
+are too large for a ramdisk given by QEMU.  With `terminal`, it takes the one of
+`kora-desktop`, the shell `kora-krish` and some commands of `kora-utils`.
 
 Rules met while running them:
 
@@ -450,6 +451,36 @@ and `seat_motion()`.
 - `SEAT_DAMAGE` copies an area of the picture on the screen. It's done when the
   call returns, so the picture can be used again.
 - No timer: `SEAT_TIMEOUT` limits the time of a `read` (`ETIMEDOUT`).
+
+### Pseudo-terminals (`src/core/pty.c`, `include/kernel/pty.h`)
+
+Each `open` of `/dev/ptmx` gives a new terminal, on the side of the program which
+draws it (master). `TIOCGPTPEER` returns a descriptor for the other side (slave),
+to be used as the streams of a program: there is no `/dev/pts`, nor `/dev/tty`.
+
+- The commands, flags and `struct termios` have the values of Linux. They are also
+  in `bits/ioctl.h` and `bits/termios.h` of `kora-libc`: change both.
+- By default the input is given by lines, with echo, and can be corrected
+  (`^H`, `^W`, `^U`, `^D`). `ICANON` and `ECHO` are removed by the programs which
+  handle the keys themselves; `VMIN` and `VTIME` are used.
+- Writing on the master never waits: when nobody reads it takes less, then gives
+  `EAGAIN`. The terminal would block with its own program otherwise.
+- The end: the master reads zero once all the slaves are closed (and everything
+  has been read), slaves read zero and write with `EIO` once the master is closed.
+- `^C`, `^\`, `^Z` only forget the line, and a new size isn't told to the
+  programs: look for `TODO` in this file once there are signals.
+
+### Files of the processes
+
+- `sys_spawn` shares the three `file_t` with the child: same position, `O_APPEND`
+  kept. `F_DUPFD` and `F_DUP2FD` (`fcntl`) also share a `file_t`.
+- `file_t.refs` counts the descriptors: `usage(-1)` is called with the last one,
+  even if a thread is still reading, so this read ends. `file_t.uses` keeps the
+  memory until then: use `file_use()` / `file_release()` around what can block.
+- The environment is on the stack after the arguments (`task_params()`), all of it
+  under `TASK_PARAMS_MAX`. `LD_LIBRARY_PATH` is used to look for the libraries.
+- Without `bin/init`, the kernel starts `terminal` from the CD-ROM, or else
+  `krish`. The CD-ROM is the root: `PATH=/bin:/usr/bin:/`.
 
 `scripts/test-disk.sh` checks the ata and ext2 drivers on the kernel, with the
 module of `tests/disk/` and disk images created for the test.

@@ -252,6 +252,26 @@ static int number(const char *text)
     return value * sign;
 }
 
+/* Our environment has those two variables, and nothing else */
+static void do_env()
+{
+    char **envp = environment;
+    answer(envp[0] && equals(envp[0], "ONE=1") && envp[1] && equals(envp[1], "TWO=a b") && !envp[2]);
+}
+
+/* Give back each line of a terminal, until its end */
+static int do_tty()
+{
+    char buf[100];
+    int len, count = 0;
+    while ((len = read(0, buf, sizeof(buf))) > 0) {
+        write(1, "<", 1);
+        write(1, buf, len);
+        count++;
+    }
+    return len == 0 ? count : -1;
+}
+
 int main(int argc, char **argv)
 {
     const char *mode = argc > 1 ? argv[1] : "";
@@ -261,6 +281,16 @@ int main(int argc, char **argv)
         do_spin();
     else if (equals(mode, "args"))
         do_args(argc, argv);
+    else if (equals(mode, "length")) {
+        int length = 0;
+        for (int i = 2; i < argc; ++i)
+            for (const char *ptr = argv[i]; *ptr == 'x'; ++ptr)
+                length++;
+        answer(length == 9 * 2999);
+    } else if (equals(mode, "env"))
+        do_env();
+    else if (equals(mode, "tty"))
+        return do_tty();
     else if (equals(mode, "read"))
         do_read(400000);
     else if (equals(mode, "fault"))

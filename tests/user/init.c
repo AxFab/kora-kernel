@@ -93,6 +93,10 @@ static void test_spawn()
     streams[0] = 42;
     success = spawn(child_path, args, streams) <= 0;
     report("spawn: bad stream", success);
+
+    int pid = 0;
+    success = syscall(SYS_GINFO, SNFO_PID, (long)&pid, sizeof(pid), 0, 0) == 0 && pid > 1;
+    report("spawn: know our own id", success);
     streams[0] = 0;
     success = spawn("/mnt/not/here", args, streams) == -1 && sys_errno == ENOENT;
     success = success && spawn(invalid_path, args, streams) == -1 && sys_errno == ENOEXEC;
@@ -556,6 +560,10 @@ static void test_open()
 
     success = read(fd, buf, 4) == -1 && sys_errno == EBADF;
     report("open: use a closed file", success);
+
+    fd = open("/null", O_WRONLY | O_TRUNC);
+    success = fd >= 0 && write(fd, buf, 4) == 4 && close(fd) == 0;
+    report("open: truncate a device", success);
 }
 
 /* All the ways to give a wrong pointer to the kernel */
@@ -584,6 +592,7 @@ static void test_pointers()
         { "ginfo", SYS_GINFO, 3, "4WL" },
         { "sinfo", SYS_SINFO, 3, "4SL" },
         { "open", SYS_OPEN, 3, "S00" },
+        { "access", SYS_ACCESS, 2, "S0" },
         { "opendir", SYS_OPENDIR, 1, "S" },
         { "readdir", SYS_READDIR, 3, "DWL" },
         { "seek", SYS_SEEK, 3, "FW0" },
@@ -676,12 +685,25 @@ static void test_pointers()
 
     /* Too many arguments, or too large */
     static char large[3000];
-    const char *args[] = { large, large, 0 };
+    const char *args[13];
+    for (int i = 0; i < 12; ++i)
+        args[i] = large;
+    args[12] = 0;
     int streams[] = { 0, 1, 1 };
     for (int i = 0; i < 2999; ++i)
         large[i] = 'x';
     success = spawn(child_path, args, streams) <= 0 && sys_errno == E2BIG;
     report("pointers: spawn with too many arguments", success);
+
+    /* A lot of them, more than a page */
+    int fds[2];
+    pipe(fds);
+    streams[1] = fds[1];
+    args[0] = "length";
+    args[10] = 0;
+    success = spawn(child_path, args, streams) > 0 && answer(fds);
+    report("spawn: large arguments", success);
+    close_pipe(fds);
 
     static char params[8000];
     long ret = syscall(SYS_THREAD, 0, (long)&test_pointers, (long)params, 8000, 0);
@@ -895,6 +917,217 @@ static int no_event(int fd)
 static void flush_events(int fd)
 {
     while (!no_event(fd));
+}
+
+/* Environment and files given to the programs */
+static void test_env()
+{
+    int fds[2];
+    const char *args[] = { "env", 0 };
+    const char *envs[] = { "ONE=1", "TWO=a b", 0 };
+    int success = pipe(fds) == 0;
+    int streams[] = { 0, fds[1], fds[1] };
+    success = success && spawn_env(child_path, args, envs, streams) > 0;
+    report("spawn: environment", success && answer(fds));
+    close_pipe(fds);
+}
+
+static void test_dup()
+{
+    char first[8], second[8];
+    int fd = open(child_path, O_RDONLY);
+    int copy = fcntl(fd, F_DUPFD, 40);
+    int success = copy == 40 && fcntl(fd, F_DUPFD, 40) == 41 && close(41) == 0;
+    report("dup: first free descriptor", success);
+    success = read(fd, first, 4) == 4 && read(copy, second, 4) == 4 && first[0] == 0x7f && second[0] != 0x7f;
+    report("dup: share the position", success);
+    success = close(fd) == 0 && read(copy, second, 4) == 4;
+    report("dup: use one after the other is closed", success);
+
+    int fds[2];
+    pipe(fds);
+    success = fcntl(fds[1], F_DUP2FD, copy) == copy && write(copy, "abc", 3) == 3;
+    success = success && read_all(fds[0], first, 3) == 0 && first[2] == 'c';
+    report("dup: replace a descriptor", success);
+    close(fds[1]);
+    success = write(copy, "d", 1) == 1 && read(fds[0], first, 1) == 1 && close(copy) == 0;
+    report("dup: the pipe ends with the last one", success && read(fds[0], first, 1) == 0);
+    success = failed(fcntl(fds[0], F_DUP2FD, -1), EBADF) && failed(fcntl(fds[0], F_DUPFD, 100000), EINVAL);
+    report("dup: wrong descriptor", success && failed(fcntl(99, F_DUPFD, 0), EBADF));
+    close(fds[0]);
+}
+
+// -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
+
+static int open_pty(int *slave)
+{
+    int fd = open("/ptmx", O_RDWR);
+    *slave = fcntl(fd, TIOCGPTPEER, O_RDWR);
+    return fd;
+}
+
+/* Is this text the next one we can read? */
+static int reads(int fd, const char *text)
+{
+    char buf[200];
+    int size = 0;
+    while (text[size])
+        size++;
+    if (read_all(fd, buf, size) != 0)
+        return 0;
+    for (int i = 0; i < size; ++i) {
+        if (buf[i] != text[i])
+            return 0;
+    }
+    return 1;
+}
+
+static void type(int fd, const char *text)
+{
+    int size = 0;
+    while (text[size])
+        size++;
+    write(fd, text, size);
+}
+
+static void test_pty()
+{
+    static char zeros[1000];
+    int slave;
+    char buf[200];
+    struct winsize size = { 0, 0, 0, 0 };
+    struct termios tio, raw;
+    int fd = open_pty(&slave);
+    int success = fd >= 0 && slave >= 0 && fcntl(slave, TIOCGWINSZ, (long)&size) == 0;
+    report("pty: open both sides", success && size.ws_col == 80 && size.ws_row == 24);
+    size.ws_col = 33;
+    success = fcntl(fd, TIOCSWINSZ, (long)&size) == 0;
+    size.ws_col = 0;
+    success = success && fcntl(slave, TIOCGWINSZ, (long)&size) == 0;
+    report("pty: change the size", success && size.ws_col == 33);
+
+    int fds[2];
+    pipe(fds);
+    success = fcntl(slave, TCGETS, (long)&tio) == 0 && fcntl(fds[0], TCGETS, (long)&raw) == -1;
+    report("pty: a pipe isn't a terminal", success);
+    close_pipe(fds);
+    success = failed(fcntl(slave, TCGETS, 0xc0000000), EFAULT) && failed(fcntl(slave, TCSETS, 0), EFAULT);
+    success = success && failed(fcntl(fd, TIOCGWINSZ, 0x10), EFAULT) && failed(fcntl(slave, TIOCGPTPEER, 0), EINVAL);
+    report("pty: wrong commands", success);
+
+    type(fd, "ab\x7f" "c\r");
+    success = read(slave, buf, sizeof(buf)) == 3 && buf[0] == 'a' && buf[1] == 'c' && buf[2] == '\n';
+    report("pty: read a line", success);
+    report("pty: echo", reads(fd, "ab\b \bc\r\n"));
+    type(fd, "one\ntwo\n");
+    success = read(slave, buf, 2) == 2 && read(slave, buf, sizeof(buf)) == 2 && buf[0] == 'e';
+    success = success && read(slave, buf, sizeof(buf)) == 4 && buf[0] == 't';
+    report("pty: one line for each read", success && reads(fd, "one\r\ntwo\r\n"));
+    type(fd, "aa bb\x17" "c\xC3\xA9\x7f\n");
+    report("pty: erase a word, or an UTF-8 character", reads(slave, "aa c\n")
+           && reads(fd, "aa bb\b \b\b \bc\xC3\xA9\b \b\r\n"));
+    type(fd, "abc\x15" "d\003e\n");
+    report("pty: erase a line", reads(slave, "e\n") && reads(fd, "abc\b \b\b \b\b \bd^Ce\r\n"));
+    type(fd, "x\004\004y\n");
+    success = read(slave, buf, sizeof(buf)) == 1 && read(slave, buf, sizeof(buf)) == 0;
+    report("pty: end of file", success && read(slave, buf, sizeof(buf)) == 2 && reads(fd, "xy\r\n"));
+
+    write(slave, "1\n2", 3);
+    report("pty: write a line", reads(fd, "1\r\n2"));
+    raw = tio;
+    raw.c_iflag &= ~ICRNL;
+    raw.c_oflag &= ~OPOST;
+    raw.c_lflag &= ~(ICANON | ECHO | ISIG);
+    success = fcntl(slave, TCSETS, (long)&raw) == 0;
+    type(fd, "a\r\003\x7f");
+    success = success && read(slave, buf, sizeof(buf)) == 4 && buf[1] == '\r' && buf[2] == 3 && buf[3] == 0x7f;
+    write(slave, "1\n2", 3);
+    report("pty: raw", success && reads(fd, "1\n2"));
+    raw.c_cc[VMIN] = 0;
+    raw.c_cc[VTIME] = 1;
+    fcntl(slave, TCSETS, (long)&raw);
+    xtime_t start = now();
+    success = read(slave, buf, sizeof(buf)) == 0;
+    report("pty: raw with a delay", success && now() - start >= 100 * MSEC && now() - start < 300 * MSEC);
+
+    // Nobody reads: the terminal doesn't block
+    int len = 0, total = 0;
+    while (total < 100000 && (len = write(fd, zeros, 1000)) > 0)
+        total += len;
+    success = len == -1 && sys_errno == EAGAIN && total >= 4000 && total < 100000;
+    success = success && fcntl(slave, TCSETSF, (long)&tio) == 0;
+    type(fd, "z\n");
+    report("pty: too many keys, then forget them", success && reads(slave, "z\n") && reads(fd, "z\r\n"));
+
+    type(fd, "last");
+    int other = fcntl(fd, TIOCGPTPEER, 0);
+    success = other >= 0 && close(slave) == 0 && write(other, "+", 1) == 1 && reads(fd, "last+");
+    success = success && write(other, "end", 3) == 3 && close(other) == 0;
+    report("pty: end of the programs", success && reads(fd, "end") && read(fd, buf, sizeof(buf)) == 0);
+    close(fd);
+
+    fd = open_pty(&slave);
+    close(fd);
+    success = read(slave, buf, sizeof(buf)) == 0 && failed(write(slave, "a", 1), EIO);
+    report("pty: end of the terminal", success);
+    close(slave);
+}
+
+/* Start a program on a terminal, only the program keeps this side */
+static long start_pty(int *fd, const char *mode)
+{
+    int slave;
+    *fd = open_pty(&slave);
+    const char *args[] = { mode, 0 };
+    int streams[] = { slave, slave, slave };
+    long pid = spawn(child_path, args, streams);
+    close(slave);
+    return pid;
+}
+
+/* Thread, gives the error of its read */
+static void read_pty(long fd)
+{
+    char ch;
+    exit(read(fd, &ch, 1) == -1 ? sys_errno : 0);
+}
+
+static void test_pty_program()
+{
+    int fd;
+    char buf[1000];
+    struct exitinfo info = { -1, -1 };
+    long pid = start_pty(&fd, "tty");
+    sleep_us(30 * MSEC);
+    type(fd, "hello\r");
+    int success = reads(fd, "hello\r\n<hello\r\n");
+    type(fd, "you\r\004");
+    success = success && reads(fd, "you\r\n<you\r\n") && read(fd, buf, sizeof(buf)) == 0;
+    report("pty: talk to a program", success && wait(pid, &info, 0) == pid && info.code == 2);
+    close(fd);
+
+    pid = start_pty(&fd, "write-all");
+    int total = 0, len;
+    while (total < 60000 && (len = read(fd, buf, sizeof(buf))) > 0)
+        total += len;
+    close(fd);
+    success = total >= 60000 && wait(pid, &info, 0) == pid && info.code == EIO;
+    report("pty: a program which writes a lot", success);
+
+    pid = start_pty(&fd, "tty");
+    sleep_us(30 * MSEC);
+    close(fd);
+    success = wait(pid, &info, 0) == pid && info.code == 0;
+    report("pty: close it while a program reads", success);
+
+    // From another thread
+    int slave;
+    fd = open_pty(&slave);
+    pid = thread(read_pty, fd);
+    sleep_us(30 * MSEC);
+    success = close(fd) == 0 && wait(pid, &info, 0) == pid && info.code == EBADF;
+    report("pty: close it while a thread reads", success);
+    close(slave);
 }
 
 /* Another process uses the seat, then we get it back */
@@ -1234,6 +1467,28 @@ static int leak_seat()
     return success ? 0 : -1;
 }
 
+static int leak_pty()
+{
+    int slave;
+    int fd = open_pty(&slave);
+    const char *args[] = { "tty", 0 };
+    int streams[] = { slave, slave, slave };
+    long pid = spawn(child_path, args, streams);
+    close(slave);
+    write(fd, "not read", 8);
+    close(fd);
+    return pid > 0 && wait(pid, 0, 0) == pid ? 0 : -1;
+}
+
+static int leak_dup()
+{
+    int fd = open(child_path, O_RDONLY);
+    int other = fcntl(fd, F_DUPFD, 100);
+    int success = fcntl(fd, F_DUP2FD, other) == other;
+    close(fd);
+    return success && close(other) == 0 ? 0 : -1;
+}
+
 static int leak_open()
 {
     int fd = open(child_path, O_RDONLY);
@@ -1340,6 +1595,8 @@ static void test_leaks()
     test_leak("open a missing file", leak_open_missing);
     test_leak("run a process", leak_spawn);
     test_leak("run a missing program", leak_spawn_missing);
+    test_leak("use a terminal", leak_pty);
+    test_leak("duplicate a file", leak_dup);
     test_leak("run an invalid program", leak_spawn_invalid);
     test_leak("run a process which crashes", leak_spawn_fault);
     test_leak("run a thread", leak_thread);
@@ -1398,6 +1655,10 @@ int main(int argc, char **argv)
     test_fault("no-access", "fault: read a page without any access");
     test_fault("new-no-access", "fault: read a new page without any access");
     test_fault("end-of-file", "fault: read after the end of a mapped file");
+    test_env();
+    test_dup();
+    test_pty();
+    test_pty_program();
     test_wait();
     test_orphans();
     test_pipe_end();

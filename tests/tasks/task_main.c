@@ -117,7 +117,7 @@ size_t mmu_read(size_t vaddr) { return 0; }
 void mmu_context(vmsp_t *mspace) {}
 // void mmu_context() {}
 
-int dlib_open(vmsp_t *mm, fs_anchor_t *fsanchor, user_t *user, const char *name)
+int dlib_open(vmsp_t *mm, fs_anchor_t *fsanchor, user_t *user, const char *name, const char *lpath)
 {
     // There is no file to load, but `task_spawn` reads the entry point
     static dlib_t exec;
@@ -192,7 +192,7 @@ void *resx_get(streamset_t *strms, int type, int handle);
 
 int resx_remove(streamset_t *strms, int handle);
 
-size_t task_spawn(const char *program, const char **args, inode_t **nodes);
+size_t task_spawn(const char *program, const char **args, const char **envs, file_t **files);
 
 size_t task_thread(const char *name, void *entry, void *params, size_t len, int flags);
 
@@ -257,8 +257,12 @@ int do_spawn(void *ctx, size_t *params)
 {
     char *name = (char *)params[0];
     char *store = (char *)params[1];
-    inode_t *inodes[3] = { (inode_t*)0x1000, (inode_t *)0x2000, (inode_t *)0x3000 };
-    size_t pid = task_spawn(name, NULL, inodes);
+    file_t *files[3];
+    for (size_t i = 0; i < 3; ++i)
+        files[i] = file_from_inode((inode_t *)((i + 1) * 0x1000), i == 0 ? VM_RD : VM_WR);
+    size_t pid = task_spawn(name, NULL, NULL, files);
+    for (int i = 0; i < 3; ++i)
+        file_close(files[i]);
     if (pid == 0)
         return cli_error("Unable to create new task");
     if (store)

@@ -42,19 +42,48 @@ struct fstream
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
 
-int resx_put(streamset_t *strms, int type, void *data, void(*close)(void *))
+static void resx_insert(streamset_t *strms, resx_t *resx, int handle, int type, void *data, void(*close)(void *))
 {
-    resx_t *resx = kalloc(sizeof(resx_t));
-    splock_lock(&strms->lock);
-    resx_t *p = bbtree_last(&strms->tree, resx_t, node);
-    size_t handle = p == NULL ? 0 : p->node.value + 1;
     resx->node.value = handle;
     resx->type = type;
     resx->data = data;
     resx->close = close;
     bbtree_insert(&strms->tree, &resx->node);
+}
+
+int resx_put_from(streamset_t *strms, int first, int type, void *data, void(*close)(void *))
+{
+    resx_t *resx = kalloc(sizeof(resx_t));
+    splock_lock(&strms->lock);
+    int handle = first;
+    while (bbtree_search_eq(&strms->tree, handle, resx_t, node) != NULL)
+        handle++;
+    resx_insert(strms, resx, handle, type, data, close);
     splock_unlock(&strms->lock);
-    return resx->node.value;
+    return handle;
+}
+
+/* The new handle is the first one which is free */
+int resx_put(streamset_t *strms, int type, void *data, void(*close)(void *))
+{
+    return resx_put_from(strms, 0, type, data, close);
+}
+
+int resx_put_at(streamset_t *strms, int handle, int type, void *data, void(*close)(void *))
+{
+    resx_t *resx = kalloc(sizeof(resx_t));
+    splock_lock(&strms->lock);
+    resx_t *previous = bbtree_search_eq(&strms->tree, handle, resx_t, node);
+    if (previous != NULL)
+        bbtree_remove(&strms->tree, handle);
+    resx_insert(strms, resx, handle, type, data, close);
+    splock_unlock(&strms->lock);
+    if (previous != NULL) {
+        if (previous->close)
+            previous->close(previous->data);
+        kfree(previous);
+    }
+    return handle;
 }
 
 void *resx_get(streamset_t *strms, int type, int handle)
@@ -122,14 +151,47 @@ file_t *file_from_inode(inode_t *ino, int flags)
     file->ino = vfs_open_inode(ino);
     file->off = 0;
     file->oflags = flags & (VM_RW);
+    file->append = false;
+    file->refs = 1;
+    file->uses = 1;
     vfs_usage(ino, file->oflags, 1);
     return file;
 }
 
+/* Share a file, with its position */
+file_t *file_open(file_t *file)
+{
+    atomic_inc(&file->refs);
+    return file;
+}
+
+/* The other side of a pipe, or our own threads, are told about it at once */
 void file_close(file_t *file)
 {
+    if (atomic_xadd(&file->refs, -1) != 1)
+        return;
     vfs_usage(file->ino, file->oflags, -1);
-    vfs_close_inode(file->ino);
     // if (flags & O_CLOSE_EXEC)
+    file_release(file);
+}
+
+file_t *file_use(streamset_t *strms, int fd)
+{
+    splock_lock(&strms->lock);
+    resx_t *resx = bbtree_search_eq(&strms->tree, fd, resx_t, node);
+    file_t *file = resx != NULL && resx->type == RESX_FILE ? resx->data : NULL;
+    if (file != NULL)
+        atomic_inc(&file->uses);
+    splock_unlock(&strms->lock);
+    if (file == NULL)
+        errno = EBADF;
+    return file;
+}
+
+void file_release(file_t *file)
+{
+    if (atomic_xadd(&file->uses, -1) != 1)
+        return;
+    vfs_close_inode(file->ino);
     kfree(file);
 }

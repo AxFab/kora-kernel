@@ -42,6 +42,7 @@ enum {
     SYS_SEEK = 17,
     SYS_READ = 18,
     SYS_WRITE = 19,
+    SYS_ACCESS = 20,
     SYS_FCNTL = 21,
     SYS_PIPE = 22,
     SYS_FSTAT = 24,
@@ -57,6 +58,7 @@ typedef long long xtime_t;
 
 /* Same as on include/kernel/syscalls.h */
 #define SNFO_RESOURCES 5
+#define SNFO_PID 6
 struct resources {
     unsigned pages_total;
     unsigned pages_free;
@@ -81,9 +83,11 @@ struct exitinfo {
 #define O_RDONLY 0
 #define O_WRONLY 1
 #define O_RDWR 2
+#define O_TRUNC 01000
 
 #define EPERM 1
 #define ENOENT 2
+#define EIO 5
 #define ESRCH 3
 #define E2BIG 7
 #define ENOEXEC 8
@@ -119,6 +123,41 @@ struct exitinfo {
 #define SEAT_GIVE 0x8103
 #define SEAT_LEAVE 0x8104
 #define SEAT_TIMEOUT 0x8105
+
+/* Same as on include/bits/io.h */
+#define F_DUPFD 0
+#define F_DUP2FD 1031
+
+/* Same as on include/kernel/pty.h */
+#define TCGETS 0x5401
+#define TCSETS 0x5402
+#define TCSETSF 0x5404
+#define TIOCGWINSZ 0x5413
+#define TIOCSWINSZ 0x5414
+#define TIOCGPTPEER 0x5441
+#define VTIME 5
+#define VMIN 6
+#define ICRNL 0000400
+#define OPOST 0000001
+#define ISIG 0000001
+#define ICANON 0000002
+#define ECHO 0000010
+struct termios {
+    unsigned c_iflag;
+    unsigned c_oflag;
+    unsigned c_cflag;
+    unsigned c_lflag;
+    unsigned char c_line;
+    unsigned char c_cc[32];
+    unsigned c_ispeed;
+    unsigned c_ospeed;
+};
+struct winsize {
+    unsigned short ws_row;
+    unsigned short ws_col;
+    unsigned short ws_xpixel;
+    unsigned short ws_ypixel;
+};
 
 /* Same as on include/kernel/input.h */
 #define GFX_EV_SEAT 11
@@ -158,10 +197,14 @@ static inline void sleep_us(xtime_t delay)
     syscall(SYS_SLEEP, (long)&delay, (long)&remain, 0, 0, 0);
 }
 
+static inline long spawn_env(const char *program, const char **args, const char **envs, int *streams)
+{
+    return syscall(SYS_SPAWN, (long)program, (long)args, (long)envs, (long)streams, 0);
+}
+
 static inline long spawn(const char *program, const char **args, int *streams)
 {
-    const char *envs[] = { 0 };
-    return syscall(SYS_SPAWN, (long)program, (long)args, (long)envs, (long)streams, 0);
+    return spawn_env(program, args, 0, streams);
 }
 
 /* Start another task on this process, `entry` must never return */
@@ -321,6 +364,7 @@ static inline void print(const char *str)
 }
 
 int main(int argc, char **argv);
+static char **environment;
 
 /* The kernel gives: a null return address, argc, argv, environ */
 __asm__(".globl _start\n"
@@ -328,13 +372,15 @@ __asm__(".globl _start\n"
         "_start:\n"
         "    mov %esp, %eax\n"
         "    and $-16, %esp\n"
-        "    sub $8, %esp\n"
+        "    sub $4, %esp\n"
+        "    pushl 12(%eax)\n"
         "    pushl 8(%eax)\n"
         "    pushl 4(%eax)\n"
         "    call user_start\n");
 
-__attribute__((used)) static void user_start(int argc, char **argv)
+__attribute__((used)) static void user_start(int argc, char **argv, char **envs)
 {
+    environment = envs;
     exit(main(argc, argv));
 }
 

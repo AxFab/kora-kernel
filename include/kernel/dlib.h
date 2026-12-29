@@ -167,7 +167,7 @@ struct dlproc
     splock_t lock;
 };
 
-int dlib_open(vmsp_t *vmsp, fs_anchor_t *fsanchor, user_t *user, const char *name);
+int dlib_open(vmsp_t *vmsp, fs_anchor_t *fsanchor, user_t *user, const char *name, const char *lpath);
 
 dlproc_t *dlib_proc();
 int dlib_destroy(dlproc_t *proc);

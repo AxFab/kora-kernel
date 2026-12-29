@@ -72,6 +72,7 @@ enum sys_vars {
     SNFO_OSNAME,
     SNFO_PWD,
     SNFO_RESOURCES, // Binary data, see `struct resources`
+    SNFO_PID, // An `int`, the same for all the threads
     // SNFO_ARCH
     // SNFO_GITH
     // SNFO_SNAME

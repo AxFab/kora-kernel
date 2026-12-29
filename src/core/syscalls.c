@@ -56,7 +56,7 @@ syscall_info_t __syscalls_info[] = {
     [SYS_SEEK] = SCALL_ENTRY(seek, ARG_FD, ARG_PTR, ARG_INT, 0, 0, ARG_INT, 3),
     [SYS_READ] = SCALL_ENTRY(read, ARG_FD, ARG_PTR, ARG_LEN, 0, 0, ARG_INT, 1),
     [SYS_WRITE] = SCALL_ENTRY(write, ARG_FD, ARG_PTR, ARG_LEN, 0, 0, ARG_INT, 1),
-    // [SYS_ACCESS] = SCALL_ENTRY(access, ),
+    [SYS_ACCESS] = SCALL_ENTRY(access, ARG_STR, ARG_FLG, 0, 0, 0, ARG_INT, 2),
     [SYS_FCNTL] = SCALL_ENTRY(ioctl, ARG_FD, ARG_LEN, ARG_PTR, 0, 0, ARG_INT, 3),
 
     [SYS_PIPE] = SCALL_ENTRY(pipe, ARG_PTR, ARG_FLG, 0, 0, 0, ARG_INT, 2),

@@ -23,6 +23,7 @@
 #include <kernel/vfs.h>
 #include <kernel/net.h>
 #include <kernel/seat.h>
+#include <kernel/pty.h>
 #include <kernel/core.h>
 #include <bits/atomic.h>
 
@@ -54,6 +55,7 @@ void kstart()
     vfs_init();
     scheduler_init();
     seat_setup();
+    pty_setup();
     net_setup();
     arch_init();
 
@@ -126,11 +128,28 @@ static int kloader_open_module(const char *name, inode_t *ino)
 }
 
 
+/* Start a program which has the same file for all its streams */
+static size_t kloader_spawn(const char *program, inode_t *ino)
+{
+    static const char *envs[] = {
+        "PATH=/bin:/usr/bin:/",
+        "LD_LIBRARY_PATH=/lib:/usr/lib:/",
+        "HOME=/",
+        NULL,
+    };
+    file_t *files[3];
+    for (int i = 0; i < 3; ++i)
+        files[i] = file_from_inode(ino, i == 0 ? VM_RD : VM_WR);
+    size_t pid = task_spawn(program, NULL, envs, files);
+    for (int i = 0; i < 3; ++i)
+        file_close(files[i]);
+    return pid;
+}
+
 /* Look for a program 'bin/init' on the ramdisks, to run it instead of the system */
 static int kloader_start_init(int volumes)
 {
     char path[32];
-    const char *args[] = { NULL, };
     for (int i = 0; i < volumes; ++i) {
         snprintf(path, 32, "/mnt/boot%d/bin/init", i);
         inode_t *ino = vfs_search_ino(__current->fsa, path, __current->user, true);
@@ -141,9 +160,8 @@ static int kloader_start_init(int volumes)
         inode_t *null = vfs_search_ino(__current->fsa, "/null", __current->user, true);
         if (null == NULL)
             return -1;
-        inode_t *nodes[3] = { null, null, null };
         kprintf(KL_MSG, "Start program %s\n", path);
-        size_t pid = task_spawn(path, args, nodes);
+        size_t pid = kloader_spawn(path, null);
         vfs_close_inode(null);
         return pid != 0 ? 0 : -1;
     }
@@ -212,11 +230,10 @@ _Noreturn void kloader()
     vfs_chdir(__current->fsa, "/mnt/cdrom", __current->user, true);
     vfs_mount(__current->fsa, NULL, "devfs", "/dev", __current->user, "");
 
-    // Start first user program
-    const char *args[] = { NULL, };
+    // Start first user program: a graphical one, or else a shell
     inode_t *pipe = vfs_pipe();
-    inode_t *nodes[3] = { pipe, pipe, pipe };
-    task_spawn("krish", args, nodes);
+    if (kloader_spawn("terminal", pipe) == 0)
+        kloader_spawn("krish", pipe);
     vfs_close_inode(pipe);
 
     kloader_collect();

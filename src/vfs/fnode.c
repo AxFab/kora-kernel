@@ -378,7 +378,8 @@ inode_t *vfs_open(fs_anchor_t *fsanchor, const char *name, user_t *user, int mod
         return NULL;
     }
 
-    if (flags & O_TRUNC) {
+    // Only a file has a length: `>/dev/null` changes nothing
+    if (flags & O_TRUNC && ino->type == FL_REG) {
         if (!created && vfs_access(ino, user, VM_RW) != 0) {
             vfs_close_inode(ino);
             errno = EPERM;

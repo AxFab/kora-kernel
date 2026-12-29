@@ -65,6 +65,7 @@ typedef struct task_params task_params_t;
 typedef struct masterclock masterclock_t;
 typedef struct advent advent_t;
 typedef struct streamset streamset_t;
+typedef struct file file_t;
 struct exitinfo;
 
 
@@ -191,7 +192,9 @@ void task_ended(task_t *task);
 long task_wait(long pid, struct exitinfo *info, int flags);
 // void task_fatal(const char *msg, unsigned signum);
 
-size_t task_spawn(const char *program, const char **args, inode_t **nodes);
+/* All the arguments and the environment of a program */
+#define TASK_PARAMS_MAX (8 * PAGE_SIZE)
+size_t task_spawn(const char *program, const char **args, const char **envs, file_t **files);
 size_t task_thread(const char *name, void *entry, void *params, size_t len, int flags);
 
 // _Noreturn void task_firstinit();
@@ -212,6 +215,9 @@ void stream_close_set(streamset_t *strms);
 
 
 int resx_put(streamset_t *strms, int type, void *data, void(*close)(void *));
+/* Use the first free handle from this one, or exactly this one: see dup() */
+int resx_put_from(streamset_t *strms, int first, int type, void *data, void(*close)(void *));
+int resx_put_at(streamset_t *strms, int handle, int type, void *data, void(*close)(void *));
 void *resx_get(streamset_t *strms, int type, int handle);
 int resx_remove(streamset_t *strms, int handle);
 
@@ -230,16 +236,22 @@ xtime_t clock_read(masterclock_t *clock, xtime_name_t name);
 void clock_ticks(masterclock_t *clock, unsigned elapsed);
 
 
-typedef struct file file_t;
 struct file
 {
     inode_t *ino;
     xoff_t off;
     int oflags;
+    bool append; // Always write at the end of the file
+    atomic_int refs; // Descriptors, they can be on several processes
+    atomic_int uses; // Running system calls, and one for all the descriptors
 };
 
 file_t *file_from_inode(inode_t *ino, int flags);
+file_t *file_open(file_t *file);
 void file_close(file_t *);
+/* Keep a file during a system call, another thread might close it */
+file_t *file_use(streamset_t *strms, int fd);
+void file_release(file_t *);
 
 
 int clock_state(int state);

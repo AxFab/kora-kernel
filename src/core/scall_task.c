@@ -126,33 +126,34 @@ long sys_spawn(const char *program, const char **args, const char **envs, int *s
 {
     if (vmsp_check_str(__current->vmsp, program, 4096) != 0)
         return -1;
-    if (vmsp_check_strarray(__current->vmsp, args, PAGE_SIZE) != 0)
+    if (args != NULL && vmsp_check_strarray(__current->vmsp, args, TASK_PARAMS_MAX) != 0)
         return -1;
-    if (vmsp_check_strarray(__current->vmsp, envs, PAGE_SIZE) != 0)
+    if (envs != NULL && vmsp_check_strarray(__current->vmsp, envs, TASK_PARAMS_MAX) != 0)
         return -1;
     if (vmsp_check(__current->vmsp, streams, 3 * sizeof(int), VM_RD) != 0)
         return -1;
 
-    file_t *file;
-    inode_t *inodes[3];
+    file_t *files[3];
 
     // Lock fset..
     for (int i = 0; i < 3; ++i) {
-        file = resx_get(__current->fset, RESX_FILE, streams[i]);
+        file_t *file = resx_get(__current->fset, RESX_FILE, streams[i]);
         if (file == NULL) {
             while (i-- > 0)
-                vfs_close_inode(inodes[i]);
+                file_close(files[i]);
             errno = EBADF;
             return -1;
         }
-        inodes[i] = vfs_open_inode(file->ino);
+        files[i] = file_open(file);
     }
     // Unlock fset
 
-    size_t pid = task_spawn(program, args, inodes);
+    size_t pid = task_spawn(program, args, envs, files);
 
+    int err = errno;
     for (int i = 0; i < 3; ++i)
-        vfs_close_inode(inodes[i]);
+        file_close(files[i]);
+    errno = err;
 
     return pid != 0 ? (long)pid : -1;
 }

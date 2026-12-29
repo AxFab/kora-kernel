@@ -1,19 +1,22 @@
 #!/usr/bin/env bash
 # scripts/run-app.sh
 #
-# Run a graphical program (kora-utils/src/ui) alone on the kernel, under QEMU.
+# Run a graphical program alone on the kernel, under QEMU: one of kora-utils
+# (src/ui), or the terminal with a shell and some commands.
 #
-# The kernel, kora-libc, kora-lgfx and the program are built inside the
+# The kernel, kora-libc, kora-lgfx and the programs are built inside the
 # axfab/kora-gcc Docker image, from the repositories next to this one. Without
 # compositor, the program uses the whole screen.
 #
-# The drivers are on a ramdisk, the program and its libraries on a CD-ROM. The
-# kernel starts '/krish' on the CD-ROM, so here that's the program.
+# The drivers are on a ramdisk, the programs and their libraries on a CD-ROM. The
+# kernel starts '/terminal' on the CD-ROM, or else '/krish': without terminal,
+# that's the name given to the program.
 #
 # Usage:
 #   scripts/run-app.sh [-s] [-n] [PROGRAM] [-- QEMU OPTIONS]
 #
-#   PROGRAM     calc (default), mine-sweeper...
+#   PROGRAM     terminal (kora-desktop, with kora-krish and the commands of
+#               kora-utils), calc (default), mine-sweeper...
 #   -s          Skip the build
 #   -n          Prepare the files, but don't run QEMU
 #
@@ -29,6 +32,7 @@ SOURCES="${KORA_SOURCES:-$(dirname "$REPO_ROOT")}"
 DOCKER_IMAGE="axfab/kora-gcc:latest"
 CROSS="/i386-kora/bin/i386-kora-"
 OUT="build/app"
+COMMANDS="cat ls wc pwd sleep true false yes basename dirname cal"
 SKIP=false
 RUN=true
 
@@ -58,10 +62,12 @@ else
     echo "'xorriso' not found (brew install xorriso)" >&2
     exit 1
 fi
-for repo in kora-libc kora-lgfx kora-utils; do
+REPOS="kora-libc kora-lgfx kora-utils"
+[ "$APP" = "terminal" ] && REPOS="$REPOS kora-desktop kora-krish"
+for repo in $REPOS; do
     [ -d "$SOURCES/$repo" ] || { echo "'$SOURCES/$repo' not found" >&2; exit 1; }
 done
-[ -f "$SOURCES/kora-utils/src/ui/$APP.c" ] || { echo "Unknown program '$APP'" >&2; exit 1; }
+[ "$APP" = "terminal" ] || [ -f "$SOURCES/kora-utils/src/ui/$APP.c" ] || { echo "Unknown program '$APP'" >&2; exit 1; }
 
 cd "$REPO_ROOT"
 
@@ -70,7 +76,7 @@ if ! $SKIP; then
     . scripts/stale.sh
     echo "==> Build"
     rm -rf "$OUT"
-    mkdir -p "$OUT"/{libc,lgfx,utils,sys/lib}
+    mkdir -p "$OUT"/{libc,lgfx,utils,krish,desktop,sys/lib}
     # The kernel has no libm yet, those are the only functions used by lgfx
     cat >"$OUT/libm.c" <<'EOF'
 double floor(double x)
@@ -94,16 +100,33 @@ EOF
         ${CROSS}ar rcs \$SYS/lib/libm.a ../libm.o
         cd /src/$OUT/lgfx
         make -j4 -f /kora-lgfx/Makefile \$ARGS disto=kora use_ft=n use_png=n sysdir=\$SYS prefix=\$SYS install
+        CC='${CROSS}gcc -B/src/$OUT/sys/lib'"
+    if [ "$APP" = "terminal" ]; then
+        BUILD="$BUILD
+        cd /src/$OUT/desktop
+        make -f /kora-desktop/Makefile \$ARGS CC=\"\$CC\" sysdir=\$SYS terminal
+        cd /src/$OUT/krish
+        make -f /kora-krish/Makefile \$ARGS CC=\"\$CC\" sysdir=\$SYS krish
         cd /src/$OUT/utils
-        make -f /kora-utils/Makefile \$ARGS CC='${CROSS}gcc -B/src/$OUT/sys/lib' sysdir=\$SYS $APP"
-    if ! docker run --rm -v "$REPO_ROOT:/src" -v "$SOURCES/kora-libc:/kora-libc:ro" \
-            -v "$SOURCES/kora-lgfx:/kora-lgfx:ro" -v "$SOURCES/kora-utils:/kora-utils:ro" \
+        make -f /kora-utils/Makefile \$ARGS CC=\"\$CC\" sysdir=\$SYS $COMMANDS"
+    else
+        BUILD="$BUILD
+        cd /src/$OUT/utils
+        make -f /kora-utils/Makefile \$ARGS CC=\"\$CC\" sysdir=\$SYS $APP"
+    fi
+    MOUNTS=()
+    for repo in $REPOS; do
+        MOUNTS+=(-v "$SOURCES/$repo:/$repo:ro")
+    done
+    if ! docker run --rm -v "$REPO_ROOT:/src" "${MOUNTS[@]}" \
             -w /src "$DOCKER_IMAGE" bash -c "$BUILD" >"$OUT/build.log" 2>&1; then
         tail -n 30 "$OUT/build.log"
         exit 1
     fi
 fi
-[ -f "$OUT/utils/bin/$APP" ] || { echo "'$APP' isn't built, run without -s" >&2; exit 1; }
+BIN="$OUT/utils/bin/$APP"
+[ "$APP" = "terminal" ] && BIN="$OUT/desktop/bin/terminal"
+[ -f "$BIN" ] || { echo "'$APP' isn't built, run without -s" >&2; exit 1; }
 
 # -- Images --------------------------------------------------------------------
 # COPYFILE_DISABLE avoids the "._name" entries added by macOS
@@ -112,7 +135,13 @@ rm -rf "$OUT/cd"
 mkdir -p "$OUT/cd"
 # QEMU puts the ramdisk just after the kernel, it has to end before 0xA0000
 tar cf "$OUT/drivers.tar" -C lib ata.ko isofs.ko ps2.ko vga.ko
-cp "$OUT/utils/bin/$APP" "$OUT/cd/krish"
+if [ "$APP" = "terminal" ]; then
+    cp "$BIN" "$OUT/krish/bin/krish" "$OUT/cd/"
+    cp -R "$OUT/utils/bin" "$OUT/cd/bin"
+    printf 'Hello from Kora!\n' >"$OUT/cd/readme.txt"
+else
+    cp "$BIN" "$OUT/cd/krish"
+fi
 cp "$OUT/sys/lib/libc.so" "$OUT/sys/lib/libgfx.so" "$OUT/cd/"
 $MKISO -quiet -R -o "$OUT/app.iso" "$OUT/cd" >"$OUT/iso.log" 2>&1 || { cat "$OUT/iso.log" >&2; exit 1; }
 

@@ -52,6 +52,11 @@
 #define O_NDELAY O_NONBLOCK
 
 
+/* Commands of fcntl() */
+#define F_DUPFD   0
+#define F_DUP2FD  1031 /* Not on Linux: replace this descriptor, see dup2() */
+
+
 #define SEEK_SET  0
 #define SEEK_CUR  1
 #define SEEK_END  2

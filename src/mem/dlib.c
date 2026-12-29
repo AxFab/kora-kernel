@@ -62,8 +62,9 @@ static int dlib_open_failed(dlproc_t *proc, llhead_t *queue, llhead_t *ready, in
     return -1;
 }
 
-/* On failure, the memory space can only be closed */
-int dlib_open(vmsp_t *vmsp, fs_anchor_t *fsanchor, user_t *user, const char *name)
+/* The libraries are also searched on the directories of `lpath`, if any. On
+ * failure, the memory space can only be closed. */
+int dlib_open(vmsp_t *vmsp, fs_anchor_t *fsanchor, user_t *user, const char *name, const char *lpath)
 {
     dlib_t *lib;
     if (vmsp == NULL)
@@ -74,7 +75,6 @@ int dlib_open(vmsp_t *vmsp, fs_anchor_t *fsanchor, user_t *user, const char *nam
 
     // Open executable
     const char *path = NULL; // proc_getenv(proc, "PATH");
-    const char *lpath = NULL; // proc_getenv(proc, "LD_LIBRARY_PATH");
     inode_t *ino = dlib_lookfor(fsanchor, user, name, path, NULL, "/usr/bin:/bin", false);
     if (ino == NULL) {
         errno = ENOENT;

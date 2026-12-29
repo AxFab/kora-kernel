@@ -32,6 +32,15 @@
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
+static void task_params_free(task_params_t *info)
+{
+    if (info->len > PAGE_SIZE)
+        kunmap(info->params, ALIGN_UP(info->len, PAGE_SIZE));
+    else
+        kfree(info->params);
+    kfree(info);
+}
+
 _Noreturn void task_usermode(task_params_t *info)
 {
     assert(info != NULL);
@@ -47,16 +56,18 @@ _Noreturn void task_usermode(task_params_t *info)
     size_t *args = ADDR_PUSH(stack, ALIGN_UP(info->len, sizeof(void *)));
     memcpy(args, info->params, info->len);
     if (info->start) {
-        args[1] = (size_t)&args[3];
-        int i, argc = args[0];
-        for (i = 0; i < argc; ++i)
-            args[i + 3] = (size_t)&args[args[i + 3]];
+        // Replace the positions by addresses, see task_params()
+        size_t *str = &args[3];
+        args[1] = (size_t)str;
+        for (; *str != 0; ++str)
+            *str = (size_t)&args[*str];
+        args[2] = (size_t)++str;
+        for (; *str != 0; ++str)
+            *str = (size_t)&args[*str];
     }
     ADDR_PUSH(stack, sizeof(void *));
 
-    // Free info
-    kfree(info->params);
-    kfree(info);
+    task_params_free(info);
 
     kprintf(-1, "Task.%d] Going usermode\n", __current->pid);
     // vmsp_display(NULL);
@@ -179,71 +190,105 @@ task_t *task_next(size_t pid)
 }
 
 
-size_t task_spawn(const char *program, const char **args, inode_t **nodes)
+/* Size of an array of strings and its NULL, everything is aligned */
+static size_t strarray_length(const char **array, int *count)
+{
+    size_t len = sizeof(size_t);
+    for (*count = 0; array && array[*count]; ++*count)
+        len += sizeof(size_t) + ALIGN_UP(strlen(array[*count]) + 1, sizeof(size_t));
+    return len;
+}
+
+/* Save an array of strings, `idx` is the place of the first pointer and `pos` of
+ * the first string. */
+static int strarray_save(size_t *params, int *pidx, int pos, const char **array)
+{
+    for (int i = 0; array && array[i]; ++i) {
+        params[(*pidx)++] = pos;
+        strcpy((char *)&params[pos], array[i]);
+        pos += ALIGN_UP(strlen(array[i]) + 1, sizeof(size_t)) / sizeof(size_t);
+    }
+    params[(*pidx)++] = 0;
+    return pos;
+}
+
+/* Save on a single block what main() receives: argc, argv and envp, then both
+ * arrays ended by NULL, then the strings. The address isn't known yet, so there
+ * are only positions in the block (see task_usermode). */
+static task_params_t *task_params(const char *program, const char **args, const char **envs)
+{
+    int argc, envc;
+    const char *first[] = { program, NULL };
+    size_t len = 3 * sizeof(size_t) + strarray_length(first, &argc);
+    len += strarray_length(args, &argc) - sizeof(size_t);
+    len += strarray_length(envs, &envc);
+    if (len > TASK_PARAMS_MAX) {
+        errno = E2BIG;
+        return NULL;
+    }
+
+    task_params_t *info = kalloc(sizeof(task_params_t));
+    info->start = true;
+    info->len = len;
+    if (len > PAGE_SIZE) // Too large for the heap
+        info->params = kmap(ALIGN_UP(len, PAGE_SIZE), NULL, 0, VM_RW | VM_RESOLVE);
+    else
+        info->params = kalloc(len);
+    info->params[0] = argc + 1;
+
+    int idx = 3;
+    int pos = idx + argc + 2 + envc + 1;
+    pos = strarray_save(info->params, &idx, pos, first);
+    idx--; // The other arguments come next
+    pos = strarray_save(info->params, &idx, pos, args);
+    pos = strarray_save(info->params, &idx, pos, envs);
+    assert(pos * sizeof(size_t) == len);
+    return info;
+}
+
+/* Look for a variable in what has been saved by task_params() */
+static const char *task_getenv(const task_params_t *info, const char *name)
+{
+    size_t len = strlen(name);
+    for (const size_t *str = &info->params[3 + info->params[0] + 1]; *str != 0; ++str) {
+        const char *var = (const char *)&info->params[*str];
+        if (memcmp(var, name, MIN(len, strlen(var))) == 0 && strlen(var) > len && var[len] == '=')
+            return &var[len + 1];
+    }
+    return NULL;
+}
+
+/* Start a program. It shares its three streams with us: the position on a file
+ * goes on from one program to the next. */
+size_t task_spawn(const char *program, const char **args, const char **envs, file_t **files)
 {
     const char *name = strrchr(program, '/');
     if (name == NULL)
         name = program;
 
-    // The arguments are saved on a single block
-    int i, count = 1;
-    size_t len = ALIGN_UP(strlen(program) + 1, 4);
-    for (i = 0; args && args[i]; ++i) {
-        count++;
-        len += ALIGN_UP(strlen(args[i]) + 1, 4);
-    }
-    len += sizeof(void *) * (count + 4); // argv ends with a NULL
-    if (len > PAGE_SIZE) {
-        errno = E2BIG;
-        return 0;
-    }
-    if (nodes == NULL || nodes[0] == NULL || nodes[1] == NULL || nodes[2] == NULL) {
+    if (files == NULL || files[0] == NULL || files[1] == NULL || files[2] == NULL) {
         errno = EBADF;
         return 0;
     }
+    task_params_t *info = task_params(program, args, envs);
+    if (info == NULL)
+        return 0;
 
     task_t *task = task_create(&__scheduler, __current, name, 0);
     // task->proc = dlib_process(task->vfs, task->vm);
-
-    // Init stream
-    int flags = 0;
-    resx_put(task->fset, RESX_FILE, file_from_inode(nodes[0], flags | VM_RD), (void *)file_close);
-    resx_put(task->fset, RESX_FILE, file_from_inode(nodes[1], flags | VM_WR), (void *)file_close);
-    resx_put(task->fset, RESX_FILE, file_from_inode(nodes[2], flags | VM_WR), (void *)file_close);
-
-    // Save args
-    task_params_t *info = kalloc(sizeof(task_params_t));
-    info->start = true;
-    info->len = len;
-    info->params = kalloc(len);
-    info->params[0] = count;
-    info->params[1] = 0; // &info->params[4];
-    info->params[2] = 0; // environ
-
-    info->params[3 + count] = 0;
-    len = 4 + count;
-    info->params[3] = len; //(size_t)(&info->params[len]);
-    strcpy((char *)&info->params[len], program);
-    len += ALIGN_UP(strlen(program) + 1, 4) / 4;
-
-    if (args) {
-        for (i = 0; args[i]; ++i) {
-            info->params[i + 4] = len; //(size_t)(&info->params[len]);
-            strcpy((char *)&info->params[len], args[i]);
-            len += ALIGN_UP(strlen(args[i]) + 1, 4) / 4;
-        }
-    }
+    for (int i = 0; i < 3; ++i)
+        resx_put(task->fset, RESX_FILE, file_open(files[i]), (void *)file_close);
 
     // Load image, from the memory space of the new task: only the current one
     // can be changed. From there we can't read the pointers of our caller.
     vmsp_t *previous = task_switch_vmsp(__current, task->vmsp);
-    int ret = dlib_open(task->vmsp, task->fsa, task->user, (char *)&info->params[info->params[3]]);
+    int ret = dlib_open(task->vmsp, task->fsa, task->user, (char *)&info->params[info->params[3]],
+                        task_getenv(info, "LD_LIBRARY_PATH"));
     int err = errno;
     task_switch_vmsp(__current, previous);
     if (ret != 0) {
         kprintf(-1, "Task.%d] Unable to open executable image %s \n", __current->pid, program);
-        kfree(info->params);
-        kfree(info);
+        task_params_free(info);
         task_discard(&__scheduler, task);
         errno = err;
         return 0;
