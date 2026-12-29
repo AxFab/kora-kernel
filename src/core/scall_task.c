@@ -27,6 +27,9 @@
 #include <kernel/mman.h>
 #include <bits/io.h>
 
+/* Memory required to start a task: its stacks, its directory and its tables */
+#define TASK_PAGES 16
+
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
 void sys_exit(int code)
@@ -137,20 +140,19 @@ long sys_spawn(const char *program, const char **args, const char **envs, int *s
         return -1;
     }
 
-    file_t *files[3];
+    if (page_require(TASK_PAGES) != 0)
+        return -1;
 
-    // Lock fset..
+    file_t *files[3];
     for (int i = 0; i < 3; ++i) {
-        file_t *file = resx_get(__current->fset, RESX_FILE, streams[i]);
-        if (file == NULL) {
+        files[i] = resx_open(__current->fset, RESX_FILE, streams[i], (void *)file_open);
+        if (files[i] == NULL) {
             while (i-- > 0)
                 file_close(files[i]);
             errno = EBADF;
             return -1;
         }
-        files[i] = file_open(file);
     }
-    // Unlock fset
 
     size_t pid = task_spawn(program, args, envs, files, flags);
 
@@ -172,6 +174,8 @@ long sys_thread(const char *name, void *entry, void *params, size_t len, int fla
         errno = E2BIG;
         return -1;
     }
+    if (page_require(TASK_PAGES) != 0)
+        return -1;
 
     return task_thread(name, entry, params, len, KEEP_FS | KEEP_FSET | KEEP_VM);
 }

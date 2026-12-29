@@ -467,6 +467,32 @@ static int do_tty()
     return len == 0 ? count : -1;
 }
 
+/* Take all the memory. A system call gives an error when there is none left, but
+ * then the program can only be killed. */
+static int do_full()
+{
+    const int size = 1 << 20;
+    char *blocks[100];
+    int count = 0, ret;
+    for (; count < 100; ++count) {
+        blocks[count] = mmap_at(0, size, MAP_ANONYMOUS | PROT_READ | PROT_WRITE, -1, 0);
+        if ((long)blocks[count] == -1)
+            return 1;
+    }
+    int fd = open("/null", O_RDONLY);
+    int i = 0;
+    do
+        ret = read(fd, blocks[i++], size);
+    while (ret == 0 && i < count);
+    if (ret != -1 || sys_errno != ENOMEM)
+        return 2;
+    for (; i < count; ++i) {
+        for (int j = 0; j < size; j += 4096)
+            blocks[i][j] = 1;
+    }
+    return 3;
+}
+
 int main(int argc, char **argv)
 {
     const char *mode = argc > 1 ? argv[1] : "";
@@ -506,6 +532,8 @@ int main(int argc, char **argv)
         return do_threads();
     else if (equals(mode, "signal"))
         return do_signal(argv[2], argv[0]);
+    else if (equals(mode, "full"))
+        return do_full();
     else if (equals(mode, "futex"))
         return do_futex(argv[0], equals(argv[2], "shared"));
     else

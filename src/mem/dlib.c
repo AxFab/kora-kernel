@@ -50,23 +50,10 @@ static inode_t *dlib_lookfor(fs_anchor_t *fsanchor, user_t *user, const char *na
     return  dlib_lookfor_at(fsanchor, user, name, sys);
 }
 
-/* Let dlib_destroy() release the libraries, some might already be mapped */
-static int dlib_open_failed(dlproc_t *proc, llhead_t *queue, llhead_t *ready, int error)
-{
-    dlib_t *lib;
-    while ((lib = ll_dequeue(queue, dlib_t, node)) != NULL)
-        ll_append(&proc->libs, &lib->node);
-    while ((lib = ll_dequeue(ready, dlib_t, node)) != NULL)
-        ll_append(&proc->libs, &lib->node);
-    errno = error;
-    return -1;
-}
-
 /* The libraries are also searched on the directories of `lpath`, if any. On
  * failure, the memory space can only be closed. */
 int dlib_open(vmsp_t *vmsp, fs_anchor_t *fsanchor, user_t *user, const char *name, const char *lpath)
 {
-    dlib_t *lib;
     if (vmsp == NULL)
         return -1;
     if (vmsp->proc == NULL)
@@ -89,50 +76,44 @@ int dlib_open(vmsp_t *vmsp, fs_anchor_t *fsanchor, user_t *user, const char *nam
         return -1;
     }
 
-    // Open shared libraries
-    bool req_uid = false;
-    llhead_t queue = INIT_LLHEAD;
-    llhead_t ready = INIT_LLHEAD;
-    ll_enqueue(&queue, &proc->exec->node);
-    while (queue.count_ > 0) {
-        lib = ll_dequeue(&queue, dlib_t, node);
-        ll_append(&ready, &lib->node);
+    // Open shared libraries. They are searched in the order they are found, and all
+    // of them are released by dlib_destroy().
+    dlib_t *lib;
+    ll_append(&proc->libs, &proc->exec->node);
+    for ll_each(&proc->libs, lib, dlib_t, node) {
         dlname_t *dep;
-        for ll_each(&lib->depends, dep, dlname_t, node)
-        {
-            dlib_t *sl = hmp_get(&proc->libs_map, dep->name, strlen(dep->name));
-            if (sl == NULL) {
-                ino = dlib_lookfor(fsanchor, user, dep->name, lpath, proc->exec->rpath, "/usr/lib:/lib", req_uid);
-                if (ino == NULL)
-                    return dlib_open_failed(proc, &queue, &ready, ENOENT);
-                sl = dlib_create(dep->name, ino);
-                vfs_close_inode(ino);
-                if (dlib_parse(proc, sl) != 0) {
-                    dlib_clean(proc, sl);
-                    return dlib_open_failed(proc, &queue, &ready, ENOEXEC);
-                }
-                ll_enqueue(&queue, &sl->node);
-            } else {
-                ll_remove(&queue, &sl->node);
-                ll_enqueue(&queue, &sl->node);
+        for ll_each(&lib->depends, dep, dlname_t, node) {
+            if (hmp_get(&proc->libs_map, dep->name, strlen(dep->name)) != NULL)
+                continue;
+            ino = dlib_lookfor(fsanchor, user, dep->name, lpath, proc->exec->rpath, "/usr/lib:/lib", false);
+            if (ino == NULL) {
+                errno = ENOENT;
+                return -1;
             }
+            dlib_t *sl = dlib_create(dep->name, ino);
+            vfs_close_inode(ino);
+            if (dlib_parse(proc, sl) != 0) {
+                dlib_clean(proc, sl);
+                errno = ENOEXEC;
+                return -1;
+            }
+            ll_append(&proc->libs, &sl->node);
         }
     }
 
-    // Resolve symbols and add to the processus
-    while (ready.count_ > 0) {
-        lib = ll_dequeue(&ready, dlib_t, node);
-        ll_append(&proc->libs, &lib->node);
-        // Resolve symbols
-        if (dlib_resolve(&proc->symbols_map, lib) != 0) {
-            return dlib_open_failed(proc, &queue, &ready, ENOEXEC); // Missing symbols
-        }
-        // Map library and add symbols to processus
+    // Give an address to everyone, then look for the symbols they need
+    for ll_each(&proc->libs, lib, dlib_t, node) {
         if (dlib_rebase(vmsp, &proc->symbols_map, lib) != 0) {
-            return dlib_open_failed(proc, &queue, &ready, ENOMEM); // Missing memory space
+            errno = ENOMEM; // Missing memory space
+            return -1;
         }
     }
-    
+    for ll_each(&proc->libs, lib, dlib_t, node) {
+        if (dlib_resolve(&proc->symbols_map, lib) != 0) {
+            errno = ENOEXEC; // Missing symbols
+            return -1;
+        }
+    }
     return 0;
 }
 
@@ -152,7 +133,6 @@ int dlib_destroy(dlproc_t *proc)
     might_sleep();
     while (proc->libs.count_ > 0) {
         dlib_t *lib = ll_dequeue(&proc->libs, dlib_t, node);
-        hmp_remove(&proc->libs_map, lib->name, strlen(lib->name));
         dlib_clean(proc, lib);
     }
 
@@ -178,10 +158,39 @@ dlib_t *dlib_create(const char *name, inode_t *ino)
 
 extern void page_release_kmap_stub(page_t page);
 
+/* Size of the table which has the pages already loaded */
+static size_t dlib_table_size(dlib_t *lib)
+{
+    return ALIGN_UP(lib->length, PAGE_SIZE) / PAGE_SIZE * sizeof(size_t);
+}
+
+static void dlib_drop_page(size_t page)
+{
+#ifdef KORA_KRN
+    page_release(page);
+#else
+    page_release_kmap_stub(page);
+#endif
+}
+
+/* Release the pages once nobody uses the library */
+static void dlib_free_pages(dlib_t *lib)
+{
+    if (lib->pages == NULL)
+        return;
+    size_t count = dlib_table_size(lib) / sizeof(size_t);
+    for (size_t i = 0; i < count; ++i) {
+        if (lib->pages[i] != 0)
+            dlib_drop_page(lib->pages[i]);
+        lib->pages[i] = 0;
+    }
+}
+
 void dlib_clean(dlproc_t *proc, dlib_t *lib)
 {
     might_sleep();
-    hmp_remove(&proc->libs_map, lib->name, strlen(lib->name));
+    if (hmp_get(&proc->libs_map, lib->name, strlen(lib->name)) == lib)
+        hmp_remove(&proc->libs_map, lib->name, strlen(lib->name));
 
     while (lib->relocations.count_ > 0) {
         dlreloc_t *rel = ll_dequeue(&lib->relocations, dlreloc_t, node);
@@ -190,7 +199,8 @@ void dlib_clean(dlproc_t *proc, dlib_t *lib)
 
     while (lib->intern_symbols.count_ > 0) {
         dlsym_t *symb = ll_dequeue(&lib->intern_symbols, dlsym_t, node);
-        if (proc != NULL)
+        // Another library might have the same name
+        if (hmp_get(&proc->symbols_map, symb->name, strlen(symb->name)) == symb)
             hmp_remove(&proc->symbols_map, symb->name, strlen(symb->name));
         kfree(symb->name);
         kfree(symb);
@@ -217,18 +227,11 @@ void dlib_clean(dlproc_t *proc, dlib_t *lib)
         vfs_close_inode(lib->ino);
 
 
-    if (lib->pages != NULL) {
-        int size = ALIGN_UP(lib->length, PAGE_SIZE) / PAGE_SIZE;
-        for (int i = 0; i < size; ++i) {
-            if (lib->pages[i] != 0)
-#ifdef KORA_KRN
-                page_release(lib->pages[i]);
-#else
-                page_release_kmap_stub(lib->pages[i]);
-#endif
-        }
+    dlib_free_pages(lib);
+    if (lib->pages != NULL && dlib_table_size(lib) > PAGE_SIZE)
+        kunmap(lib->pages, ALIGN_UP(dlib_table_size(lib), PAGE_SIZE));
+    else if (lib->pages != NULL)
         kfree(lib->pages);
-    }
 
     kfree(lib->name);
     kfree(lib);
@@ -236,11 +239,15 @@ void dlib_clean(dlproc_t *proc, dlib_t *lib)
 
 int dlib_parse(dlproc_t *proc, dlib_t *lib)
 {
-    blkmap_t *blkmap = blk_open(lib->ino, PAGE_SIZE);
-    int ret = elf_parse(lib, blkmap);
-    if (ret == 0)
-        hmp_put(&proc->libs_map, lib->name, strlen(lib->name), lib);
-    return ret;
+    if (lib->ino->type != FL_REG || elf_parse(lib) != 0)
+        return -1;
+    size_t size = dlib_table_size(lib);
+    lib->pages = size > PAGE_SIZE ? kmap(ALIGN_UP(size, PAGE_SIZE), NULL, 0, VM_RW) : kalloc(size);
+    if (lib->pages == NULL)
+        return -1;
+    memset(lib->pages, 0, size);
+    hmp_put(&proc->libs_map, lib->name, strlen(lib->name), lib);
+    return 0;
 }
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
@@ -273,21 +280,27 @@ static size_t dlib_override_map(const char *name, size_t base)
 
 int dlib_rebase(vmsp_t *vmsp, hmap_t *symbols_map, dlib_t *lib)
 {
-    // Find map address
     size_t base = 0;
+    size_t space = vmsp->upper_bound - vmsp->lower_bound;
+    if (lib->length == 0 || lib->length >= space)
+        return -1;
 
 #if !defined NDEBUG && defined KORA_KRN
-    lib->base = dlib_override_map(lib->name, lib->base);
+    if (!lib->fixed)
+        lib->base = dlib_override_map(lib->name, lib->base);
 #endif
     if (lib->base)
         base = vmsp_map(vmsp, lib->base, lib->length, (void *)lib, 0, VMA_DLIB | VMA_FIXED | VM_RWX);
-    // Use ASRL
-    int max = (vmsp->upper_bound - lib->length - vmsp->lower_bound) / PAGE_SIZE;
-    while (base == 0 && true) { // TODO -- When to give up
+    if (base == 0 && lib->fixed)
+        return -1;
+    // Use an address nobody can guess, or the first one if there is few space
+    size_t max = (space - lib->length) / PAGE_SIZE;
+    for (int tries = 0; base == 0 && tries < 32; ++tries) {
         size_t addr = vmsp->lower_bound + (rand32() % max) * PAGE_SIZE;
         base = vmsp_map(vmsp, addr, lib->length, (void *)lib, 0, VMA_DLIB | VMA_FIXED | VM_RWX);
     }
-
+    if (base == 0)
+        base = vmsp_map(vmsp, 0, lib->length, (void *)lib, 0, VMA_DLIB | VM_RWX);
     if (base == 0)
         return -1;
 
@@ -306,12 +319,13 @@ int dlib_rebase(vmsp_t *vmsp, hmap_t *symbols_map, dlib_t *lib)
     dlsym_t *symbol;
     for ll_each(&lib->intern_symbols, symbol, dlsym_t, node) {
         size_t len = strlen(symbol->name);
-        symbol->address += base;
+        if ((symbol->flags & DLSYM_ABSOLUTE) == 0)
+            symbol->address += base;
+        if (symbol->type == 2 || len == 0)
+            continue; // Not for the others
         dlsym_t *symb = hmp_get(symbols_map, symbol->name, len);
         if (symb == NULL)
             hmp_put(symbols_map, symbol->name, len, symbol);
-        // else
-        //    kprintf(-1, "Symbol replace %s!?\n", symbol->name);        
     }
 
     if (lib->entry != 0)
@@ -330,14 +344,13 @@ int dlib_resolve(hmap_t *symbols_map, dlib_t *lib)
     int missing = 0;
     for ll_each(&lib->extern_symbols, symbol, dlsym_t, node)
     {
-        if (symbol->flags & 0x80)
-            continue;
         symb = hmp_get(symbols_map, symbol->name, strlen(symbol->name));
         if (symb == NULL) {
+            if (symbol->flags & DLSYM_OPTIONAL)
+                continue;
             missing++;
             kprintf(-1, "\033[31mMissing symbol\033[0m '%s' needed for %s\n", symbol->name, lib->name);
             continue;
-
         }
         symbol->address = symb->address;
         symbol->size = symb->size;
@@ -346,51 +359,67 @@ int dlib_resolve(hmap_t *symbols_map, dlib_t *lib)
 }
 
 
-static int dlib_relloc_page(dlib_t *lib, char *ptr, xoff_t off)
+static dlsection_t *dlib_section_at(dlib_t *lib, size_t off);
+
+/* Read a part of the library, before the relocations */
+static int dlib_read(dlib_t *lib, char *buf, size_t len, size_t off)
+{
+    memset(buf, 0, len);
+    dlsection_t *sec;
+    for ll_each(&lib->sections, sec, dlsection_t, node) {
+        size_t start = MAX(off, sec->moff);
+        size_t end = MIN(off + len, sec->moff + sec->fsize);
+        if (start >= end)
+            continue;
+        int ret = vfs_read(lib->ino, &buf[start - off], end - start, (xoff_t)sec->foff + (start - sec->moff), 0);
+        if (ret != (int)(end - start))
+            return -1;
+    }
+    return 0;
+}
+
+/* Write the addresses on a page, now that we know where are the libraries */
+static int dlib_relloc_page(dlib_t *lib, char *ptr, size_t off)
 {
     // Assert lib is locked
+    const size_t width = sizeof(uint32_t);
     dlreloc_t *reloc;
-    for ll_each(&lib->relocations, reloc, dlreloc_t, node)
-    {
-        if ((xoff_t)reloc->offset < off || (xoff_t)reloc->offset >= off + PAGE_SIZE)
+    for ll_each(&lib->relocations, reloc, dlreloc_t, node) {
+        if (reloc->offset + width <= off || reloc->offset >= off + PAGE_SIZE)
             continue;
-        if ((xoff_t)reloc->offset >= off + PAGE_SIZE - (xoff_t)sizeof(size_t)) {
-            kprintf(-1, "Hope I don't have to support this !\n");
-            continue;
-        }
 
-        size_t *place = ADDR_OFF(ptr, reloc->offset - off);
-        //if (reloc->symbol)
-        //    kprintf(-1, "REL:%d at %p (s:%s:%p)\n", reloc->type, place, reloc->symbol->name, reloc->symbol->address);
-        //else
-        //   kprintf(-1, "REL:%d at %p\n", reloc->type, place);
+        uint32_t value;
+        bool cut = reloc->offset < off || reloc->offset + width > off + PAGE_SIZE;
+        if (cut && dlib_read(lib, (char *)&value, width, reloc->offset) != 0)
+            return -1;
+        else if (!cut)
+            memcpy(&value, &ptr[reloc->offset - off], width);
+
+        size_t address = reloc->symbol != NULL ? reloc->symbol->address : 0;
         switch (reloc->type) {
         case R_386_32: // S + A
-            *place += reloc->symbol->address;
+            value += address;
             break;
         case R_386_PC32: // S + A - P
-            *place += reloc->symbol->address - (size_t)place;
+            value += address - (lib->base + reloc->offset);
             break;
-            // 3: R_386_GOT32     :  G + A - P
-            // *place += G(GOT offset) - (size_t)place;
-            // 4: R_386_PLT32     :  L + A - P
-            // *place += L(PLT offset)  - (size_t)place;
-            // 5: R_386_COPY      : none
         case R_386_GLOB_DAT:
-        case R_386_JUMP_SLOT:
-            *place = reloc->symbol->address;
+        case R_386_JUMP_SLOT: // S
+            value = address;
             break;
-        case R_386_RELATIVE:
-            *place += lib->base; // B + A
-            break;
-            // 9: R_386_GOTOFF      : S + A - GOT    *place += reloc->symbol->address - GOT(address)
-            // 10: R_386_GOTPC      : GOT + A - P    *place += GOT(address) - (size_t)place;
-        default:
-            kprintf(-1, "REL:%d at %p\n", reloc->type, place);
+        case R_386_RELATIVE: // B + A
+            value += lib->base;
             break;
         }
-    }
 
+        if (!cut)
+            memcpy(&ptr[reloc->offset - off], &value, width);
+        for (size_t i = 0; i < width && cut; ++i) {
+            size_t place = reloc->offset + i;
+            if (place >= off && place < off + PAGE_SIZE)
+                ptr[place - off] = ((char *)&value)[i];
+        }
+    }
     return 0;
 }
 
@@ -415,7 +444,7 @@ const char *dlib_rev_ksymbol(dlproc_t *proc, size_t ip, char *buf, int lg)
     dlsym_t *sym;
     dlsym_t *best = NULL;
     for ll_each(&proc->libs, lib, dlib_t, node) {
-        if (ip < lib->base || ip > lib->base + lib->length)
+        if (ip < lib->base || ip >= lib->base + lib->length)
             continue;
         for ll_each(&lib->intern_symbols, sym, dlsym_t, node) {
             if (ip < sym->address)
@@ -431,9 +460,9 @@ const char *dlib_rev_ksymbol(dlproc_t *proc, size_t ip, char *buf, int lg)
             if (best->address == ip)
                 snprintf(buf, lg, "%s", best->name);
             else if (best->size != 0 && ip < best->address + best->size)
-                snprintf(buf, lg, "%s (+%ld)", best->name, best->address - ip);
+                snprintf(buf, lg, "%s (+%ld)", best->name, (long)(ip - best->address));
             else
-                snprintf(buf, lg, "> %s (+%ld)", best->name, best->address - ip);
+                snprintf(buf, lg, "> %s (+%ld)", best->name, (long)(ip - best->address));
             return buf;
         }
     }
@@ -468,7 +497,7 @@ static dlsection_t *dlib_section_at(dlib_t *lib, size_t off)
 static size_t dlib_loaded_page(dlib_t *lib, int idx)
 {
     splock_lock(&lib->lock);
-    size_t pg = lib->pages != NULL ? lib->pages[idx] : 0;
+    size_t pg = lib->pages[idx];
     if (pg != 0)
         lib->page_rcu++;
     splock_unlock(&lib->lock);
@@ -491,70 +520,42 @@ size_t dlib_fetch_page(dlib_t *lib, size_t off, bool blocking)
         return pg;
     }
 
-    dlsection_t *sec = dlib_section_at(lib, off);
-    assert(sec != NULL);
-    size_t foff = off + (sec->foff & ~(PAGE_SIZE-1)) - sec->offset;
-    void *ptr = kmap(PAGE_SIZE, NULL, 0, VM_RW | VMA_PHYS);
-    pg = mmu_read((size_t)ptr);
-    memset(ptr, 0, PAGE_SIZE);
-
-    long poff = sec->moff - idx * PAGE_SIZE;
-    long psiz = (sec->moff + sec->fsize) - idx * PAGE_SIZE;
-
-    long offs = MAX(0, poff);
-    long len = (psiz < PAGE_SIZE ? psiz : PAGE_SIZE) - offs;
-    // kprintf(-1, "Build section %s.%d  <%p, %p | %p, %p | %p, %p> (%05x, %05x)\n", lib->name, idx,
-    //     sec->offset, sec->length, sec->foff, sec->fsize, sec->moff, sec->msize, offs, len);
-    assert(offs + len <= PAGE_SIZE);
-    if (len > 0)
-        vfs_read(lib->ino, ADDR_OFF(ptr, offs), len, foff + offs, 0);
-    // vfs_read(lib->ino, ptr, PAGE_SIZE, foff, 0);
-    dlib_relloc_page(lib, ptr, off);
-    kunmap(ptr, PAGE_SIZE);
-
-    // The table disappears with the last page used, that might be just now
-    int size = ALIGN_UP(lib->length, PAGE_SIZE) / PAGE_SIZE;
-    size_t *table = kalloc(size * sizeof(size_t));
-    splock_lock(&lib->lock);
-    if (lib->pages == NULL) {
-        lib->pages = table;
-        table = NULL;
+    // Nothing there between two sections, that's an access error
+    char *ptr = NULL;
+    if (dlib_section_at(lib, off) != NULL && page_require(1) == 0)
+        ptr = kmap(PAGE_SIZE, NULL, 0, VM_RW | VMA_PHYS);
+    if (ptr != NULL) {
+        size_t start = idx * PAGE_SIZE;
+        pg = mmu_read((size_t)ptr);
+        bool ready = dlib_read(lib, ptr, PAGE_SIZE, start) == 0 && dlib_relloc_page(lib, ptr, start) == 0;
+        kunmap(ptr, PAGE_SIZE);
+        if (ready) {
+            splock_lock(&lib->lock);
+            lib->pages[idx] = pg;
+            lib->page_rcu++;
+            splock_unlock(&lib->lock);
+        } else {
+            kprintf(-1, "Unable to read the library %s\n", lib->name);
+            dlib_drop_page(pg);
+            pg = 0;
+        }
     }
-    lib->pages[idx] = pg;
-    lib->page_rcu++;
-    splock_unlock(&lib->lock);
-    if (table != NULL)
-        kfree(table);
     mtx_unlock(&lib->mtx);
     return pg;
 }
 
 void dlib_release_page(dlib_t *lib, size_t off, size_t pg)
 {
-    size_t *pages = NULL;
+    (void)off;
+    (void)pg;
     splock_lock(&lib->lock);
-    if (--lib->page_rcu == 0) {
-        pages = lib->pages;
-        lib->pages = NULL;
-    }
+    if (--lib->page_rcu == 0)
+        dlib_free_pages(lib);
     splock_unlock(&lib->lock);
-    if (pages == NULL)
-        return;
-
-    int size = ALIGN_UP(lib->length, PAGE_SIZE) / PAGE_SIZE;
-    for (int i = 0; i < size; ++i) {
-        if (pages[i] != 0)
-#ifdef KORA_KRN
-            page_release(pages[i]);
-#else
-            page_release_kmap_stub(pages[i]);
-#endif
-    }
-    kfree(pages);
 }
 
 char *dlib_name(dlib_t *lib, char *buf, int len)
 {
-    strncpy(buf, lib->name, len);
+    snprintf(buf, len, "%s", lib->name);
     return buf;
 }

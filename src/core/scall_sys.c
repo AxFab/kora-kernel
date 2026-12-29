@@ -137,6 +137,10 @@ int sys_xtime(int name, xtime_t *ptime)
     if (vmsp_check(__current->vmsp, ptime, sizeof(xtime_t), VM_WR) != 0)
         return -1;
 
+    if (name < XTIME_CLOCK || name > XTIME_UPTIME) {
+        errno = EINVAL; // Nobody measures the time used by a thread yet
+        return -1;
+    }
     *ptime = xtime_read(name);
     return 0;
 }

@@ -24,6 +24,8 @@
 #include <kernel/arch.h>
 #include <kernel/threads.h>
 
+#define PCI_BARS 6
+
 struct PCI_device {
     uint8_t bus;
     uint8_t slot;
@@ -38,7 +40,7 @@ struct PCI_device {
         uint32_t base;
         uint32_t size;
         uint32_t mmio;
-    } bar[4];
+    } bar[PCI_BARS];
 };
 
 
@@ -142,23 +144,23 @@ void pci_config_write32(uint8_t bus, uint8_t slot, uint8_t func,
 
 static inline uint8_t PCI_cfg_rd8(struct PCI_device *pci, uint8_t off)
 {
-    return pci_config_read8(pci->bus, pci->slot, 0, off);
+    return pci_config_read8(pci->bus, pci->slot, pci->func, off);
 }
 
 static inline uint16_t PCI_cfg_rd16(struct PCI_device *pci, uint8_t off)
 {
-    return pci_config_read16(pci->bus, pci->slot, 0, off);
+    return pci_config_read16(pci->bus, pci->slot, pci->func, off);
 }
 
 static inline uint32_t PCI_cfg_rd32(struct PCI_device *pci, uint8_t off)
 {
-    return pci_config_read32(pci->bus, pci->slot, 0, off);
+    return pci_config_read32(pci->bus, pci->slot, pci->func, off);
 }
 
 static inline void PCI_cfg_wr32(struct PCI_device *pci, uint8_t off,
                                 uint32_t val)
 {
-    pci_config_write32(pci->bus, pci->slot, 0, off, val);
+    pci_config_write32(pci->bus, pci->slot, pci->func, off, val);
 }
 
 

@@ -19,427 +19,373 @@
  */
 #include "elf32.h"
 
+#define ELF_LENGTH_MAX (512 * _Mib_) /* Memory used by one library */
+#define ELF_NAME_MAX 1024
+
+/* A file comes from anywhere: nothing it contains can be trusted. Each access goes
+ * through elf_read(), which refuses what is out of the file. */
+typedef struct elf_file elf_file_t;
+struct elf_file {
+    dlib_t *lib;
+    char *page; // Copy of the last page
+    xoff_t offset; // Where it comes from, or -1
+    int length;
+    char *name;
+    dlsym_t **symbols; // By index
+    unsigned sym_count;
+};
 
 uint8_t elf_sign[16] = { 0x7F, 'E', 'L', 'F', 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
 
-bool elf_trace = false;
-
-int elf_check_header(elf_header_t *head)
+/* Copy a part of the file, or fails if it isn't there */
+static int elf_read(elf_file_t *file, void *buf, size_t len, xoff_t off)
 {
-    if (head == NULL)
+    char *ptr = buf;
+    if (off < 0)
         return -1;
-    if (memcmp(head->sign, elf_sign, 16) != 0)
+    while (len > 0) {
+        xoff_t page = off & ~(xoff_t)(PAGE_SIZE - 1);
+        if (file->offset != page) {
+            file->offset = -1;
+            file->length = vfs_read(file->lib->ino, file->page, PAGE_SIZE, page, 0);
+            if (file->length < 0)
+                return -1;
+            file->offset = page;
+        }
+        int start = (int)(off - page);
+        if (start >= file->length)
+            return -1;
+        int cap = MIN((int)MIN(len, PAGE_SIZE), file->length - start);
+        memcpy(ptr, &file->page[start], cap);
+        ptr += cap;
+        off += cap;
+        len -= cap;
+    }
+    return 0;
+}
+
+/* Copy a string of the file, the caller has to release it */
+static char *elf_string(elf_file_t *file, xoff_t off)
+{
+    int len = 0;
+    do {
+        if (len >= ELF_NAME_MAX || elf_read(file, &file->name[len], 1, off + len) != 0)
+            return NULL;
+    } while (file->name[len++] != '\0');
+    return kstrdup(file->name);
+}
+
+/* Find where an address, relative to the base, is on the file. Gives -1 if those
+ * bytes are not all there. */
+static xoff_t elf_offset(elf_file_t *file, size_t addr, size_t len)
+{
+    dlsection_t *sec;
+    for ll_each(&file->lib->sections, sec, dlsection_t, node) {
+        if (addr >= sec->moff && addr - sec->moff <= sec->fsize && len <= sec->fsize - (addr - sec->moff))
+            return (xoff_t)sec->foff + (addr - sec->moff);
+    }
+    return -1;
+}
+
+static int elf_check_header(elf_header_t *head)
+{
+    if (memcmp(head->sign, elf_sign, 7) != 0)
         return -1;
     if (head->type != ELF_TYPE_EXEC && head->type != ELF_TYPE_SHARED)
         return -1;
     if (head->version == 0 || head->machine != ELF_MACH_I386)
         return -1;
-    if (head->ph_off + head->ph_size > PAGE_SIZE)
+    return head->ph_size == sizeof(elf_phead_t) ? 0 : -1;
+}
+
+/* Add a part of the file to load on memory */
+static int elf_section(dlib_t *lib, elf_phead_t *ph)
+{
+    if (ph->virt_size == 0)
+        return 0;
+    size_t shift = ph->virt_addr % PAGE_SIZE;
+    if (ph->file_size > ph->virt_size || ph->virt_size > ELF_LENGTH_MAX)
         return -1;
-    if (elf_trace)
-        kprintf(-1, "\nFile format elf32-i386\n");
-    return 0;
-}
+    if (ph->virt_addr > (size_t)-PAGE_SIZE - ph->virt_size || ph->file_addr > (size_t)-PAGE_SIZE - ph->file_size)
+        return -1;
+    if (ph->file_size > 0 && ph->file_addr % PAGE_SIZE != shift)
+        return -1;
 
-char *rights[] = { "---", "--x", "-w-", "-wx", "r--", "r-x", "rw-", "rwx", };
-
-char *elf_string(elf_string_helper_t *string_table, int idx)
-{
-    size_t off = string_table->offset + idx;
-    void *ptr = blk_map(string_table->bkm, off / PAGE_SIZE, VM_RD);
-    int max = PAGE_SIZE - off % PAGE_SIZE;
-    char *str = ADDR_OFF(ptr, off % PAGE_SIZE);
-    int lg = strnlen(str, max);
-    //if (str[0] == 'f' && str[1] == 'l' && str[2] == 'o') {
-    char *buf;
-    if (lg == max) {
-        blkmap_t *bkm2 = blk_clone(string_table->bkm);
-        char *str2 = blk_map(bkm2, off / PAGE_SIZE + 1, VM_RD);
-        int ex = strnlen(str2, PAGE_SIZE);
-        buf = kalloc(lg + ex + 1);
-        memcpy(buf, str, lg);
-        buf[lg] = '\0';
-        strncat(buf, str2, ex + 1);
-        blk_close(bkm2);
-    } else {
-        buf = kalloc(lg + 1);
-        memcpy(buf, str, lg);
-        buf[lg] = '\0';
-    }
-    return buf;
-}
-
-int elf_section(elf_phead_t *ph, dlsection_t *section)
-{
+    dlsection_t *section = kalloc(sizeof(dlsection_t));
     section->foff = ph->file_addr;
     section->moff = ph->virt_addr;
     section->fsize = ph->file_size;
     section->msize = ph->virt_size;
-    section->offset = ph->virt_addr;
-    section->length = ALIGN_UP(ph->virt_size, PAGE_SIZE);
+    section->offset = ph->virt_addr - shift;
+    section->length = ALIGN_UP(ph->virt_size + shift, PAGE_SIZE);
     section->rights = ph->flags & 7;
-    if ((ph->virt_addr & (PAGE_SIZE - 1)) != 0) {
-        size_t off = ph->virt_addr & (PAGE_SIZE - 1);
-        section->offset -= off;
-        section->length = ALIGN_UP(ph->virt_size + off, PAGE_SIZE);
-        return -1;
-    }
-    if (ph->align < PAGE_SIZE)
-        return -1;
 
-    if (elf_trace)
-        kprintf(-1, "Section [%06x-%06x] <%04x-%04x> (+%5x)  %s \n", section->offset, section->length, section->foff, section->fsize, section->offset, rights[(int)section->rights]);
+    // Two of them can't be on the same page
+    dlsection_t *sec;
+    bool overlap = false;
+    for ll_each(&lib->sections, sec, dlsection_t, node) {
+        if (section->offset < sec->offset + sec->length && sec->offset < section->offset + section->length)
+            overlap = true;
+    }
+    ll_append(&lib->sections, &section->node);
+    return overlap ? -1 : 0;
+}
+
+/* Find the parts to load, and move the library to the address zero */
+static int elf_sections(elf_file_t *file, elf_header_t *head, elf_phead_t *dynamic)
+{
+    dlib_t *lib = file->lib;
+    elf_phead_t ph;
+    dynamic->type = 0;
+    for (unsigned i = 0; i < head->ph_count; ++i) {
+        if (elf_read(file, &ph, sizeof(ph), (xoff_t)head->ph_off + i * sizeof(ph)) != 0)
+            return -1;
+        if (ph.type == ELF_PH_LOAD && elf_section(lib, &ph) != 0)
+            return -1;
+        if (ph.type == ELF_PH_DYNAMIC)
+            *dynamic = ph;
+    }
+
+    dlsection_t *sec;
+    size_t low = (size_t)-1, high = 0;
+    for ll_each(&lib->sections, sec, dlsection_t, node) {
+        low = MIN(low, sec->offset);
+        high = MAX(high, sec->offset + sec->length);
+    }
+    if (high <= low || high - low > ELF_LENGTH_MAX)
+        return -1;
+    lib->base = low;
+    lib->length = high - low;
+    lib->entry = head->entry >= low && head->entry < high ? head->entry - low : 0;
+    for ll_each(&lib->sections, sec, dlsection_t, node) {
+        sec->offset -= low;
+        sec->moff -= low;
+    }
     return 0;
 }
 
-void elf_dynamic(dlib_t *lib, elf_phead_t *ph, blkmap_t *bkm, elf_dynamic_t *dynamic)
+static int elf_dynamic(elf_file_t *file, elf_phead_t *ph, elf_dynamic_t *dynamic)
 {
-    unsigned i;
-    size_t lg = ph->file_size / 8;
-    size_t off = ph->file_addr;
-    for (i = 0; i < lg; ++i) {
-        uint32_t *dyen = ADDR_OFF(blk_map(bkm, off / PAGE_SIZE, VM_RD), off % PAGE_SIZE);
-        int idx = *dyen;
-        if (idx <= 1 || idx > 32) {
-            off += 8;
-            continue;
+    dlib_t *lib = file->lib;
+    uint32_t entry[2];
+    unsigned count = ph->file_size / sizeof(entry);
+    memset(dynamic, 0, sizeof(*dynamic));
+    for (unsigned i = 0; i < count; ++i) {
+        if (elf_read(file, entry, sizeof(entry), (xoff_t)ph->file_addr + i * sizeof(entry)) != 0)
+            return -1;
+        size_t addr = entry[1] - lib->base;
+        switch (entry[0]) {
+        case ELF_DYN_NULL:
+            return 0;
+        case ELF_DYN_PLTRELSZ: dynamic->plt_rel_sz = entry[1]; break;
+        case ELF_DYN_HASH: dynamic->hash = addr; break;
+        case ELF_DYN_STRTAB: dynamic->str_tab = addr; break;
+        case ELF_DYN_SYMTAB: dynamic->sym_tab = addr; break;
+        case ELF_DYN_RELA: dynamic->rela = true; break;
+        case ELF_DYN_STRSZ: dynamic->str_sz = entry[1]; break;
+        case ELF_DYN_SYMENT: dynamic->sym_ent = entry[1]; break;
+        case ELF_DYN_INIT: dynamic->init = addr; break;
+        case ELF_DYN_FINI: dynamic->fini = addr; break;
+        case ELF_DYN_REL: dynamic->rel = addr; break;
+        case ELF_DYN_RELSZ: dynamic->rel_sz = entry[1]; break;
+        case ELF_DYN_RELENT: dynamic->rel_ent = entry[1]; break;
+        case ELF_DYN_JMPREL: dynamic->jmp_rel = addr; break;
         }
-        off += 4;
-        dyen = ADDR_OFF(blk_map(bkm, off / PAGE_SIZE, VM_RD), off % PAGE_SIZE);
-        int val = *dyen;
-        ((uint32_t *)dynamic)[idx] = val;
-        off += 4;
     }
-    blk_close(bkm);
+    return 0;
 }
 
-void elf_requires(dlib_t *lib, elf_phead_t *ph, blkmap_t *bkm, elf_string_helper_t *string_table)
+/* List the names of the libraries this one needs */
+static int elf_requires(elf_file_t *file, elf_phead_t *ph, elf_dynamic_t *dynamic, xoff_t strings)
 {
-    unsigned i;
-    size_t lg = ph->file_size / 8;
-    size_t off = ph->file_addr;
-    for (i = 0; i < lg; ++i) {
-        uint32_t *dyen = ADDR_OFF(blk_map(bkm, off / PAGE_SIZE, VM_RD), off % PAGE_SIZE);
-        if (*dyen != 1) {
-            off += 8;
+    uint32_t entry[2];
+    unsigned count = ph->file_size / sizeof(entry);
+    for (unsigned i = 0; i < count; ++i) {
+        if (elf_read(file, entry, sizeof(entry), (xoff_t)ph->file_addr + i * sizeof(entry)) != 0)
+            return -1;
+        if (entry[0] == ELF_DYN_NULL)
+            break;
+        if (entry[0] != ELF_DYN_NEEDED)
             continue;
-        }
-        off += 4;
-        dyen = ADDR_OFF(blk_map(bkm, off / PAGE_SIZE, VM_RD), off % PAGE_SIZE);
-        int idx = *dyen;
+        char *name = entry[1] < dynamic->str_sz ? elf_string(file, strings + entry[1]) : NULL;
+        if (name == NULL)
+            return -1;
         dlname_t *dep = kalloc(sizeof(dlname_t));
-        dep->name = elf_string(string_table, idx);
-        // kprintf(-1, "Rq:  %s \n", dep->name);
-        ll_append(&lib->depends, &dep->node);
-        off += 4;
+        dep->name = name;
+        ll_append(&file->lib->depends, &dep->node);
     }
+    return 0;
 }
 
-void elf_symbol(dlsym_t *symbol, elf_sym32_t *sym, dlib_t *lib, elf_dynamic_t *dynamic, elf_string_helper_t *string_table)
+/* How many symbols are there? The hash table knows it, otherwise the sections do.
+ * Those are also used to find the start of the code, only to help a debugger. */
+static int elf_count_symbols(elf_file_t *file, elf_header_t *head, elf_dynamic_t *dynamic)
 {
-    symbol->address = sym->value;
-    symbol->name = elf_string(string_table, sym->name);
-    symbol->size = sym->size;
-    symbol->flags = 0;
-
-    if (sym->info == 0x10)
-        symbol->type = 0;
-    else if (sym->info < 0x10)
-        symbol->type = 2;
-    else if (sym->info < 0x20)
-        symbol->type = 1;
-    else
-        symbol->type = 3;
-
-    if (sym->info >= 32 || sym->shndx > 0x7fff)
-        symbol->flags |= 0x80; // !!?
-
-    const char *type = "             ";
-    if (sym->info == 0x10)
-        type = "        *UND*";
-    else if (sym->info == 0x11)
-        type = "g     O .    ";
-    else if (sym->info == 0x12)
-        type = "g     F .    ";
-    else if (sym->info == 0x20)
-        type = " w      *UND*";
-    else if (sym->info == 0x00)
-        type = "l       .    ";
-    else if (sym->info == 0x01)
-        type = "l     O .    ";
-    else if (sym->info == 0x02)
-        type = "l     F .    ";
-    else if (sym->info == 0x04)
-        type = "l    df *ABS*";
-    else
-        type = "             ";
-    if (elf_trace)
-        kprintf(-1, "%08x %s %08x %s \n", sym->value, type, sym->size, symbol->name);
-}
-
-
-void elf_relocation(dlreloc_t *reloc, elf_reloc32_t *rel, llhead_t *symbols)
-{
-    int sym_idx = rel->symbol;
-    reloc->offset = rel->offset;
-    reloc->type = rel->type;// &0xF;
-    if (sym_idx != 0 && sym_idx < 0x10000) {
-        reloc->symbol = ll_index(symbols, sym_idx - 1, dlsym_t, node);
-        if (reloc->symbol == NULL)
-            kprintf(-1, "Missing RelSym: %06x  %x  (%d) \n", reloc->offset, reloc->type, sym_idx);
-    }
-    // kprintf(-1, "R efl: %06x  %x  %s \n", reloc->offset, reloc->type, sym_idx == 0 ? "ABS" : (reloc->symbol == NULL ? "?" : reloc->symbol->name));
-}
-
-
-static void elf_read_cross_page(blkmap_t *bkm, char *buf, size_t len, xoff_t off, int flags)
-{
-    char *ptr = ADDR_OFF(blk_map(bkm, off / PAGE_SIZE, flags), off % PAGE_SIZE);
-    if (off % PAGE_SIZE + len <= PAGE_SIZE) {
-        memcpy(buf, ptr, len);
-        return;
-    }
-    size_t disp = (size_t)(PAGE_SIZE - off % PAGE_SIZE);
-    memcpy(buf, ptr, disp);
-    ptr = blk_map(bkm, off / PAGE_SIZE + 1, flags);
-    memcpy(ADDR_OFF(buf, disp), ptr, len - disp);
-}
-
-
-int elf_parse(dlib_t *lib, blkmap_t *bkm)
-{
-    unsigned i, j;
-    int dyn_idx;
-    elf_dynamic_t dynamic;
-    might_sleep();
-    memset(&dynamic, 0, sizeof(dynamic));
-
-    // Open header
-    elf_header_t *head = blk_map(bkm, 0, VM_RD);
-    if (elf_check_header(head) != 0) {
-        blk_close(bkm);
-        return -1;
+    elf_shead_t sec, names;
+    dlib_t *lib = file->lib;
+    if (dynamic->hash != 0) {
+        uint32_t hash[2];
+        xoff_t off = elf_offset(file, dynamic->hash, sizeof(hash));
+        if (off < 0 || elf_read(file, hash, sizeof(hash), off) != 0)
+            return -1;
+        file->sym_count = hash[1];
     }
 
-    lib->entry = head->entry;
-    lib->base = 0xffffffff;
-    // Open program table
-    if (elf_trace)
-        kprintf(-1, "Program Header:\n");
-
-    elf_phead_t *ph_tbl = ADDR_OFF(head, head->ph_off);
-    for (i = 0; i < head->ph_count; ++i) {
-        const char *sname = "   ....";
-        if (ph_tbl[i].type == ELF_PH_LOAD) {
-            sname = "   LOAD";
-            dlsection_t *section = kalloc(sizeof(dlsection_t));
-            ll_append(&lib->sections, &section->node);
-            elf_section(&ph_tbl[i], section);
-            if (lib->base > section->offset)
-                lib->base = section->offset;
-            if (lib->length < section->offset + section->length)
-                lib->length = section->offset + section->length;
-        } else if (ph_tbl[i].type == ELF_PH_DYNAMIC) {
-            sname = "DYNAMIC";
-            dyn_idx = i;
-            elf_dynamic(lib, &ph_tbl[i], blk_clone(bkm), &dynamic);
-        } else if (ph_tbl[i].type == ELF_PH_PHDR) {
-            sname = "   PHDR";
-        } else if (ph_tbl[i].type == ELF_PH_INTERP) {
-            sname = " INTERP";
-        }
-
-        if (elf_trace) {
-            kprintf(-1, " %s off    0x%08x vaddr 0x%08x paddr 0x%08x\n", sname, ph_tbl[i].file_addr, ph_tbl[i].virt_addr, ph_tbl[i].phys_addr);
-            kprintf(-1, "         filesz 0x%08x memsz 0x%08x flags %s\n", ph_tbl[i].file_size, ph_tbl[i].virt_size, "---");
-        }
-    }
-
-
-    if (!dynamic.rel || !dynamic.str_tab || !dynamic.sym_tab) {
-        blk_close(bkm);
+    if (head->sh_off == 0 || head->sh_size != sizeof(sec))
         return 0;
-    } else if (!dynamic.hash || (dynamic.hash - lib->base) > PAGE_SIZE - 16) {
-        blk_close(bkm);
-        return -1;
-    } else if (dynamic.sym_ent != sizeof(elf_sym32_t)
-        || dynamic.rel_ent != sizeof(elf_reloc32_t)) {
-        blk_close(bkm);
-        return -1;
+    if (elf_read(file, &names, sizeof(names), (xoff_t)head->sh_off + head->sh_str_ndx * sizeof(names)) != 0)
+        return 0;
+    for (unsigned i = 1; i < head->sh_count; ++i) {
+        if (elf_read(file, &sec, sizeof(sec), (xoff_t)head->sh_off + i * sizeof(sec)) != 0)
+            return 0;
+        if (sec.type == SHT_DYNSYM && dynamic->hash == 0)
+            file->sym_count = sec.size / sizeof(elf_sym32_t);
+        if (sec.type != SHT_PROGBITS || lib->text_off != 0)
+            continue;
+        char *name = elf_string(file, (xoff_t)names.offset + sec.name_idx);
+        if (name == NULL)
+            continue;
+        if (strcmp(name, ".text") == 0)
+            lib->text_off = sec.addr - lib->base;
+        kfree(name);
     }
+    return 0;
+}
 
+static dlsym_t *elf_symbol(elf_file_t *file, elf_sym32_t *sym, elf_dynamic_t *dynamic, xoff_t strings)
+{
+    char *name = sym->name < dynamic->str_sz ? elf_string(file, strings + sym->name) : NULL;
+    if (name == NULL)
+        return NULL;
 
-    /* Relocate executable to address zero */
-    if (elf_trace) {
-        kprintf(-1, "Dynamic Section:\n");
-        kprintf(-1, "  HASH                 0x%08x\n", dynamic.hash);
-        kprintf(-1, "  STRTAB               0x%08x\n", dynamic.str_tab);
-        kprintf(-1, "  SYMTAB               0x%08x\n", dynamic.sym_tab);
-        kprintf(-1, "  STRSZ                0x%08x\n", dynamic.str_sz);
-        kprintf(-1, "  SYMENT               0x%08x\n", dynamic.sym_ent);
-        kprintf(-1, "  PLTGOT               0x%08x\n", dynamic.plt_got);
-        kprintf(-1, "  PLTRELSZ             0x%08x\n", dynamic.plt_rel_sz);
-        kprintf(-1, "  PLTREL               0x%08x\n", dynamic.plt_rel);
-        kprintf(-1, "  JMPREL               0x%08x\n", dynamic.jmp_rel);
-        kprintf(-1, "  REL                  0x%08x\n", dynamic.rel);
-        kprintf(-1, "  RELSZ                0x%08x\n", dynamic.rel_sz);
-        kprintf(-1, "  RELENT               0x%08x\n", dynamic.rel_ent);
-        // kprintf(-1, "  RELCOUNT             0x%08x\n", dynamic.text_rel); TODO -- Fix that !
-    }
+    dlsym_t *symbol = kalloc(sizeof(dlsym_t));
+    symbol->name = name;
+    symbol->size = sym->size;
+    if (sym->shndx == ELF_SHN_ABS) {
+        symbol->address = sym->value;
+        symbol->flags |= DLSYM_ABSOLUTE;
+    } else if (sym->shndx != ELF_SHN_UNDEF)
+        symbol->address = sym->value - file->lib->base;
 
-    dynamic.hash -= lib->base;
-    dynamic.init -= lib->base;
-    dynamic.fini -= lib->base;
-    dynamic.str_tab -= lib->base;
-    dynamic.sym_tab -= lib->base;
-    dynamic.rel -= lib->base;
-    lib->length -= lib->base;
-    lib->entry -= lib->base;
+    int bind = sym->info >> 4; // Local, global, or weak
+    symbol->type = bind == 0 ? 2 : bind == 1 ? (sym->shndx == ELF_SHN_UNDEF ? 0 : 1) : 3;
+    if (bind != 1 || sym->shndx > 0x7fff)
+        symbol->flags |= DLSYM_OPTIONAL;
+    ll_append(sym->shndx == ELF_SHN_UNDEF ? &file->lib->extern_symbols : &file->lib->intern_symbols, &symbol->node);
+    return symbol;
+}
 
-    uint32_t *hash = ADDR_OFF(head, dynamic.hash);
-    // if (dynamic.hash > 0 && dynamic.hash < 4080) {
-    // kprintf(-1, "ELF DYN HASH [%08x, %08x, %08x, %08x]\n", hash[0], hash[1], hash[2], hash[3]);
-    // }
-    if (lib->base != 0) {
-        dlsection_t *sec;
-        for ll_each(&lib->sections, sec, dlsection_t, node)
-        {
-            sec->offset -= lib->base;
-            sec->moff -= lib->base;
+static int elf_relocations(elf_file_t *file, size_t addr, size_t size)
+{
+    dlib_t *lib = file->lib;
+    if (size == 0)
+        return 0;
+    xoff_t off = elf_offset(file, addr, size);
+    if (off < 0)
+        return -1;
+    for (size_t i = 0; i < size / sizeof(elf_reloc32_t); ++i) {
+        elf_reloc32_t rel;
+        if (elf_read(file, &rel, sizeof(rel), off + i * sizeof(rel)) != 0)
+            return -1;
+        size_t place = rel.offset - lib->base;
+        if (rel.type == 0)
+            continue;
+        if (rel.symbol >= MAX(1, file->sym_count) || place > lib->length - sizeof(uint32_t)) {
+            kprintf(-1, "Wrong relocation on %s\n", lib->name);
+            return -1;
         }
+        switch (rel.type) {
+        case R_386_32:
+        case R_386_PC32:
+        case R_386_GLOB_DAT:
+        case R_386_JUMP_SLOT:
+        case R_386_RELATIVE:
+            break;
+        default:
+            kprintf(-1, "Relocation %d isn't supported, for %s\n", rel.type, lib->name);
+            return -1;
+        }
+
+        dlreloc_t *reloc = kalloc(sizeof(dlreloc_t));
+        reloc->offset = place;
+        reloc->type = rel.type;
+        reloc->symbol = rel.symbol != 0 ? file->symbols[rel.symbol] : NULL;
+        ll_append(&lib->relocations, &reloc->node);
     }
+    return 0;
+}
 
-
+static int elf_load_dynamic(elf_file_t *file, elf_header_t *head, elf_phead_t *ph)
+{
+    elf_dynamic_t dynamic;
+    dlib_t *lib = file->lib;
+    if (elf_dynamic(file, ph, &dynamic) != 0 || dynamic.rela)
+        return -1;
     lib->init = dynamic.init;
     lib->fini = dynamic.fini;
+    if (dynamic.str_tab == 0 || dynamic.sym_tab == 0)
+        return dynamic.rel_sz == 0 && dynamic.plt_rel_sz == 0 ? 0 : -1;
 
-    /* Find string table */
-    elf_string_helper_t string_table;
-    string_table.bkm = blk_clone(bkm);
-    string_table.offset = dynamic.str_tab;
+    xoff_t strings = elf_offset(file, dynamic.str_tab, dynamic.str_sz);
+    if (strings < 0 || dynamic.sym_ent != sizeof(elf_sym32_t))
+        return -1;
+    if (dynamic.rel_sz != 0 && dynamic.rel_ent != sizeof(elf_reloc32_t))
+        return -1;
+    if (elf_requires(file, ph, &dynamic, strings) != 0 || elf_count_symbols(file, head, &dynamic) != 0)
+        return -1;
 
-    blkmap_t *bkm_req = blk_clone(bkm);
-    elf_requires(lib, &ph_tbl[dyn_idx], bkm_req, &string_table);
-    blk_close(bkm_req);
-
-    /* Build symbol table */
-    llhead_t symbols = INIT_LLHEAD;
-    blkmap_t *bkm_sym = blk_clone(bkm);
-    blkmap_t *bkm_sec = blk_clone(bkm);
-
-    /* Browse sections */
-    size_t sh_off = head->sh_off + head->sh_str_ndx * sizeof(elf_shead_t);
-    elf_shead_t sh_tbl;
-    elf_read_cross_page(bkm_sec, (char *)&sh_tbl, sizeof(elf_shead_t), sh_off, VM_RD);// = ADDR_OFF(blk_map(bkm_sec, sh_off / PAGE_SIZE, VM_RD), sh_off % PAGE_SIZE);
-    elf_string_helper_t sh_strings;
-    sh_strings.bkm = blk_clone(bkm);
-    sh_strings.offset = sh_tbl.offset;
-
-    if (elf_trace) {
-        kprintf(-1, "Sections:\n");
-        kprintf(-1, "Idx Name             Size      VMA/LMA   File off  Align\n");
-    }
-
-    for (i = 1; i < head->sh_count; ++i) {
-        sh_off = head->sh_off + i * sizeof(elf_shead_t);
-        elf_read_cross_page(bkm_sec, (char *)&sh_tbl, sizeof(elf_shead_t), sh_off, VM_RD);
-        //sh_tbl = ADDR_OFF(blk_map(bkm_sec, sh_off / PAGE_SIZE, VM_RD), sh_off % PAGE_SIZE);
-        char *sh_name = elf_string(&sh_strings, sh_tbl.name_idx);
-        if (elf_trace)
-            kprintf(-1, " %2d %-16s %08x  %08x  %08x  .\n", i - 1, sh_name, sh_tbl.size, sh_tbl.addr, sh_tbl.offset);
-        if (sh_tbl.type == 1 && strcmp(sh_name, ".text") == 0)
-            lib->text_off = sh_tbl.addr - lib->base;
-        if (sh_name != NULL)
-            kfree(sh_name);
-        // kprintf(-1, "Section %s - %p\n", &sh_strtab[sh_tbl[i].name_idx], sh_tbl[i].addr);
-    }
-
-
-#ifdef WIN32
-    //for (i = 1; i < head->sh_count; ++i) {
-    //    sh_off = head->sh_off + i * sizeof(elf_shead_t);
-    //    elf_read_cross_page(bkm_sec, (char *)&sh_tbl, sizeof(elf_shead_t), sh_off, VM_RD);
-    //    kprintf(-1, "Section table %d - %d - %p, %p\n", i, sh_tbl.type, sh_tbl.offset, sh_tbl.size);
-    //}
-#endif
-
-    unsigned sym_count = hash[1];
-    if (elf_trace)
-        kprintf(-1, "Symbols table:\n"); // TODO -- Dynamic table !?
-    elf_string_helper_t str_strings;
-    str_strings.bkm = blk_clone(bkm);
-    str_strings.offset = dynamic.str_tab;
-
-    elf_sym32_t sym_tbl;
-    // = ADDR_OFF(dlib->iomap, dynamic.sym_tab);
-    // kprintf(-1, "ELF DYN HASH [%08x, %08x, %08x, %08x]\n", hash[0], hash[1], hash[2], hash[3]);
-    for (i = 1; i < sym_count; ++i) {
-        size_t off = dynamic.sym_tab + i * dynamic.sym_ent;
-        elf_read_cross_page(bkm_sym, (char *)&sym_tbl, sizeof(elf_sym32_t), off, VM_RD);
-
-        dlsym_t *sym = kalloc(sizeof(dlsym_t));
-        ll_append(&symbols, &sym->node);
-        elf_symbol(sym, &sym_tbl, lib, &dynamic, &str_strings);
-#ifdef WIN32
-        //kprintf(-1, "Symbol %p, %s on %s\n", sym->address, sym->name, lib->name);
-#endif
-    }
-
-    blk_close(str_strings.bkm);
-
-
-    // blk_close(bkm_sym);
-    /* Read relocation table */
-    elf_reloc32_t reloc;
-    for (i = 1; i < head->sh_count; ++i) {
-        sh_off = head->sh_off + i * sizeof(elf_shead_t);
-        elf_read_cross_page(bkm_sec, (char *)&sh_tbl, sizeof(elf_shead_t), sh_off, VM_RD);
-        if (sh_tbl.type != SHT_REL)
-            continue;
-        size_t sz = sh_tbl.size / sizeof(elf_reloc32_t);
-        for (j = 0; j < sz; ++j) {
-            size_t roff = sh_tbl.offset + j * sizeof(elf_reloc32_t);
-            elf_read_cross_page(bkm_sym, (char *)&reloc, sizeof(elf_reloc32_t), roff, VM_RD);
-            if (reloc.type == 0)
-                continue;
-
-            dlreloc_t *rel = kalloc(sizeof(dlreloc_t));
-            elf_relocation(rel, &reloc, &symbols);
-            if (rel->offset == 0) {
-                kfree(rel);
-                break;
-            }
-            rel->offset -= lib->base;
-#ifdef WIN32
-            //if (rel->symbol)
-            //    kprintf(-1, "REL:%d at %p (s:%s:%p)\n", rel->type, rel->offset, rel->symbol->name, rel->symbol->address);
-            //else
-            //    kprintf(-1, "REL:%d at %p\n", rel->type, rel->offset);
-#endif
-
-            ll_append(&lib->relocations, &rel->node);
+    if (file->sym_count > 1) {
+        if (file->sym_count > ELF_LENGTH_MAX / sizeof(elf_sym32_t))
+            return -1;
+        xoff_t symbols = elf_offset(file, dynamic.sym_tab, file->sym_count * sizeof(elf_sym32_t));
+        if (symbols < 0)
+            return -1;
+        file->symbols = kmap(ALIGN_UP(file->sym_count * sizeof(dlsym_t *), PAGE_SIZE), NULL, 0, VM_RW);
+        if (file->symbols == NULL)
+            return -1;
+        for (unsigned i = 1; i < file->sym_count; ++i) {
+            elf_sym32_t sym;
+            if (elf_read(file, &sym, sizeof(sym), symbols + i * sizeof(sym)) != 0)
+                return -1;
+            file->symbols[i] = elf_symbol(file, &sym, &dynamic, strings);
+            if (file->symbols[i] == NULL)
+                return -1;
         }
     }
+    if (elf_relocations(file, dynamic.rel, dynamic.rel_sz) != 0)
+        return -1;
+    // Some linkers count those among the first ones
+    if (dynamic.jmp_rel >= dynamic.rel && dynamic.jmp_rel < dynamic.rel + dynamic.rel_sz)
+        return 0;
+    return elf_relocations(file, dynamic.jmp_rel, dynamic.plt_rel_sz);
+}
 
-    /* Organize symbols */
-    while (symbols.count_ > 0) {
-        dlsym_t *sym = ll_dequeue(&symbols, dlsym_t, node);
-        if (/*sym->type != 0 || */sym->address != 0) {
-            // kprintf(-1, "Intern symbol %p, %s on %s\n", sym->address, sym->name, lib->name);
-            ll_append(&lib->intern_symbols, &sym->node);
-        }
-        else {
-            // kprintf(-1, "Extern symbol %p, %s on %s\n", sym->address, sym->name, lib->name);
-            ll_append(&lib->extern_symbols, &sym->node);
-        }
-    }
-
-
-    blk_close(string_table.bkm);
-    blk_close(sh_strings.bkm);
-    blk_close(bkm_sym);
-    blk_close(bkm_sec);
-    blk_close(bkm);
+/* Read what a library contains. In case of failure, dlib_clean() has to release
+ * what was already found. */
+int elf_parse(dlib_t *lib)
+{
     might_sleep();
-    return 0;
+    elf_header_t head;
+    elf_phead_t dynamic;
+    elf_file_t file;
+    memset(&file, 0, sizeof(file));
+    file.lib = lib;
+    file.offset = -1;
+    file.page = kalloc(PAGE_SIZE);
+    file.name = kalloc(ELF_NAME_MAX);
+
+    int ret = -1;
+    if (elf_read(&file, &head, sizeof(head), 0) == 0 && elf_check_header(&head) == 0)
+        ret = elf_sections(&file, &head, &dynamic);
+    if (ret == 0 && dynamic.type == ELF_PH_DYNAMIC)
+        ret = elf_load_dynamic(&file, &head, &dynamic);
+    // Without any relocation, it works only at its own address
+    lib->fixed = ret == 0 && head.type == ELF_TYPE_EXEC && lib->relocations.count_ == 0;
+
+    if (file.symbols != NULL)
+        kunmap(file.symbols, ALIGN_UP(file.sym_count * sizeof(dlsym_t *), PAGE_SIZE));
+    kfree(file.name);
+    kfree(file.page);
+    might_sleep();
+    return ret;
 }

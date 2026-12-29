@@ -37,6 +37,7 @@ typedef struct dfs_iterator dfs_iterator_t;
 struct dfs_info {
     inode_t *root;
     dfs_table_t *table;
+    mtx_t mutex; // To reserve an entry, or to release it
     xtime_t ctime;
 };
 
@@ -54,7 +55,6 @@ struct dfs_entry {
 struct dfs_table {
     dfs_table_t *next;
     int length;
-    int free;
     dfs_entry_t entries[0];
 };
 
@@ -107,7 +107,6 @@ static dfs_table_t *devfs_extends(int first)
     memset(table, 0, PAGE_SIZE);
     int sz = (PAGE_SIZE - sizeof(dfs_table_t)) / sizeof(dfs_entry_t);
     table->length = sz;
-    table->free = sz;
     for (i = 0; i < table->length; ++i)
         table->entries[i].ino = first + i;
     return table;
@@ -116,33 +115,50 @@ static dfs_table_t *devfs_extends(int first)
 /* Get access to free entry from the devfs caching table */
 static dfs_entry_t *devfs_fetch_new(dfs_info_t *info)
 {
-    int idx;
+    dfs_entry_t *entry = NULL;
+    mtx_lock(&info->mutex);
     dfs_table_t *table = info->table;
-    for (idx = 0; ; ++idx) {
-        if (table->free == 0 || idx >= table->length) {
-            if (table->next == NULL)
-                table->next = devfs_extends(table->entries[0].ino + table->length);
-            table = table->next;
-            idx = 0;
+    while (entry == NULL) {
+        for (int i = 0; i < table->length && entry == NULL; ++i) {
+            if ((table->entries[i].flags & DF_USAGE) == DF_FREE)
+                entry = &table->entries[i];
         }
-        if ((table->entries[idx].flags & DF_USAGE) == DF_FREE) {
-            table->entries[idx].flags |= DF_BUSY;
-            return &table->entries[idx];
-        }
+        if (table->next == NULL && entry == NULL)
+            table->next = devfs_extends(table->entries[0].ino + table->length);
+        table = table->next;
     }
+    entry->flags = DF_BUSY;
+    mtx_unlock(&info->mutex);
+    return entry;
+}
+
+/* Get an entry by its position, NULL once at the end */
+static dfs_entry_t *devfs_entry(dfs_info_t *info, int idx)
+{
+    dfs_table_t *table = info->table;
+    while (table != NULL && idx >= table->length) {
+        idx -= table->length;
+        table = table->next;
+    }
+    return table != NULL ? &table->entries[idx] : NULL;
 }
 
 /* Get access to a known entry of the devfs caching table */
 static dfs_entry_t *devfs_fetch(dfs_info_t *info, int no)
 {
-    dfs_table_t *table = info->table;
-    while (no > table->length) {
-        no -= table->length;
-        table = table->next;
-    }
+    dfs_entry_t *entry = devfs_entry(info, no - 1);
+    assert(entry != NULL && (entry->flags & DF_USAGE) == DF_USED);
+    return entry;
+}
 
-    assert((table->entries[no - 1].flags & DF_USAGE) == DF_USED);
-    return &table->entries[no - 1];
+/* Name of an entry in this directory, or NULL if it isn't there */
+static const char *devfs_name(dfs_entry_t *dir, dfs_entry_t *entry)
+{
+    if ((entry->flags & DF_USAGE) != DF_USED || (entry->show & dir->filter) == 0)
+        return NULL;
+    if (dir->flags & DF_BY_UUID)
+        return entry->uuid;
+    return dir->flags & DF_BY_LABEL ? entry->label : entry->name;
 }
 
 /* Use a new entry to create a new directory */
@@ -153,7 +169,7 @@ static int devfs_dir(dfs_info_t *info, const char *name, int parent, int filter,
     (void)parent;
     entry->show = show;
     entry->filter = filter;
-    strncpy(entry->name, name, 32);
+    strncpy(entry->name, name, 31);
     entry->flags &= ~DF_BUSY;
     entry->flags |= DF_USED | flg;
     return entry->ino;
@@ -188,27 +204,13 @@ inode_t *devfs_lookup(inode_t *dir, const char *name, void *acl)
     dfs_info_t *info = dir->drv_data;
     dfs_entry_t *entry = devfs_fetch(info, dir->no);
 
-    // TODO Look on name / label or uuid ?
-    int idx;
-    dfs_table_t *table = info->table;
-    for (idx = 0; ; ++idx) {
-        if (idx >= table->length) {
-            idx = 0;
-            table = table->next;
-            if (table == NULL) {
-                errno = ENOENT;
-                return NULL;
-            }
-        }
-
-        dfs_entry_t *en = &table->entries[idx];
-        if ((en->show & entry->filter) == 0)
-            continue;
-
-        int k = strcmp(en->name, name);
-        if (k == 0)
-            return devfs_inode(info, en);
+    dfs_entry_t *it;
+    for (int idx = 0; (it = devfs_entry(info, idx)) != NULL; ++idx) {
+        const char *en = devfs_name(entry, it);
+        if (en != NULL && strcmp(en, name) == 0)
+            return devfs_inode(info, it);
     }
+    errno = ENOENT;
     return NULL;
 }
 
@@ -228,39 +230,16 @@ dfs_iterator_t *devfs_opendir(inode_t *dir)
 inode_t *devfs_readdir(inode_t *dir, char *name, dfs_iterator_t *ctx)
 {
     dfs_info_t *info = dir->drv_data;
-    dfs_table_t *table = info->table;
-    int no = ctx->idx;
-    while (no > table->length) {
-        no -= table->length;
-        if (table->next == NULL)
-            return NULL;
-        table = table->next;
-    }
-
-    for (;; ++no) {
-        if (no > table->length) {
-            table = table->next;
-            if (table == NULL)
-                return NULL;
-            no = 0;
-        }
+    dfs_entry_t *entry;
+    while ((entry = devfs_entry(info, ctx->idx)) != NULL) {
         ctx->idx++;
-
-        dfs_entry_t *entry = &table->entries[no];
-        if ((entry->flags & DF_USAGE) != DF_USED)
-            continue;
-        if ((entry->show & ctx->entry->filter) == 0)
-            continue;
-
-        if (ctx->entry->flags & DF_BY_UUID)
-            strcpy(name, entry->uuid);
-        else if (ctx->entry->flags & DF_BY_LABEL)
-            strcpy(name, entry->label);
-        else
-            strcpy(name, entry->name);
-
-        return devfs_inode(info, entry);
+        const char *en = devfs_name(ctx->entry, entry);
+        if (en != NULL) {
+            strcpy(name, en);
+            return devfs_inode(info, entry);
+        }
     }
+    return NULL;
 }
 
 /* Close directory iterator */
@@ -358,7 +337,7 @@ static inode_t *devfs_dev(dfs_info_t *info, const char *name, int type, int show
     ino->btime = now;
     entry->show = show;
     entry->dev = ino;
-    strncpy(entry->name, name, 32);
+    strncpy(entry->name, name, 31);
     entry->flags &= ~DF_BUSY;
     entry->flags |= DF_USED;
     kprintf(KL_MSG, "%s %s <\033[33m%s\033[0m>\n", ino->dev->devclass,
@@ -387,7 +366,7 @@ int devfs_register(inode_t *ino, const char *name)
             entry->show |= DF_DISK1;
         }
         if (ino->dev->devname != NULL) {
-            strncpy(entry->label, ino->dev->devname, 32);
+            strncpy(entry->label, ino->dev->devname, 31);
             entry->show |= DF_DISK2;
         }
     }
@@ -404,10 +383,34 @@ int devfs_register(inode_t *ino, const char *name)
 
     // kprintf(-1, "Device %s\n", vfs_inokey(ino, tmp));
     entry->dev = vfs_open_inode(ino);
-    strncpy(entry->name, name, 32);
+    strncpy(entry->name, name, 31);
     entry->flags &= ~DF_BUSY;
     entry->flags |= DF_USED;
     return 0;
+}
+
+/* Remove a device, those who have already opened it can still use it */
+void devfs_unregister(const char *name)
+{
+    dfs_info_t *info = DEV_INO->drv_data;
+    dfs_entry_t *entry;
+    inode_t *ino = NULL;
+    mtx_lock(&info->mutex);
+    for (int idx = 0; ino == NULL && (entry = devfs_entry(info, idx)) != NULL; ++idx) {
+        if ((entry->flags & DF_USAGE) != DF_USED || entry->dev == NULL || entry->dev == DEV_INO)
+            continue;
+        if ((entry->show & DF_ROOT) == 0 || strcmp(entry->name, name) != 0)
+            continue;
+        ino = entry->dev;
+        int no = entry->ino;
+        memset(entry, 0, sizeof(*entry));
+        entry->ino = no;
+    }
+    mtx_unlock(&info->mutex);
+    if (ino == NULL)
+        return;
+    vfs_scavenge(0); // Its name was kept
+    vfs_close_inode(ino);
 }
 
 inode_t *devfs_mount(inode_t *dev, const char *options)
@@ -423,6 +426,7 @@ inode_t *devfs_setup()
     dfs_info_t *info = kalloc(sizeof(dfs_info_t));
     info->ctime = xtime_read(XTIME_CLOCK);
     info->table = devfs_extends(1);
+    mtx_init(&info->mutex, mtx_plain);
 
     DEV_INO = vfs_inode(1, FL_DIR, NULL, &devfs_dir_ops);
     DEV_INO->mode = 0755;
@@ -492,6 +496,7 @@ void devfs_sweep()
     // vfs_close_inode(DEV_INO);
     DEV_INO = NULL;
     vfs_rmfs("devfs");
+    mtx_destroy(&info->mutex);
     kfree(info);
 }
 

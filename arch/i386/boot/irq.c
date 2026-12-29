@@ -252,8 +252,8 @@ void x86_error(int no, int code, regs_t *regs)
 
 void x86_pgflt(size_t vaddr, int code, regs_t *regs)
 {
-    might_sleep();
     vmsp_t *vmsp = memory_space_at(vaddr);
+    int err = errno; // The task might be in the middle of a system call
     bool missing = (code & x86_PFEC_PRST) == 0;
     bool write = code & x86_PFEC_WR;
 
@@ -267,16 +267,25 @@ void x86_pgflt(size_t vaddr, int code, regs_t *regs)
             return;
     }
 
+    // Only the memory of the kernel can be missing while we hold a lock
+    if (vmsp != __mmu.kspace)
+        might_sleep();
     int ret = forbidden ? -1 : vmsp_resolve(vmsp, vaddr, missing, write);
-    if (ret != 0) {
+    if (ret != 0 && errno == ENOMEM && (code & x86_PFEC_USR)) {
+        // It's not the fault of this program, but it can't continue
+        irq_fault("Out of memory", SIGKILL, true);
+        signal_handle(regs, &regs->eip + 1, NULL);
+    } else if (ret != 0) {
         x86fault_t *fault = &x86_exceptions[14];
-        vmsp_display(__mmu.kspace);
+        if ((code & x86_PFEC_USR) == 0)
+            vmsp_display(__mmu.kspace);
         if (memory_uspace())
             vmsp_display(memory_uspace());
         dump_x86_error_regs(regs);
         irq_fault(fault->name, fault->raise, code & x86_PFEC_USR);
         signal_handle(regs, &regs->eip + 1, NULL);
-    }
+    } else
+        errno = err;
 }
 
 

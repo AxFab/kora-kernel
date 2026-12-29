@@ -15,12 +15,14 @@ size_t vma_fetch_blank(vmsp_t *vmsp, vma_t *vma, xoff_t offset, bool blocking)
         page = page_new();
     } else {
         splock_unlock(&vmsp->lock);
-        page = page_new();
-        void *ptr = kmap(PAGE_SIZE, NULL, page, VMA_PHYS | VM_RW);
+        page = page_alloc();
+        if (page != 0) {
+            void *ptr = kmap(PAGE_SIZE, NULL, page, VMA_PHYS | VM_RW);
 #ifdef KORA_KRN
-        memset(ptr, 0, PAGE_SIZE);
+            memset(ptr, 0, PAGE_SIZE);
 #endif
-        kunmap(ptr, PAGE_SIZE);
+            kunmap(ptr, PAGE_SIZE);
+        }
         splock_lock(&vmsp->lock);
     }
     return page;

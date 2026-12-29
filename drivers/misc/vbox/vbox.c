@@ -33,7 +33,7 @@
 #define VBOX_REQ_GUEST_INFO 50
 #define VBOX_REQ_GUEST_CAPS 55
 
-#define VBOX_MOUSE_ON (1 << 0) | (1 << 4)
+#define VBOX_MOUSE_ON ((1 << 0) | (1 << 4))
 #define VBOX_MOUSE_OFF (0)
 #define VBOX_CAPS_MOUSE (1 << 2)
 
@@ -130,21 +130,24 @@ void vbox_startup(struct PCI_device *pci)
 
     vbox_mouse = kmap(PAGE_SIZE, NULL, 0, VM_RW | VM_RESOLVE);
     vbox_set_header(&vbox_mouse->head, sizeof(*vbox_mouse), VBOX_REQ_MOUSE);
-    vbox_mouse->features = VBOX_MOUSE_ON;
+    // We don't read the position yet, so VirtualBox must keep using the PS/2 mouse
+    vbox_mouse->features = VBOX_MOUSE_OFF;
     PCI_wr32(pci, 0, 0, mmu_read((size_t)vbox_mouse));
 
     vbox_mouse_get = kmap(PAGE_SIZE, NULL, 0, VM_RW | VM_RESOLVE);
     vbox_set_header(&vbox_mouse_get->head, sizeof(*vbox_mouse_get),
                     VBOX_REQ_MOUSE_GET);
-    vbox_mouse_get->features = VBOX_MOUSE_ON;
-    PCI_wr32(pci, 0, 0, mmu_read((size_t)vbox_mouse));
+    vbox_mouse_get->features = VBOX_MOUSE_OFF;
+    PCI_wr32(pci, 0, 0, mmu_read((size_t)vbox_mouse_get));
 
     pci->bar[1].mmio = (uint32_t)kmap(pci->bar[1].size, NULL, pci->bar[1].base & ~7,
                                       VMA_PHYS | VM_RW);
     kprintf(KL_MSG, "%s MMIO mapped at %x\n", VBOX_NAME, pci->bar[1].mmio);
 
     vbox_vmmdev = (uint32_t *)pci->bar[1].mmio;
-    vbox_vmmdev[3] = 0xFFFFFFFF;
+    // Nothing handles the events, and the interruption stays active until they are
+    // acknowledged: other devices can use the same one.
+    vbox_vmmdev[3] = 0;
 }
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */

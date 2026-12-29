@@ -20,6 +20,7 @@
 #include <kernel/stdc.h>
 #include <kernel/memory.h>
 #include <kernel/tasks.h>
+#include <kernel/errno.h>
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
@@ -143,6 +144,7 @@ void kprintf(klog_t log, const char *msg, ...)
     char *pk = log >= 0 && log < KL_MAX ? klog_lvl[log] : NULL;
     if (pk == KL_NONE)
         return;
+    int err = errno; // Some functions print between an error and its return
     splock_lock(&kplock);
     va_list ap;
     va_start(ap, msg);
@@ -155,6 +157,7 @@ void kprintf(klog_t log, const char *msg, ...)
         kwrite(kpbuf);
     }
     splock_unlock(&kplock);
+    errno = err;
 }
 EXPORT_SYMBOL(kprintf, 0);
 

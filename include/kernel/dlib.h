@@ -26,7 +26,6 @@
 #include <kora/llist.h>
 #include <kernel/vfs.h>
 #include <kernel/memory.h>
-#include <kernel/blkmap.h>
 
 
 // Relocation types
@@ -103,12 +102,15 @@ struct dlname
     llnode_t node;
 };
 
+#define DLSYM_ABSOLUTE 0x40 /* Doesn't move with the library */
+#define DLSYM_OPTIONAL 0x80 /* It can be missing, the address is zero */
+
 struct dlsym
 {
     char *name;
     size_t address;
     size_t size;
-    int flags;
+    int flags; // See DLSYM_OPTIONAL
     int type; // 0extern, 1 global, 2 local
     llnode_t node;
 };
@@ -137,7 +139,6 @@ struct dlsection
 struct dlib
 {
     char *name;
-    int rcu;
     int page_rcu;
     size_t entry;
     size_t init;
@@ -145,6 +146,7 @@ struct dlib
     size_t base;
     size_t length;
     size_t text_off;
+    bool fixed; // Can't be loaded at another address
     mtx_t mtx; // Only one task loads the pages
     splock_t lock; // Protects `pages` and `page_rcu`
     llhead_t sections;
@@ -177,7 +179,6 @@ int dlib_parse(dlproc_t *proc, dlib_t *lib);
 
 int dlib_rebase(vmsp_t *vmsp, hmap_t *symbols_map, dlib_t *lib);
 int dlib_resolve(hmap_t *symbols_map, dlib_t *lib);
-int dlib_relloc(vmsp_t *vmsp, dlib_t *lib);
 
 void *dlib_sym(dlproc_t *proc, const char *symbol);
 size_t dlib_fetch_page(dlib_t *lib, size_t off, bool blocking);
@@ -187,7 +188,7 @@ char *dlib_name(dlib_t *lib, char *buf, int len);
 void dlib_add_symbol(dlproc_t *proc, dlib_t *lib, const char *name, size_t value);
 const char *dlib_rev_ksymbol(dlproc_t *proc, size_t ip, char *buf, int lg);
 
-int elf_parse(dlib_t *lib, blkmap_t *bkm);
+int elf_parse(dlib_t *lib);
 
 
 #endif  /* _KERNEL_DLIB_H */

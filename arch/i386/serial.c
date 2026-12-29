@@ -39,8 +39,7 @@ void serial_init(int no)
     outb(port + 3, 0x80);  // Enable DLAB (set baud rate divisor)
     outb(port + 0, 0x03);  // Set divisor to 3 (lo byte) 38400 baud
     outb(port + 1, 0x00);  //                  (hi byte)
-    // outb(port + 3, 0x03);  // 8 bits, no parity, one stop bit
-    outb(port + 3, 0x0A);  // 7 bits, odd parity
+    outb(port + 3, 0x03);  // 8 bits, no parity, one stop bit
     outb(port + 2, 0xC7);  // Enable FIFO, clear them, with 14-byte threshold
     outb(port + 4, 0x0B);  // IRQs enabled, RTS/DSR set
 }
@@ -79,10 +78,11 @@ int serial_recv(int no)
 }
 
 
+/* The ports COM1 and COM3 use the same interruption, COM2 and COM4 also */
 void serial_irq(int o)
 {
     serial_recv(o);
-    serial_recv(o + 1);
+    serial_recv(o + 2);
 }
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=

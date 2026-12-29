@@ -19,100 +19,174 @@
  */
 #include "vfat.h"
 
+/* The table gives for each cluster the next one of the same file. Zero is for a
+ * free cluster, and the last values for the end of a file or a bad sector. */
 
-FAT_volume_t *fatfs_init(void *ptr)
+/* Value for the end of the chain: 0xFF8, 0xFFF8 or 0x0FFFFFF8 */
+static uint32_t fat_end(fat_volume_t *vol)
 {
-    struct BPB_Struct *bpb = (struct BPB_Struct *)ptr;
-    struct BPB_Struct32 *bpb32 = (struct BPB_Struct32 *)ptr;
-    if (bpb->BS_jmpBoot[0] != 0xE9 && !(bpb->BS_jmpBoot[0] == 0xEB &&
-                                        bpb->BS_jmpBoot[2] == 0x90))
-        return NULL;
-
-    FAT_volume_t *info = (FAT_volume_t *)kalloc(sizeof(FAT_volume_t));
-    info->RootDirSectors = ((bpb->BPB_RootEntCnt * 32) + (bpb->BPB_BytsPerSec - 1)) / bpb->BPB_BytsPerSec;
-    info->FATSz = (bpb->BPB_FATSz16 != 0 ? bpb->BPB_FATSz16 : bpb32->BPB_FATSz32);
-    info->FirstDataSector = bpb->BPB_ResvdSecCnt + (bpb->BPB_NumFATs * info->FATSz) + info->RootDirSectors;
-    // FirstSectorofCluster = ((N � 2) * BPB_SecPerClus) + FirstDataSector;
-    info->TotSec = (bpb->BPB_TotSec16 != 0 ? bpb->BPB_TotSec16 : bpb->BPB_TotSec32);
-    info->DataSec = info->TotSec - (bpb->BPB_ResvdSecCnt + (bpb->BPB_NumFATs * info->FATSz) + info->RootDirSectors);
-    if (info->FATSz == 0 || bpb->BPB_SecPerClus == 0 || info->TotSec <= info->DataSec) {
-        kfree(info);
-        return NULL;
+    switch (vol->type) {
+    case FAT12:
+        return 0xFF8;
+    case FAT16:
+        return 0xFFF8;
+    default:
+        return 0x0FFFFFF8;
     }
+}
 
-    info->CountofClusters = info->DataSec / bpb->BPB_SecPerClus;
-    info->FATType = FAT_TYPE(info->CountofClusters);
-    if (info->FATType == FAT16)
-        info->RootEntry = bpb->BPB_ResvdSecCnt + (bpb->BPB_NumFATs * bpb->BPB_FATSz16);
+bool fat_is_cluster(fat_volume_t *vol, uint32_t cluster)
+{
+    return cluster >= 2 && cluster - 2 < vol->clusters;
+}
+
+xoff_t fat_cluster_off(fat_volume_t *vol, uint32_t cluster)
+{
+    assert(fat_is_cluster(vol, cluster));
+    return vol->data_off + (xoff_t)(cluster - 2) * vol->cluster_size;
+}
+
+/* The entries of FAT12 can be over two pages, so those are read by bytes */
+static int fat_byte(fat_volume_t *vol, xoff_t off, uint8_t mask, uint8_t *value, bool write)
+{
+    uint8_t *ptr = fat_map(vol, off, write);
+    if (ptr == NULL)
+        return -1;
+    if (write)
+        *ptr = (*ptr & ~mask) | (*value & mask);
     else
-        info->RootEntry = ((bpb32->BPB_RootClus - 2) * bpb->BPB_SecPerClus) + info->FirstDataSector;
-    info->SecPerClus = bpb->BPB_SecPerClus;
-    info->ResvdSecCnt = bpb->BPB_ResvdSecCnt;
-    info->BytsPerSec = bpb->BPB_BytsPerSec;
-
-    int lg = 11;
-    memcpy(info->name, bpb->BS_VolLab, lg);
-    while (lg > 0 && info->name[--lg] == ' ')
-        info->name[lg] = '\0';
-    if (lg == 0)
-        strncpy(info->name, "UNNAMED", 48);
-
-    info->totalSize = (long long)info->DataSec * 512;
-    info->usedSpace = 0;
-    info->freeSpace = 0;
-    return info;
+        *value = *ptr;
+    fat_unmap(vol, ptr);
+    return 0;
 }
 
-void fatfs_reserve_cluster_16(inode_t *bdev, FAT_volume_t *info, int cluster, int previous)
+static int fat_get(fat_volume_t *vol, uint32_t cluster, uint32_t *value)
 {
-    int i;
-    for (i = 0; i < 2; ++i) {
-        unsigned lba = i * info->FATSz + 1;
-        // int fat_bytes = ALIGN_UP(info->FATSz * info->BytsPerSec, PAGE_SIZE);
-        uint16_t *fat_table = kmap(PAGE_SIZE, bdev, (xoff_t)lba * info->BytsPerSec, VM_RW); // (uint16_t *)bio_access(info->io_head, lba);
-        // TODO - Load next pages
-        if (previous > 0)
-            fat_table[previous] = cluster;
-        fat_table[cluster] = 0xFFFF;
-        kunmap(fat_table, PAGE_SIZE);
-        //bio_clean(info->io_head, lba);
-    }
-}
-
-unsigned fatfs_alloc_cluster_16(inode_t *bdev, FAT_volume_t *info, int previous)
-{
-    unsigned i;
-    unsigned lba = 1; // resvd_sector_count
-    unsigned fat_bytes = ALIGN_UP(info->FATSz * info->BytsPerSec, PAGE_SIZE);
-    uint16_t *fat_table = kmap(PAGE_SIZE, bdev, (xoff_t)lba * info->BytsPerSec, VM_RW); // (uint16_t *)bio_access(info->io_head, lba);
-    // TODO - Load next pages
-    for (i = 0; i < fat_bytes / 2; ++i) {
-        if (fat_table[i] == 0) {
-            fatfs_reserve_cluster_16(bdev, info, i, previous);
-            kunmap(fat_table, PAGE_SIZE);
-            //bio_clean(info->io_head, lba);
-            return i;
-        }
-    }
-    kunmap(fat_table, PAGE_SIZE);
-    //bio_clean(info->io_head, lba);
-    return -1; // No space available
-}
-
-unsigned fat_cluster_next_16(inode_t *bdev, FAT_volume_t *info, unsigned clustNo)
-{
-    unsigned lba = info->ResvdSecCnt;
-    // unsigned fat_bytes = ALIGN_UP(info->FATSz * info->BytsPerSec, PAGE_SIZE);
-
-    size_t doff = lba * info->BytsPerSec + clustNo * sizeof(uint16_t);
-    int add = doff / PAGE_SIZE;
-    int off = doff % PAGE_SIZE;
-
-    void *tmap = kmap(PAGE_SIZE, bdev, (xoff_t)add * PAGE_SIZE, VM_RD);
-    uint16_t *fat_table = ADDR_OFF(tmap, off);
-    uint16_t val = fat_table[0];
-    kunmap(tmap, PAGE_SIZE);
-    if (val == 0xffff)
+    if (vol->type == FAT12) {
+        uint8_t low, high;
+        xoff_t off = vol->table_off + cluster + cluster / 2;
+        if (fat_byte(vol, off, 0, &low, false) != 0 || fat_byte(vol, off + 1, 0, &high, false) != 0)
+            return -1;
+        uint32_t pair = low | (high << 8);
+        *value = cluster & 1 ? pair >> 4 : pair & 0xFFF;
         return 0;
-    return val;
+    }
+
+    void *ptr = fat_map(vol, vol->table_off + (xoff_t)cluster * (vol->type / 8), false);
+    if (ptr == NULL)
+        return -1;
+    *value = vol->type == FAT16 ? *(uint16_t *)ptr : *(uint32_t *)ptr & 0x0FFFFFFF;
+    fat_unmap(vol, ptr);
+    return 0;
+}
+
+int fat_set(fat_volume_t *vol, uint32_t cluster, uint32_t value)
+{
+    assert(fat_is_cluster(vol, cluster));
+    for (unsigned i = 0; i < vol->tables; ++i) {
+        xoff_t table = vol->table_off + vol->table_size * i;
+        if (vol->type == FAT12) {
+            xoff_t off = table + cluster + cluster / 2;
+            uint32_t pair = cluster & 1 ? value << 4 : value;
+            uint8_t low = pair & 0xFF;
+            uint8_t high = (pair >> 8) & 0xFF;
+            if (fat_byte(vol, off, cluster & 1 ? 0xF0 : 0xFF, &low, true) != 0
+                || fat_byte(vol, off + 1, cluster & 1 ? 0xFF : 0x0F, &high, true) != 0)
+                return -1;
+            continue;
+        }
+
+        void *ptr = fat_map(vol, table + (xoff_t)cluster * (vol->type / 8), true);
+        if (ptr == NULL)
+            return -1;
+        if (vol->type == FAT16)
+            *(uint16_t *)ptr = value;
+        else // The four other bits are reserved
+            *(uint32_t *)ptr = (*(uint32_t *)ptr & 0xF0000000) | (value & 0x0FFFFFFF);
+        fat_unmap(vol, ptr);
+    }
+    return 0;
+}
+
+int fat_set_end(fat_volume_t *vol, uint32_t cluster)
+{
+    return fat_set(vol, cluster, fat_end(vol) | 7);
+}
+
+int fat_next(fat_volume_t *vol, uint32_t cluster, uint32_t *next)
+{
+    if (!fat_is_cluster(vol, cluster)) {
+        kprintf(KL_ERR, "vfat] Invalid cluster number %u\n", cluster);
+        errno = EIO;
+        return -1;
+    }
+    if (fat_get(vol, cluster, next) != 0)
+        return -1;
+    if (*next >= fat_end(vol))
+        *next = 0;
+    else if (!fat_is_cluster(vol, *next)) {
+        kprintf(KL_ERR, "vfat] The cluster %u is followed by %x\n", cluster, *next);
+        errno = EIO;
+        return -1;
+    }
+    return 0;
+}
+
+/* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
+
+uint32_t fat_alloc(fat_volume_t *vol, uint32_t previous)
+{
+    uint32_t cluster = vol->next;
+    uint32_t value = 0;
+    uint32_t i;
+    for (i = 0; i < vol->clusters; ++i, ++cluster) {
+        if (!fat_is_cluster(vol, cluster))
+            cluster = 2;
+        if (fat_get(vol, cluster, &value) != 0)
+            return 0;
+        if (value == 0)
+            break;
+    }
+
+    if (i == vol->clusters) {
+        if (vol->free != 0 && vol->free != FAT_UNKNOWN) {
+            vol->free = 0;
+            vol->dirty = true;
+        }
+        errno = ENOSPC;
+        return 0;
+    }
+
+    // Link it only once it's ready
+    if (fat_clear(vol, fat_cluster_off(vol, cluster), vol->cluster_size) != 0
+        || fat_set_end(vol, cluster) != 0)
+        return 0;
+    if (previous != 0 && fat_set(vol, previous, cluster) != 0) {
+        fat_set(vol, cluster, 0);
+        return 0;
+    }
+
+    vol->next = cluster + 1;
+    vol->dirty = true;
+    if (vol->free != FAT_UNKNOWN && vol->free > 0)
+        vol->free--;
+    return cluster;
+}
+
+void fat_release(fat_volume_t *vol, uint32_t cluster)
+{
+    // Clusters are cleared on the way, so a loop gives an error
+    while (cluster != 0) {
+        uint32_t next;
+        if (fat_next(vol, cluster, &next) != 0 || fat_set(vol, cluster, 0) != 0) {
+            vol->failed = true;
+            return;
+        }
+        if (cluster < vol->next)
+            vol->next = cluster;
+        if (vol->free != FAT_UNKNOWN && vol->free < vol->clusters)
+            vol->free++;
+        vol->dirty = true;
+        cluster = next;
+    }
 }

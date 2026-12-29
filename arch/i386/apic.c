@@ -205,27 +205,52 @@ static uint8_t isa_gsi[16] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14,
 /* Saved I/O APIC pointer and ID for reprogramming after override entries */
 static uint8_t *ioapic_base = NULL;
 static int      ioapic_apic_id = 0;
+static int      ioapic_pins = 0;
 
+/* Stacks used by the processors without any task */
 size_t *cpu_kstacks;
 
-static void lapic_register(sys_info_t *sysinfo, madt_lapic_t *info)
+/* The number of each processor for its APIC id, or 0xFF if it can't be used. The
+ * ids are given by the hardware and can be anything, the first processor is 0. */
+uint8_t cpu_ids[256];
+
+#define CPU_MAX 16 // See SMP_MAX and CLOCK_CPUS
+
+void x86_cpuid(int, int, int *);
+
+static void cpu_register(sys_info_t *sysinfo, int apic_id)
 {
-    int no = info->apic_id; // As cpu_no()
-    kprintf(-1, " - lapic: acpi:%d apic:%d, flags %x\n",
-            info->acpi_id, no, info->flags);
-    if (no >= sysinfo->cpu_count) {
-        kprintf(KL_ERR, "The processor %d can't be used\n", no);
-        return;
-    }
-
+    int no = cpu_ids[apic_id];
     cpu_info_t *cpu = &sysinfo->cpu_table[no];
-
-    cpu->id = info->apic_id;
+    cpu->id = apic_id;
+    cpu->arch = &sysinfo->cpu_table[0].arch[no];
     if (no == 0)
         cpu->stack = (void *)0x4000;
     else
         cpu->stack = kmap(PAGE_SIZE, NULL, 0, VMA_STACK | VM_RW | VM_RESOLVE);
     cpu_kstacks[no] = (size_t)cpu->stack + PAGE_SIZE - 16;
+}
+
+/* Prepare the table for the processors found on `cpu_ids` */
+static void cpu_create_table(sys_info_t *sysinfo, int count)
+{
+    sysinfo->cpu_count = count;
+    sysinfo->cpu_table = kalloc(count * sizeof(cpu_info_t));
+    sysinfo->cpu_table->arch = kalloc(count * sizeof(x86_cpu_t));
+    cpu_kstacks = kalloc(count * sizeof(size_t));
+    for (int i = 0; i < 256; ++i) {
+        if (cpu_ids[i] != 0xFF)
+            cpu_register(sysinfo, i);
+    }
+}
+
+/* The processor which runs this code is always the first one */
+static void cpu_first(void)
+{
+    int res[4];
+    x86_cpuid(1, 0, res);
+    memset(cpu_ids, 0xFF, sizeof(cpu_ids));
+    cpu_ids[(unsigned)res[1] >> 24] = 0;
 }
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
@@ -271,13 +296,22 @@ static void ioapic_register(sys_info_t *sysinfo, madt_ioapic_t *info)
     kprintf(-1, " - ioapic: apic:%d, base:%x, GSIs:%d, IRQs %d\n",
             info->apic_id, info->base, info->gsi, irq_count);
 
+    if (info->gsi != 0) {
+        // There are only some vectors, for the legacy interruptions
+        for (int i = 0; i <= irq_count; ++i)
+            ioapic_write(info->apic_id, ioapic, IOAPIC_IRQ_TABLE + i * 2, 0x10000);
+        kunmap(ioapic, PAGE_SIZE);
+        return;
+    }
+
     /* Save for later reprogramming by override entries */
     ioapic_base    = ioapic;
     ioapic_apic_id = info->apic_id;
+    ioapic_pins = MIN(irq_count + 1, 32);
 
     int i;
     uint64_t flags;
-    for (i = 0; i < irq_count; ++i) {
+    for (i = 0; i < ioapic_pins; ++i) {
         /* Edge-triggered, active-high, unmasked, physical destination CPU 0:
          * the clock counts the time only once. */
         flags = 0;
@@ -296,11 +330,13 @@ static void apic_override_register(sys_info_t *sysinfo, madt_override_t *info)
             (info->flags & 8) ? "level" : "edge",
             (info->flags & 2) ? "low" : "high");
 
-    /* Store the ISA → GSI remapping so irq_gsi() can translate at runtime. */
-    if (info->irq < 16)
-        isa_gsi[info->irq] = (uint8_t)info->gsi;
+    if (info->gsi >= (unsigned)ioapic_pins || info->irq >= 16)
+        return;
 
-    if (ioapic_base == NULL || info->gsi == info->irq)
+    /* Store the ISA → GSI remapping so irq_gsi() can translate at runtime. */
+    isa_gsi[info->irq] = (uint8_t)info->gsi;
+
+    if (info->gsi == info->irq)
         return;
 
     /* Reprogram the GSI pin with the polarity/trigger declared in the MADT.
@@ -339,52 +375,38 @@ static void acpi_fadt_setup(sys_info_t *sysinfo, acpi_fadt_t *fadt)
 static void acpi_madt_setup(sys_info_t *sysinfo, acpi_madt_t *madt)
 {
     kprintf(-1, "MADT Table at %p\n", madt);
-    sysinfo->arch->apic = madt->local_apic;
-    kprintf(-1, "Local APIC at %p\n", sysinfo->arch->apic);
+    // The address of the local APIC comes from the processor, see cpuid_setup()
 
-    uint8_t *ptr = madt->records;
-    uint8_t *end = ptr + madt->header.length - offsetof(acpi_madt_t, records);
-
-    // First count the number of `madt_lapic_t` to count CPUs
-    int cpus = 0;
-    while (ptr < end) {
-        madt_lapic_t *lapic = (madt_lapic_t *)ptr;
-        switch (lapic->type) {
-        case 0:
-            cpus++;
-            break;
+    // First number the processors, then the interruptions controllers which must be
+    // known before the changes of the lines
+    int cpus = 1;
+    for (int step = 0; step < 3; ++step) {
+        uint8_t *ptr = madt->records;
+        uint8_t *end = (uint8_t *)madt + madt->header.length;
+        while (ptr + 2 <= end) {
+            madt_lapic_t *lapic = (madt_lapic_t *)ptr;
+            if (lapic->size < 2 || ptr + lapic->size > end) {
+                kprintf(KL_ERR, "Invalid ACPI MADT entry.\n");
+                break;
+            }
+            ptr += lapic->size;
+            if (step == 0 && lapic->type == 0 && lapic->size >= sizeof(madt_lapic_t)) {
+                kprintf(-1, " - lapic: acpi:%d apic:%d, flags %x\n",
+                        lapic->acpi_id, lapic->apic_id, lapic->flags);
+                if ((lapic->flags & 1) == 0 || cpu_ids[lapic->apic_id] != 0xFF)
+                    continue; // Disabled, or the current one
+                if (cpus < CPU_MAX)
+                    cpu_ids[lapic->apic_id] = cpus++;
+                else
+                    kprintf(KL_ERR, "The processor %d can't be used\n", lapic->apic_id);
+            } else if (step == 1 && lapic->type == 1 && lapic->size >= sizeof(madt_ioapic_t))
+                ioapic_register(sysinfo, (madt_ioapic_t *)lapic);
+            else if (step == 2 && lapic->type == 2 && lapic->size >= sizeof(madt_override_t))
+                apic_override_register(sysinfo, (madt_override_t *)lapic);
         }
-        ptr += lapic->size;
     }
-
-    // Alloc CPUs table
-    sysinfo->cpu_count = cpus;
-    sysinfo->cpu_table = kalloc(cpus * sizeof(cpu_info_t));
-    sysinfo->cpu_table->arch = kalloc(cpus * sizeof(x86_cpu_t));
-    for (int i = 1; i < cpus; ++i)
-        sysinfo->cpu_table[i].arch = &sysinfo->cpu_table[0].arch[i];
-    cpu_kstacks = kalloc(cpus * sizeof(size_t));
-
-    // Browser entries
-    ptr = madt->records;
-    while (ptr < end) {
-        madt_lapic_t *lapic = (madt_lapic_t *)ptr;
-        switch (lapic->type) {
-        case 0:
-            lapic_register(sysinfo, (madt_lapic_t *)lapic);
-            break;
-        case 1:
-            ioapic_register(sysinfo, (madt_ioapic_t *)lapic);
-            break;
-        case 2:
-            apic_override_register(sysinfo, (madt_override_t *)lapic);
-            break;
-        case 4:
-            // SIZE 6 -> ff 00 00 01
-            break;
-        }
-        ptr += lapic->size;
-    }
+    if (ioapic_base != NULL)
+        cpu_create_table(sysinfo, cpus);
 }
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
@@ -396,57 +418,69 @@ static void acpi_hpet_setup(sys_info_t *sysinfo, acpi_hpet_t *hpet)
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
 
+/* Look for the first structure, which is aligned on 16 bytes */
+static acpi_rsdp_t *acpi_search(size_t start, size_t end)
+{
+    for (char *ptr = (char *)start; ptr < (char *)end; ptr += 16) {
+        if (memcmp(ptr, "RSD PTR ", 8) != 0)
+            continue;
+        uint8_t sum = 0;
+        for (int i = 0; i < 20; ++i) // Size of the first version
+            sum += ptr[i];
+        if (sum == 0)
+            return (acpi_rsdp_t *)ptr;
+    }
+    return NULL;
+}
+
+/* The tables can be anywhere, their length is on their header */
+static acpi_head_t *acpi_map(size_t phys)
+{
+    size_t offset = phys % PAGE_SIZE;
+    if (phys < PAGE_SIZE)
+        return NULL;
+    size_t length = sizeof(acpi_head_t);
+    for (;;) {
+        size_t size = ALIGN_UP(offset + length, PAGE_SIZE);
+        char *map = kmap(size, NULL, phys - offset, VM_RD | VMA_PHYS | VM_UNCACHABLE);
+        acpi_head_t *head = (acpi_head_t *)(map + offset);
+        if (length == head->length && acpi_checksum(head) == 0)
+            return head;
+        bool retry = length == sizeof(acpi_head_t) && head->length > length && head->length < _Mib_;
+        length = head->length;
+        kunmap(map, size);
+        if (!retry)
+            break;
+    }
+    kprintf(-1, "Invalid ACPI table at %p.\n", phys);
+    return NULL;
+}
+
 /* Initialize ACPI - Thermal monitor and clock ctrl */
 void acpi_setup(sys_info_t *sysinfo)
 {
-    // Search for 'RSD PTR ' in hardware space, aligned on 16B.
-    char *ptr = (char *)0xE0000;
-    for (; ptr < (char *)0x100000; ptr += 16) {
-        if (memcmp(ptr, "RSD PTR ", 8) != 0)
-            continue;
-        kprintf(-1, "Found ACPI at %p\n", ptr);
-        break;
-    }
-
-    if (ptr >= (char *)0x100000) {
-        kprintf(-1, "Not found ACPI.\n");
-        sysinfo->arch->acpi = NULL;
-        sysinfo->cpu_count = 1;
-        sysinfo->cpu_table = kalloc(sizeof(cpu_info_t));
-        sysinfo->cpu_table->arch = kalloc(sizeof(x86_cpu_t));
-        cpu_kstacks = kalloc(sizeof(size_t));
-        sysinfo->cpu_table->stack = (void *)0x4000;
-        cpu_kstacks[0] = 0x4000 + PAGE_SIZE - 16;
-        return;
-    }
-
-
-    // Search RSDP and RSDT
-    sysinfo->arch->acpi = ptr;
-    acpi_rsdp_t *rsdp = (void*)ptr;
-    size_t phoff = ALIGN_DW(rsdp->rsdt, PAGE_SIZE);
-    void *map = kmap(PAGE_SIZE, NULL, phoff, VMA_PHYS | VM_UNCACHABLE);
-    acpi_rsdt_t *rsdt = ADDR_OFF(map, (rsdp->rsdt & (PAGE_SIZE - 1)));
-    if (acpi_checksum(&rsdt->header) != 0) {
-        kprintf(-1, "Invalid ACPI RSDT checksum.\n");
-        return;
-    }
+    cpu_first();
+    acpi_rsdp_t *rsdp = acpi_search(0xE0000, 0x100000);
+    if (rsdp == NULL)
+        rsdp = acpi_search(0x80000, 0xA0000);
+    kprintf(-1, rsdp != NULL ? "Found ACPI at %p\n" : "Not found ACPI.\n", rsdp);
+    sysinfo->arch->acpi = rsdp;
+    acpi_rsdt_t *rsdt = rsdp != NULL ? (acpi_rsdt_t *)acpi_map(rsdp->rsdt) : NULL;
 
     // Browse table
-    int i, n = (rsdt->header.length - sizeof(acpi_head_t)) / sizeof(uint32_t);
-    for (i = 0; i < n; ++i) {
-        acpi_head_t *rstb = ADDR_OFF(map, (rsdt->tables[i] & (PAGE_SIZE - 1)));
-        if (acpi_checksum(rstb) != 0) {
-            kprintf(-1, "Invalid ACPI RSDT entry checksum.\n");
+    int n = rsdt != NULL ? (rsdt->header.length - sizeof(acpi_head_t)) / sizeof(uint32_t) : 0;
+    for (int i = 0; i < n; ++i) {
+        acpi_head_t *rstb = acpi_map(rsdt->tables[i]);
+        if (rstb == NULL)
             continue;
-        }
 
         switch (*((uint32_t *)rstb)) {
         case 0x50434146: // FACP
             acpi_fadt_setup(sysinfo, (acpi_fadt_t *)rstb);
             break;
         case 0x43495041: // APIC
-            acpi_madt_setup(sysinfo, (acpi_madt_t *)rstb);
+            if (sysinfo->cpu_table == NULL)
+                acpi_madt_setup(sysinfo, (acpi_madt_t *)rstb);
             break;
         case 0x54455048: // HPET
             acpi_hpet_setup(sysinfo, (acpi_hpet_t *)rstb);
@@ -457,6 +491,11 @@ void acpi_setup(sys_info_t *sysinfo)
         }
     }
 
+    // Without it there is only this processor, with the old interruptions controller
+    if (sysinfo->cpu_table == NULL) {
+        cpu_first();
+        cpu_create_table(sysinfo, 1);
+    }
 }
 
 volatile uint32_t *apic_ptr = NULL;
@@ -474,7 +513,7 @@ int irq_gsi(int isa_irq)
 
 void apic_setup(sys_info_t *sysinfo)
 {
-    if (sysinfo->arch->apic == 0)
+    if (sysinfo->arch->apic == 0 || ioapic_base == NULL)
         return;
 
     // Should always be 0xFEE00000
@@ -491,14 +530,14 @@ void apic_setup(sys_info_t *sysinfo)
 
     kprintf(-1, "Send INIT IPI to all APs\n");
     apic_ptr[APIC_ICR_LOW] = 0x0C4500;
-    x86_delay(100/*00*/); // 10-millisecond delay loop.
+    x86_delay(10000); // 10-millisecond delay loop.
 
     kprintf(-1, "Broadcast SIPI IPI to APs (x2)\n");
     uint32_t sipi_ipi = 0x000C4600 | ((size_t)ap_start >> 12);
 
     apic_ptr[APIC_ICR_LOW] = sipi_ipi;
-    x86_delay(2); // 200-microsecond delay loop.
+    x86_delay(200); // 200-microsecond delay loop.
 
     apic_ptr[APIC_ICR_LOW] = sipi_ipi;
-    x86_delay(500); // 50-millisecond delay loop.
+    x86_delay(10000); // 10-millisecond delay loop.
 }

@@ -56,14 +56,24 @@ struct mboot_module {
 /* Load every chunk of available memory from the multiboot table */
 void mboot_memory()
 {
+    const int64_t top = 4LL * _Gib_; // We can't use what comes after
     uint32_t *ram = mboot_table->mmap_addr;
-    for (; *ram == 0x14; ram += 6) {
+    uint32_t *end = ADDR_OFF(ram, mboot_table->flags & GRUB_MEMORY ? mboot_table->mmap_length : 0);
+    if (ram == end && mboot_table->flags & GRUB_MEM_BOUND && mboot_table->mem_upper > 3 * _Kib_)
+        page_range(4 * _Mib_, (mboot_table->mem_upper - 3 * _Kib_) * (int64_t)_Kib_);
+
+    // The first field is the size of the others
+    for (; ram < end; ram = ADDR_OFF(ram, ram[0] + sizeof(uint32_t))) {
+        if (ram[0] < 5 * sizeof(uint32_t))
+            break;
         int64_t base = (int64_t)ram[1] | ((int64_t)ram[2] << 32);
         int64_t length = (int64_t)ram[3] | ((int64_t)ram[4] << 32);
         if (base < 4 * _Mib_) { // First 4 Mb are reserved for kernel code
             length -= 4 * _Mib_ - base;
             base = 4 * _Mib_;
         }
+        if (base + length > top)
+            length = top - base;
 
         if (length > 0 && ram[5] == 1)
             page_range(base, length);
@@ -79,6 +89,11 @@ void mboot_modules()
             char tmp [12];
             size_t len = (size_t)(((char *)mods->end) - ((char *)mods->start));
             kprintf(-1, "Module preloaded [%s] '%s'\n", sztoa(len), mods->string);
+            if (mods->end > (void *)(3 * _Mib_)) {
+                // The heap starts there, see mmu_setup()
+                kprintf(KL_ERR, "The module '%s' is too large\n", mods->string);
+                continue;
+            }
             inode_t *ino = tar_mount(mods->start, len, mods->string);
             snprintf(tmp, 12, "boot%d", i);
             int ret = vfs_early_mount(ino, tmp);

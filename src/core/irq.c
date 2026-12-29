@@ -86,12 +86,12 @@ void irq_wait()
 }
 
 
+/* Check the current task can wait: not with a spin-lock, nor from an interruption */
 void might_sleep(void)
 {
     cpu_info_t * pc = kcpu();
-    if (pc != NULL && sysinfo.is_ready && pc->irq_semaphore == 0)
-        return;
-    assert("won't sleep");
+    if (pc != NULL && sysinfo.is_ready)
+        assert(pc->irq_semaphore == 0);
 }
 
 

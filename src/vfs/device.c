@@ -32,6 +32,7 @@ inode_t *devfs_setup();
 
 void devfs_sweep();
 int devfs_register(inode_t *ino, const char *name);
+void devfs_unregister(const char *name);
 
 fs_anchor_t *vfs_init()
 {
@@ -71,8 +72,10 @@ fs_anchor_t *vfs_clone_vfs(fs_anchor_t *fsanchor)
     fs_anchor_t *cpy = kalloc(sizeof(fs_anchor_t));
     cpy->rcu = 1;
     atomic_inc(&__vfs_share->rcu);
+    splock_lock(&fsanchor->lock);
     cpy->root = vfs_open_fnode(fsanchor->root);
     cpy->pwd = vfs_open_fnode(fsanchor->pwd);
+    splock_unlock(&fsanchor->lock);
     cpy->umask = fsanchor->umask;
     return cpy;
 }
@@ -98,11 +101,12 @@ int vfs_sweep(fs_anchor_t *fsanchor)
     kprintf(-1, "Destroy all VFS data\n");
 
     // Unmount all
-    fnode_t *node = ll_first(&__vfs_share->mnt_list, fnode_t, nlru);
-    while (node) {
+    for (;;) {
+        fnode_t *node = ll_last(&__vfs_share->mnt_list, fnode_t, nlru);
+        if (node == NULL)
+            break;
         kprintf(KL_FSA, "Force unmount of '%s/%s'\n", vfs_inokey(node->parent->ino, tmp), node->name);
-        vfs_umount_at(node, NULL, 0);
-        node = ll_first(&__vfs_share->mnt_list, fnode_t, nlru);
+        vfs_umount_at(node, NULL, VFS_FORCE);
     }
 
     // TODO -- Remove all devices
@@ -134,6 +138,7 @@ EXPORT_SYMBOL(vfs_mkdev, 0);
 
 void vfs_rmdev(const char *name)
 {
+    devfs_unregister(name);
 }
 EXPORT_SYMBOL(vfs_rmdev, 0);
 
@@ -169,14 +174,16 @@ int vfs_format(const char *name, inode_t *dev, const char *options)
     splock_lock(&__vfs_share->lock);
     fsreg_t *fs = hmp_get(&__vfs_share->fs_hmap, name, strlen(name));
     splock_unlock(&__vfs_share->lock);
-    if (fs == NULL)
-        return -2;
+    if (fs == NULL || fs->format == NULL) {
+        errno = ENOSYS;
+        return -1;
+    }
     return fs->format(dev, options);
 }
+EXPORT_SYMBOL(vfs_format, 0);
 
 
 
-int vfs_fnode_bellow(fnode_t *root, fnode_t *dir);
 
 int vfs_chdir(fs_anchor_t *fsanchor, const char *path, user_t *user, bool root)
 {
@@ -184,102 +191,113 @@ int vfs_chdir(fs_anchor_t *fsanchor, const char *path, user_t *user, bool root)
     if (node == NULL)
         return -1;
     inode_t *ino = vfs_inodeof(node);
-    if (ino == NULL) {
-        errno = ENOENT;
-        return -1;
-    }
-    if (ino->type != FL_DIR) {
-        vfs_close_fnode(node);
-        vfs_close_inode(ino);
-        errno = ENOTDIR;
-        return -1;
-    }
+    int err = 0;
+    if (ino == NULL)
+        err = ENOENT;
+    else if (ino->type != FL_DIR)
+        err = ENOTDIR;
+    else if (vfs_access(ino, user, VM_EX) != 0)
+        err = EACCES;
     vfs_close_inode(ino);
-    fnode_t *prev;
-    if (root) {
-        prev = fsanchor->root;
-        fsanchor->root = node;
-    } else {
-        prev = fsanchor->pwd;
-        fsanchor->pwd = node;
+    if (err != 0) {
+        vfs_close_fnode(node);
+        errno = err;
+        return -1;
     }
-    vfs_close_fnode(prev);
 
-    // Check pwd is below root
-    if (vfs_fnode_bellow(fsanchor->root, fsanchor->pwd) != 0) {
-        vfs_close_fnode(fsanchor->pwd);
-        fsanchor->pwd = vfs_open_fnode(fsanchor->root);
-        if (!root)
-            return -1;
+    fnode_t *pwd = NULL;
+    splock_lock(&fsanchor->lock);
+    if (root) {
+        fnode_t *prev = fsanchor->root;
+        fsanchor->root = node;
+        node = prev;
+        // The working directory must stay below the root
+        if (vfs_fnode_bellow(fsanchor->root, fsanchor->pwd) != 0) {
+            pwd = fsanchor->pwd;
+            fsanchor->pwd = vfs_open_fnode(fsanchor->root);
+        }
+    } else {
+        fnode_t *prev = fsanchor->pwd;
+        fsanchor->pwd = node;
+        node = prev;
     }
+    splock_unlock(&fsanchor->lock);
+    vfs_close_fnode(node);
+    if (pwd != NULL)
+        vfs_close_fnode(pwd);
+    errno = 0;
     return 0;
 }
 
+/* Copy the target of a symbolic link, return its length */
 int vfs_readlink(fs_anchor_t *fsanchor, const char *name, user_t *user, char *buf, int len)
 {
-    fnode_t *node = vfs_search(fsanchor, name, user, true, true);
-    if (node == NULL)
+    inode_t *ino = vfs_search_ino(fsanchor, name, user, false);
+    if (ino == NULL)
         return -1;
 
-    inode_t *ino = vfs_inodeof(node);
-    if (ino == NULL) {
-        errno = ENOENT;
-        return -1;
-    } else if (ino->mode != FL_LNK) {
-        vfs_close_inode(ino);
-        errno = ENOLINK;
-        return -1;
+    int ret = -1;
+    int err = EINVAL;
+    if (ino->type == FL_LNK) {
+        ret = vfs_readsymlink(ino, buf, len);
+        err = errno;
     }
-
-    int ret = vfs_readsymlink(ino, buf, len);
     vfs_close_inode(ino);
+    errno = err;
     return ret;
 }
 
+/* Write the path of a file, from the root or from the working directory. What is
+ * out of the root starts by `:/`. */
 int vfs_readpath(fs_anchor_t *fsanchor, const char *name, user_t *user, char *buf, int len, bool relative)
 {
     fnode_t *node = vfs_search(fsanchor, name, user, true, true);
     if (node == NULL)
         return -1;
 
-    if (node == fsanchor->root) {
-        vfs_close_fnode(node);
-        strncpy(buf, "/", len);
-        return 0;
-    } else if (relative && node == fsanchor->pwd) {
-        vfs_close_fnode(node);
-        strncpy(buf, ".", len);
-        return 0;
-    } else if (node->parent == NULL) {
-        vfs_close_fnode(node);
-        strncpy(buf, ":/", len);
-        return 0;
+    int max = MIN(len, PAGE_SIZE);
+    char *path = kalloc(PAGE_SIZE);
+    int pos = max - 1; // Written from the end
+    const char *start = "";
+    bool fits = max > 0;
+    splock_lock(&__vfs_share->fnode_lock); // Files might be renamed
+    for (fnode_t *it = node; fits; it = it->parent) {
+        if (it == fsanchor->root)
+            break;
+        if (relative && it == fsanchor->pwd) {
+            start = ".";
+            break;
+        }
+        if (it->parent == NULL) {
+            start = ":";
+            break;
+        }
+        int lg = strlen(it->name);
+        fits = pos > lg;
+        if (fits) {
+            pos -= lg + 1;
+            path[pos] = '/';
+            memcpy(&path[pos + 1], it->name, lg);
+        }
     }
+    splock_unlock(&__vfs_share->fnode_lock);
+    vfs_close_fnode(node);
 
-    char *cpy = kalloc(len);
-    strncpy(cpy, node->name, len);
-    for (;;) {
-        node = node->parent;
-        int ret = 0;
-        if (node == fsanchor->root)
-            ret = snprintf(buf, len, "/%s", cpy);
-        else if (relative && node == fsanchor->pwd)
-            ret = snprintf(buf, len, "./%s", cpy);
-        else if (node->parent == NULL)
-            ret = snprintf(buf, len, ":/%s", cpy);
-        if (ret != 0) {
-            kfree(cpy);
-            return ret > 0 ? 0 : -1;
-        }
-        if (snprintf(buf, len, "%s/%s", node->name, cpy) < 0) {
-            kfree(cpy);
-            return -1;
-        }
-        strncpy(cpy, buf, len);
+    if (fits && pos == max - 1 && *start != '.') {
+        fits = pos-- > 0; // The root itself
+        if (fits)
+            path[pos] = '/';
     }
+    int ret = fits && pos >= (int)strlen(start) ? 0 : -1;
+    if (ret == 0) {
+        size_t lg = strlen(start);
+        memcpy(&path[pos - lg], start, lg);
+        memcpy(buf, &path[pos - lg], max - pos + lg);
+    }
+    kfree(path);
+    errno = ret == 0 ? 0 : ERANGE;
+    return ret;
 }
-
-
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 

@@ -39,6 +39,7 @@
 #define PCI_OFF_BAR0 0x10 // 32bits
 #define PCI_OFF_BAR1 0x14 // 32bits
 #define PCI_OFF_BAR2 0x18 // 32bits
+#define PCI_OFF_SECONDARY_BUS 0x19 // 8bits, only for the bridges
 #define PCI_OFF_BAR3 0x1C // 32bits
 #define PCI_OFF_BAR4 0x20 // 32bits
 #define PCI_OFF_BAR5 0x24 // 32bits
@@ -61,48 +62,42 @@ static uint32_t __pci_address(uint8_t bus, uint8_t slot, uint8_t func, uint8_t o
     return address;
 }
 
+/* The address and the data are two ports, nobody can use them between both */
+static splock_t pci_cfg_lock = INIT_SPLOCK;
+
+/* Read 32 bits from the PCI configuration */
+uint32_t pci_config_read32(uint8_t bus, uint8_t slot, uint8_t func,
+                           uint8_t offset)
+{
+    splock_lock(&pci_cfg_lock);
+    outl(PCI_IO_CFG_ADDRESS, __pci_address(bus, slot, func, offset));
+    uint32_t value = inl(PCI_IO_CFG_DATA);
+    splock_unlock(&pci_cfg_lock);
+    return value;
+}
+
 /* Read 8 bits from the PCI configuration */
 uint8_t pci_config_read8(uint8_t bus, uint8_t slot, uint8_t func,
                          uint8_t offset)
 {
-    uint32_t address = __pci_address(bus, slot, func, offset);
-    outl(PCI_IO_CFG_ADDRESS, address);
-
-    /* Read the data */
-    return (inl(PCI_IO_CFG_DATA) >> ((offset & 2) << 3)) & 0xff;
+    return (pci_config_read32(bus, slot, func, offset) >> ((offset & 3) * 8)) & 0xff;
 }
 
 /* Read 16 bits from the PCI configuration */
 uint16_t pci_config_read16(uint8_t bus, uint8_t slot, uint8_t func,
                            uint8_t offset)
 {
-    uint32_t address = __pci_address(bus, slot, func, offset);
-    outl(PCI_IO_CFG_ADDRESS, address);
-
-    /* Read the data */
-    return (inl(PCI_IO_CFG_DATA) >> ((offset & 2) << 3)) & 0xffff;
-}
-
-/* Read 32 bits from the PCI configuration */
-uint32_t pci_config_read32(uint8_t bus, uint8_t slot, uint8_t func,
-                           uint8_t offset)
-{
-    uint32_t address = __pci_address(bus, slot, func, offset);
-    outl(PCI_IO_CFG_ADDRESS, address);
-
-    /* Read the data */
-    return inl(PCI_IO_CFG_DATA);
+    return (pci_config_read32(bus, slot, func, offset) >> ((offset & 2) * 8)) & 0xffff;
 }
 
 /* Write 32 bits from the PCI configuration */
 void pci_config_write32(uint8_t bus, uint8_t slot, uint8_t func,
                         uint8_t offset, uint32_t value)
 {
-    uint32_t address = __pci_address(bus, slot, func, offset);
-    outl(PCI_IO_CFG_ADDRESS, address);
-
-    /* Write data */
+    splock_lock(&pci_cfg_lock);
+    outl(PCI_IO_CFG_ADDRESS, __pci_address(bus, slot, func, offset));
     outl(PCI_IO_CFG_DATA, value);
+    splock_unlock(&pci_cfg_lock);
 }
 
 
@@ -188,91 +183,117 @@ static const char *pci_class_name(uint32_t class_id)
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
-struct PCI_device device_stack[128];
+#define PCI_DEVICES_MAX 128
+#define PCI_BUS_MAX 256
+
+struct PCI_device device_stack[PCI_DEVICES_MAX];
 splock_t pci_lock;
 int dev_sp = 0;
 
-static void pci_check_bus(uint8_t bus);
+/* Buses to look at, each one only once: a wrong bridge can't make a loop */
+static uint8_t pci_buses[PCI_BUS_MAX / 8];
 
+/* Read what a device needs: its IO ports or the size of its memory */
+static void pci_read_bars(struct PCI_device *dev, int count)
+{
+    uint8_t bus = dev->bus, slot = dev->slot, func = dev->func;
+    // The device must not answer at the temporary addresses. On the same register
+    // as the command, writing zeros on the status doesn't change it.
+    uint32_t command = pci_config_read32(bus, slot, func, PCI_OFF_COMMAND) & 0xffff;
+    pci_config_write32(bus, slot, func, PCI_OFF_COMMAND, command & ~3);
+
+    for (int i = 0; i < count; ++i) {
+        int add = PCI_OFF_BAR0 + i * 4;
+        uint32_t bar = pci_config_read32(bus, slot, func, add);
+        pci_config_write32(bus, slot, func, add, 0xFFFFFFFF);
+        uint32_t mask = pci_config_read32(bus, slot, func, add);
+        pci_config_write32(bus, slot, func, add, bar);
+
+        dev->bar[i].base = bar;
+        dev->bar[i].size = 0;
+        if (mask == 0)
+            continue;
+        if (bar & 1) {
+            dev->bar[i].size = (~(mask & ~3) + 1) & 0xffff;
+            kprintf(KL_MSG, "    IO region #%d: %x..%x\n", i, bar & ~3, (bar & ~3) + dev->bar[i].size);
+            continue;
+        }
+
+        dev->bar[i].size = ~(mask & ~15) + 1;
+        kprintf(KL_MSG, "    MMIO %sregion #%d: %08x..%08x\n", bar & 8 ? "PREFETCH " : "", i,
+                bar & ~15, (bar & ~15) + dev->bar[i].size);
+        if ((bar & 6) == 4 && i + 1 < count) {
+            // The next one is only the high part of the address
+            uint32_t high = pci_config_read32(bus, slot, func, add + 4);
+            ++i;
+            dev->bar[i].base = high;
+            dev->bar[i].size = 0;
+            if (high != 0) {
+                kprintf(KL_ERR, "PCI: memory after 4 Gb is not supported\n");
+                dev->bar[i - 1].size = 0;
+            }
+        }
+    }
+    pci_config_write32(bus, slot, func, PCI_OFF_COMMAND, command);
+}
 
 static void pci_device(uint8_t bus, uint8_t slot, uint8_t func, uint16_t vendor_id)
 {
+    uint8_t head = pci_config_read8(bus, slot, func, PCI_OFF_HEADER_TYPE) & 0x7f;
+    if (head == 1) {
+        uint8_t next = pci_config_read8(bus, slot, func, PCI_OFF_SECONDARY_BUS);
+        pci_buses[next / 8] |= 1 << (next % 8);
+    }
+
+    if (dev_sp >= PCI_DEVICES_MAX) {
+        kprintf(KL_ERR, "PCI: too many devices, PCI.%02x.%02x.%x is ignored\n", bus, slot, func);
+        return;
+    }
+
     /* We found a new PCI device */
-    device_stack[dev_sp].bus = bus;
-    device_stack[dev_sp].slot = slot;
-    device_stack[dev_sp].func = func;
-    device_stack[dev_sp].irq = pci_config_read16(bus, slot, func, PCI_OFF_INTERRUPT_LINE) & 0xFF;
-    device_stack[dev_sp].busy = 0;
-    device_stack[dev_sp].vendor_id = vendor_id;
-    device_stack[dev_sp].class_id = pci_config_read32(bus, slot, func, PCI_OFF_CLASS) >> 8;
-    device_stack[dev_sp].device_id = pci_config_read16(bus, slot, func, PCI_OFF_DEVICE_ID);
-    mtx_init(&device_stack[dev_sp].mtx, mtx_plain);
+    struct PCI_device *dev = &device_stack[dev_sp++];
+    dev->bus = bus;
+    dev->slot = slot;
+    dev->func = func;
+    dev->irq = pci_config_read8(bus, slot, func, PCI_OFF_INTERRUPT_LINE);
+    if (dev->irq == 0xff)
+        dev->irq = 0; // Not connected
+    dev->busy = 0;
+    dev->vendor_id = vendor_id;
+    dev->class_id = pci_config_read32(bus, slot, func, PCI_OFF_CLASS) >> 8;
+    dev->device_id = pci_config_read16(bus, slot, func, PCI_OFF_DEVICE_ID);
+    mtx_init(&dev->mtx, mtx_plain);
 
     const char *vendor_name = pci_vendor_name(vendor_id);
-    const char *class_name = pci_class_name(device_stack[dev_sp].class_id);
+    const char *class_name = pci_class_name(dev->class_id);
 
     kprintf(KL_MSG, "PCI.%02x.%02x.%x ", bus, slot, func);
     if (vendor_name != NULL)
         kprintf(KL_MSG, " - %s", vendor_name);
     if (class_name != NULL)
         kprintf(KL_MSG, " - %s", class_name);
-    kprintf(KL_MSG, " (%04x.%05x.%04x) ", vendor_id,
-            device_stack[dev_sp].class_id, device_stack[dev_sp].device_id);
-
-    if (device_stack[dev_sp].irq != 0)
-        kprintf(KL_MSG, " IRQ%d", device_stack[dev_sp].irq);
+    kprintf(KL_MSG, " (%04x.%05x.%04x) ", vendor_id, dev->class_id, dev->device_id);
+    if (dev->irq != 0)
+        kprintf(KL_MSG, " IRQ%d", dev->irq);
     kprintf(KL_MSG, "\n");
 
-    int i;
-    for (i = 0; i < 4; ++i) {
-        int add = PCI_OFF_BAR0 + i * 4;
-        uint32_t bar = pci_config_read32(bus, slot, func, add);
-        pci_config_write32(bus, slot, func, add, 0xFFFFFFFF);
-        uint32_t bar_sz = (~pci_config_read32(bus, slot, func, add)) + 1;
-        pci_config_write32(bus, slot, func, add, bar);
-
-        device_stack[dev_sp].bar[i].base = bar;
-        device_stack[dev_sp].bar[i].size = bar_sz;
-
-        if ((bar & 3) != 0) {
-            kprintf(KL_MSG, "    IO region #%d: %x..%x \n", i, bar & 0xFFFFFFFC,
-                    (bar & 0xFFFFFFFC) + bar_sz + 1);
-        } else if (bar & 8) {
-            kprintf(KL_MSG, "    MMIO PREFETCH region #%d: %08x..%08x\n", i,
-                    bar & ~15,
-                    (bar & ~15) + bar_sz + 8);
-        } else if (bar_sz != 0) {
-            kprintf(KL_MSG, "    MMIO region #%d: %08x..%08x\n", i, bar & ~15,
-                    (bar & ~15) + bar_sz);
-        }
-    }
-
-    dev_sp++;
+    if (head == 0) // The addresses of the bridges are used by the devices behind
+        pci_read_bars(dev, PCI_BARS);
 }
 
 static void pci_check_slot(uint8_t bus, uint8_t slot)
 {
-    uint16_t vendor_id;
-    vendor_id = pci_config_read16(bus, slot, 0, PCI_OFF_VENDOR_ID);
+    uint16_t vendor_id = pci_config_read16(bus, slot, 0, PCI_OFF_VENDOR_ID);
     if (vendor_id == 0xffff)
         return;
 
+    uint8_t head = pci_config_read8(bus, slot, 0, PCI_OFF_HEADER_TYPE);
     pci_device(bus, slot, 0, vendor_id);
-    uint8_t head = pci_config_read16(bus, slot, 0, PCI_OFF_HEADER_TYPE) & 0xff;
-    if ((head & 0x80) != 0) {
-        for (uint8_t func = 1; func < 8; func++) {
-            vendor_id = pci_config_read16(bus, slot, func, PCI_OFF_VENDOR_ID);
-            if (vendor_id != 0xffff)
-                pci_device(bus, slot, func, vendor_id);
-        }
+    for (uint8_t func = 1; func < 8 && (head & 0x80) != 0; func++) {
+        vendor_id = pci_config_read16(bus, slot, func, PCI_OFF_VENDOR_ID);
+        if (vendor_id != 0xffff)
+            pci_device(bus, slot, func, vendor_id);
     }
-}
-
-static void pci_check_bus(uint8_t bus)
-{
-    uint8_t slot;
-    for (slot = 0; slot < 32; slot++)
-        pci_check_slot(bus, slot);
 }
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
@@ -280,18 +301,21 @@ static void pci_check_bus(uint8_t bus)
 void pci_setup()
 {
     splock_lock(&pci_lock);
-    // Check all buses to find devices
-    uint8_t head = pci_config_read16(0, 0, 0, PCI_OFF_HEADER_TYPE) & 0xff;
-    if ((head & 0x80) == 0) {
-        pci_check_bus(0);
-        splock_unlock(&pci_lock);
-        return;
+    pci_buses[0] = 1;
+    // Each function of a host bridge gives a bus
+    uint8_t head = pci_config_read8(0, 0, 0, PCI_OFF_HEADER_TYPE);
+    for (uint8_t func = 1; func < 8 && (head & 0x80) != 0; func++) {
+        if (pci_config_read16(0, 0, func, PCI_OFF_VENDOR_ID) != 0xffff
+            && pci_config_read32(0, 0, func, PCI_OFF_CLASS) >> 8 == 0x060000)
+            pci_buses[0] |= 1 << func;
     }
 
-    for (uint8_t func = 0; func < 8; func++) {
-        if (pci_config_read16(0, 0, func, PCI_OFF_VENDOR_ID) != 0xffff)
-            break;
-        pci_check_bus(func);
+    // The buses behind a bridge always have a higher number
+    for (int bus = 0; bus < PCI_BUS_MAX; ++bus) {
+        if ((pci_buses[bus / 8] & (1 << (bus % 8))) == 0)
+            continue;
+        for (uint8_t slot = 0; slot < 32; slot++)
+            pci_check_slot(bus, slot);
     }
     splock_unlock(&pci_lock);
 }

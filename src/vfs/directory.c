@@ -22,6 +22,8 @@
 #include <kernel/errno.h>
 
 struct diterator {
+    atomic_int refs;
+    mtx_t mutex; // Two threads might read the same directory
     int mode;
     void *ctx;
     char name[256];
@@ -79,6 +81,8 @@ diterator_t *vfs_opendir(fs_anchor_t *fsanchor, const char *name, user_t *user)
         goto err;
 
     diterator_t *it = kalloc(sizeof(diterator_t));
+    it->refs = 1;
+    mtx_init(&it->mutex, mtx_plain);
     it->ctx = ctx;
     it->mode = 0;
     it->dir = dir;
@@ -92,13 +96,8 @@ err:
     return NULL;
 }
 
-inode_t *vfs_readdir(diterator_t *it, char *buf, int len)
+static inode_t *vfs_readdir_next(diterator_t *it, char *buf, int len)
 {
-    if (it == NULL || it->ctx == NULL || it->dir == NULL) {
-        errno = EINVAL;
-        return NULL;
-    }
-
     inode_t *ino;
     if (it->mode == 0) {
         ino = vfs_readdir_std(it);
@@ -112,16 +111,40 @@ inode_t *vfs_readdir(diterator_t *it, char *buf, int len)
         it->mode++;
         splock_lock(&it->node->lock);
         fnode_t *node = ll_index(&it->node->mnt, it->mode - 1, fnode_t, nmt);
+        if (node != NULL)
+            vfs_open_fnode(node); // It might be unmounted
         splock_unlock(&it->node->lock);
         if (node == NULL)
             return NULL;
 
         ino = vfs_inodeof(node);
-        if (unlikely(ino == NULL))
+        if (unlikely(ino == NULL)) {
+            vfs_close_fnode(node);
             continue;
+        }
         strncpy(buf, node->name, len);
+        vfs_close_fnode(node);
         return ino;
     }
+}
+
+inode_t *vfs_readdir(diterator_t *it, char *buf, int len)
+{
+    if (it == NULL || it->ctx == NULL || it->dir == NULL) {
+        errno = EINVAL;
+        return NULL;
+    }
+    mtx_lock(&it->mutex);
+    inode_t *ino = vfs_readdir_next(it, buf, len);
+    mtx_unlock(&it->mutex);
+    return ino;
+}
+
+/* Take another reference, for the time of a call */
+diterator_t *vfs_sharedir(diterator_t *it)
+{
+    atomic_inc(&it->refs);
+    return it;
 }
 
 int vfs_closedir(diterator_t *it)
@@ -131,7 +154,10 @@ int vfs_closedir(diterator_t *it)
         return -1;
     }
 
+    if (atomic_xadd(&it->refs, -1) != 1)
+        return 0;
     it->dir->ops->closedir(it->dir, it->ctx);
+    mtx_destroy(&it->mutex);
     vfs_close_fnode(it->node);
     vfs_close_inode(it->dir);
     kfree(it);

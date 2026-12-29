@@ -19,8 +19,8 @@
  */
 /* Driver used by scripts/test-disk.sh, to check the real disk drivers.
  *
- * It writes on the disks `sda` (an ext2 volume) and `sdb` (raw data). Only load
- * it on a virtual machine, with images created for this test. */
+ * It writes on the disks `sda` (an ext2 volume), `sdb` (raw data) and `sdc`, which
+ * is formatted as FAT. Only load it on a virtual machine, with images created for this test. */
 #include <kernel/vfs.h>
 #include <kernel/mods.h>
 #include <kernel/tasks.h>
@@ -134,6 +134,17 @@ static void worker(void *arg)
     task_stop(0);
 }
 
+static void test_workers()
+{
+    __ended = 0;
+    __worker_failed = 0;
+    for (size_t i = 0; i < WORKERS; ++i)
+        task_start("Disk worker", worker, (void *)i);
+    while (__ended != WORKERS)
+        sleep_timer(50000);
+    check(__worker_failed == 0, "Write files from several tasks");
+}
+
 static void test_ext2()
 {
     char *buf = kalloc(CHUNK);
@@ -146,11 +157,7 @@ static void test_ext2()
     check(ino != NULL && vfs_read(ino, buf, 64, 0, 0) == 16 && memcmp(buf, "Hello from host", 15) == 0, "Read a file");
     vfs_close_inode(ino);
 
-    for (size_t i = 0; i < WORKERS; ++i)
-        task_start("Disk worker", worker, (void *)i);
-    while (__ended != WORKERS)
-        sleep_timer(50000);
-    check(__worker_failed == 0, "Write files from several tasks");
+    test_workers();
 
     ino = vfs_open(__fsa, "/mnt/disk/large", NULL, 0644, O_CREAT | O_RDWR);
     bool ok = ino != NULL && vfs_truncate(ino, 3 * _Mib_) == 0;
@@ -167,11 +174,52 @@ static void test_ext2()
     kfree(buf);
 }
 
+static void test_fat()
+{
+    static const char *name = "/mnt/disk/A long name.text";
+    inode_t *dev = vfs_open(__fsa, "/sdc", NULL, 0, O_RDWR);
+    check(dev != NULL && vfs_format("vfat", dev, "") == 0, "Format the FAT volume");
+    vfs_close_inode(dev);
+    int ret = vfs_mount(__fsa, "sdc", "vfat", "/mnt/disk", NULL, "");
+    check(ret == 0, "Mount the FAT volume");
+    if (ret != 0)
+        return;
+    test_workers();
+
+    uint32_t *buf = kalloc(CHUNK);
+    inode_t *ino = vfs_open(__fsa, name, NULL, 0644, O_CREAT | O_RDWR);
+    bool ok = ino != NULL;
+    for (unsigned i = 0; ok && i < 256; ++i) {
+        fill(buf, i + 5);
+        ok = vfs_write(ino, (char *)buf, CHUNK, i * CHUNK, 0) == CHUNK;
+    }
+    check(ok, "Write a large file");
+    vfs_close_inode(ino);
+
+    ok = vfs_rename(__fsa, "/mnt/disk/dir1", "/mnt/disk/dir0/moved", NULL) == 0;
+    ok = ok && vfs_umount(__fsa, "/mnt/disk", NULL, 0) == 0;
+    ok = ok && vfs_mount(__fsa, "sdc", "vfat", "/mnt/disk", NULL, "") == 0;
+    check(ok, "Rename, unmount and mount again");
+
+    ino = ok ? vfs_open(__fsa, name, NULL, 0, O_RDONLY) : NULL;
+    ok = ino != NULL && ino->length == 256 * CHUNK;
+    for (unsigned i = 0; ok && i < 256; ++i)
+        ok = vfs_read(ino, (char *)buf, CHUNK, i * CHUNK, 0) == CHUNK && verify(buf, i + 5);
+    vfs_close_inode(ino);
+    ino = vfs_open(__fsa, "/mnt/disk/dir0/moved/file4", NULL, 0, O_RDONLY);
+    ok = ok && ino != NULL && vfs_read(ino, (char *)buf, CHUNK, 3 * CHUNK, 0) == CHUNK && verify(buf, 1083);
+    vfs_close_inode(ino);
+    check(ok, "Read the files again");
+    check(vfs_umount(__fsa, "/mnt/disk", NULL, 0) == 0, "Unmount");
+    kfree(buf);
+}
+
 void disk_setup()
 {
     __fsa = task_fsa();
     test_raw();
     test_ext2();
+    test_fat();
     kprintf(-1, "[DONE] %s\n", __failed == 0 ? "success" : "failure");
 }
 

@@ -31,6 +31,12 @@ page_t page_new()
 {
 	return page_new_kmap_stub();
 }
+/* Always as if there was few memory: the cache is reduced all the time */
+page_t page_alloc()
+{
+	block_scavenge(4);
+	return page_new_kmap_stub();
+}
 void page_release_kmap_stub(page_t page);
 void page_release(page_t page)
 {
@@ -80,7 +86,7 @@ void initialize()
 	ctx.auto_scavenge = true;
 
 #ifdef _EMBEDED_FS
-	// fat_setup();
+	fat_setup();
 	isofs_setup();
 	ext2_setup();
 #endif
@@ -89,7 +95,7 @@ void initialize()
 int teardown()
 {
 #ifdef _EMBEDED_FS
-	// fat_teardown();
+	fat_teardown();
 	isofs_teardown();
 	ext2_teardown();
 #endif
@@ -119,7 +125,8 @@ cli_cmd_t __commands[] = {
 	{ "TIMES", "", { ARG_STR, ARG_STR, ARG_STR, 0, 0 }, (void *)do_times, 2 },
 	{ "CD", "", { ARG_STR, 0, 0, 0, 0 }, (void *)do_cd, 1 },
 	{ "CHROOT", "", { ARG_STR, 0, 0, 0, 0 }, (void *)do_chroot, 1 },
-	{ "PWD", "", { 0, 0, 0, 0, 0 }, (void *)do_pwd, 0 },
+	{ "PWD", "", { ARG_STR, 0, 0, 0, 0 }, (void *)do_pwd, 0 },
+	{ "READLINK", "", { ARG_STR, ARG_STR, 0, 0, 0 }, (void *)do_readlink, 2 },
 
 	{ "OPEN", "", { ARG_STR, ARG_STR, ARG_INT, ARG_STR, 0 }, (void *)do_open, 2 },
 	{ "CLOSE", "", { ARG_STR, 0, 0, 0, 0 }, (void *)do_close, 1 },

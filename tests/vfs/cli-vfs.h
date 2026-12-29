@@ -47,6 +47,7 @@ int do_times(vfs_ctx_t *ctx, size_t *param);
 int do_cd(vfs_ctx_t *ctx, size_t *param);
 int do_chroot(vfs_ctx_t *ctx, size_t *param);
 int do_pwd(vfs_ctx_t *ctx, size_t *param);
+int do_readlink(vfs_ctx_t *ctx, size_t *param);
 int do_open(vfs_ctx_t *ctx, size_t *param);
 int do_close(vfs_ctx_t *ctx, size_t *param);
 int do_read(vfs_ctx_t *ctx, size_t *param);

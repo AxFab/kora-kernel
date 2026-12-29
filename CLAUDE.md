@@ -41,7 +41,7 @@ kora-kernel/
 │   ├── fs/
 │   │   ├── ext2/      # ext2 read/write (checked with e2fsck)
 │   │   ├── isofs/     # ISO 9660 read-only
-│   │   └── vfat/      # FAT12/16/32 (partial write support)
+│   │   └── vfat/      # FAT12/16/32, long names, format
 │   ├── misc/vbox/     # VirtualBox guest additions
 │   ├── net/ip4/       # IPv4 stack: ARP, DHCP, ICMP, UDP, DNS (working); TCP (stub)
 │   └── pc/
@@ -129,7 +129,7 @@ scripts/test-libc.sh   # Check signals and processes of kora-libc (C89), the sam
 scripts/test-libm.sh   # Check openlibm and the FPU on the kernel, the same way
 scripts/test-user.sh   # Run programs on the kernel, under QEMU (needs Docker), `-c 4` for 4 processors
 scripts/run-app.sh calc  # Run a graphical program of kora-utils alone, under QEMU (needs Docker and xorriso)
-scripts/test-disk.sh   # Check ata and ext2 on the kernel, under QEMU (needs Docker and e2fsprogs)
+scripts/test-disk.sh   # Check ata, ext2 and vfat on the kernel, under QEMU (needs Docker and e2fsprogs)
 scripts/test-net.sh    # Check the network and e1000 on the kernel, under QEMU (needs Docker)
 make coverage          # Run tests and generate lcov coverage report
 
@@ -558,13 +558,26 @@ to be used as the streams of a program: there is no `/dev/pts`, nor `/dev/tty`.
 - Without `bin/init`, the kernel starts `terminal` from the CD-ROM, or else
   `krish`. The CD-ROM is the root: `PATH=/bin:/usr/bin:/`.
 
-`scripts/test-disk.sh` checks the ata and ext2 drivers on the kernel, with the
+`scripts/test-disk.sh` checks the ata, ext2 and vfat drivers on the kernel, with the
 module of `tests/disk/` and disk images created for the test.
 
 The images written by `fs_ext2` and `fs_ext2img` are checked with `e2fsck`;
 `fs_ext2img` is skipped without e2fsprogs (`brew install e2fsprogs` on macOS).
+The FAT volumes are checked with `fsck.fat` when it is there, and `fs_fatimg` is
+skipped without `mkfs.fat` and `mcopy` (`brew install dosfstools mtools`).
 `cli-vfs` drops the unused inodes between the commands, `CACHE ON` keeps them
 as the kernel does.
+
+About `drivers/fs/vfat`:
+
+- `table.c` is the only place which reads or writes the allocation tables, and it
+  updates all the copies.
+- A volume is marked dirty by the first change and clean when it is unmounted.
+- Names are compared with their exact case, but `EEXIST` is given when two names
+  only differ by their case: another system couldn't read such a directory.
+- There are no holes: a file which grows is filled with zeros. A file is limited
+  to 4 Gb - 1 (`EFBIG`). No links (`EPERM`), and `mode` only has a read-only bit.
+- The clusters of a removed file are released once nobody has it open.
 
 Coverage: `scripts/coverage.sh` uses `lcov` / `genhtml`.
 

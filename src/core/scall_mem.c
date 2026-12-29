@@ -80,6 +80,15 @@ void *sys_mmap(void *addr, size_t length, unsigned flags, int fd, size_t off)
         return (void *) -1;
     }
 
+    // The memory is given on its first use, but don't promise more than there is
+    bool anonymous = flags & (MAP_HEAP | MAP_STACK | MAP_ANONYMOUS);
+    if (page_require(anonymous && flags & MAP_POPULATE ? length / PAGE_SIZE : 1) != 0)
+        return (void *) -1;
+    if (anonymous && length / PAGE_SIZE > __mmu.pages_amount) {
+        errno = ENOMEM;
+        return (void *) -1;
+    }
+
     if (flags & MAP_HEAP)
         vma |= VMA_HEAP;
     else if (flags & MAP_STACK)
@@ -87,18 +96,18 @@ void *sys_mmap(void *addr, size_t length, unsigned flags, int fd, size_t off)
     else if (flags & MAP_ANONYMOUS)
         vma |= VMA_ANON;
     else {
-        // Lock fset
-        file_t *file = resx_get(__current->fset, RESX_FILE, fd);
-        if (file == NULL) {
-            errno = EBADF;
+        file_t *file = file_use(__current->fset, fd);
+        if (file == NULL)
             return (void *) -1;
-        }
         int type = mmap_file(file, vma, flags);
+        if (type >= 0)
+            ino = vfs_open_inode(file->ino);
+        int err = errno;
+        file_release(file);
+        errno = err;
         if (type < 0)
             return (void *) -1;
         vma |= type;
-        ino = vfs_open_inode(file->ino);
-        // UnLock fset
     }
 
     if (ino == NULL)

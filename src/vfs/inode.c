@@ -111,105 +111,82 @@ EXPORT_SYMBOL(vfs_close_inode, 0);
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
 
-int vfs_chmod(fs_anchor_t *fsanchor, const char *name, user_t *user, int mode)
+/* Find a file to change its properties. Those of a mounted file system, or of the
+ * root, don't belong to the directory which contains them. */
+static inode_t *vfs_open_change(fs_anchor_t *fsanchor, const char *name, user_t *user, inode_t **pdir)
 {
-    int ret = -1;
     fnode_t *node = vfs_search(fsanchor, name, user, true, true);
     if (node == NULL)
-        goto err1;
-    inode_t *dir = vfs_inodeof(node->parent);
-    if (dir->ops->chmod == NULL) {
-        errno = EPERM;
-        goto err2;
-    } else if (vfs_access(dir, user, VM_WR) != 0) {
-        errno = EACCES;
-        goto err2;
-    }
-
+        return NULL;
     inode_t *ino = vfs_inodeof(node);
-    if (ino == NULL) {
-        errno = ENOENT;
-        goto err2;
+    inode_t *dir = ino == NULL ? NULL : node->parent == NULL ? vfs_open_inode(ino) : vfs_inodeof(node->parent);
+    vfs_close_fnode(node);
+    if (dir != NULL && dir->dev != ino->dev) {
+        vfs_close_inode(dir);
+        dir = vfs_open_inode(ino);
     }
 
+    int err = 0;
+    if (dir == NULL)
+        err = ENOENT;
+    else if (ino->dev->flags & FD_RDONLY)
+        err = EROFS;
+    else if (vfs_access(dir, user, VM_WR) != 0)
+        err = EACCES;
+    if (err != 0) {
+        vfs_close_inode(dir);
+        vfs_close_inode(ino);
+        errno = err;
+        return NULL;
+    }
+    *pdir = dir;
     might_sleep();
-    ret = dir->ops->chmod(ino, mode);
-    might_sleep();
-    vfs_close_inode(ino);
-err2:
+    return ino;
+}
+
+static int vfs_close_change(inode_t *ino, inode_t *dir, int ret)
+{
+    int err = errno;
     vfs_close_inode(dir);
-    vfs_close_fnode(node);
-err1:
+    vfs_close_inode(ino);
+    errno = ret == 0 ? 0 : err;
     assert(ret == 0 || errno != 0);
     return ret;
+}
+
+int vfs_chmod(fs_anchor_t *fsanchor, const char *name, user_t *user, int mode)
+{
+    inode_t *dir;
+    inode_t *ino = vfs_open_change(fsanchor, name, user, &dir);
+    if (ino == NULL)
+        return -1;
+    errno = EPERM;
+    int ret = dir->ops->chmod != NULL ? dir->ops->chmod(ino, mode) : -1;
+    return vfs_close_change(ino, dir, ret);
 }
 EXPORT_SYMBOL(vfs_chmod, 0);
 
 int vfs_chown(fs_anchor_t *fsanchor, const char *name, user_t *user, user_t *nacl)
 {
-    int ret = -1;
-    fnode_t *node = vfs_search(fsanchor, name, user, true, true);
-    if (node == NULL)
-        goto err1;
-    inode_t *dir = vfs_inodeof(node->parent);
-    if (dir->ops->chmod == NULL) {
-        errno = EPERM;
-        goto err2;
-    } else if (vfs_access(dir, user, VM_WR) != 0) {
-        errno = EACCES;
-        goto err2;
-    }
-
-    inode_t *ino = vfs_inodeof(node);
-    if (ino == NULL) {
-        errno = ENOENT;
-        goto err2;
-    }
-
-    might_sleep();
-    ret = dir->ops->chown(ino, nacl);
-    might_sleep();
-    vfs_close_inode(ino);
-err2:
-    vfs_close_inode(dir);
-    vfs_close_fnode(node);
-err1:
-    assert(ret == 0 || errno != 0);
-    return ret;
+    inode_t *dir;
+    inode_t *ino = vfs_open_change(fsanchor, name, user, &dir);
+    if (ino == NULL)
+        return -1;
+    errno = EPERM;
+    int ret = dir->ops->chown != NULL ? dir->ops->chown(ino, nacl) : -1;
+    return vfs_close_change(ino, dir, ret);
 }
 EXPORT_SYMBOL(vfs_chown, 0);
 
 int vfs_utimes(fs_anchor_t *fsanchor, const char *name, user_t *user, xtime_t time, int flags)
 {
-    int ret = -1;
-    fnode_t *node = vfs_search(fsanchor, name, user, true, true);
-    if (node == NULL)
-        goto err1;
-    inode_t *dir = vfs_inodeof(node->parent);
-    if (dir->ops->chmod == NULL) {
-        errno = EPERM;
-        goto err2;
-    } else if (vfs_access(dir, user, VM_WR) != 0) {
-        errno = EACCES;
-        goto err2;
-    }
-
-    inode_t *ino = vfs_inodeof(node);
-    if (ino == NULL) {
-        errno = ENOENT;
-        goto err2;
-    }
-
-    might_sleep();
-    ret = dir->ops->utimes(ino, time, flags);
-    might_sleep();
-    vfs_close_inode(ino);
-err2:
-    vfs_close_inode(dir);
-    vfs_close_fnode(node);
-err1:
-    assert(ret == 0 || errno != 0);
-    return ret;
+    inode_t *dir;
+    inode_t *ino = vfs_open_change(fsanchor, name, user, &dir);
+    if (ino == NULL)
+        return -1;
+    errno = EPERM;
+    int ret = dir->ops->utimes != NULL ? dir->ops->utimes(ino, time, flags) : -1;
+    return vfs_close_change(ino, dir, ret);
 }
 EXPORT_SYMBOL(vfs_utimes, 0);
 

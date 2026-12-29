@@ -24,30 +24,6 @@ the stopped children. `SA_SIGINFO` and `alarm` are missing too.
 
 ---
 
-### TASKS-2 — `task_stop()` / zombie reaping is incomplete
-
-`scheduler_switch(TS_ZOMBIE)` enqueues the task in `sch_zombie` but
-nothing ever dequeues and frees those tasks.  Memory and resources leak
-on every process exit.
-
-Files: `src/tasks/scheduler.c`, `src/tasks/threads.c`.
-
----
-
-### ~~MEM-1 — `valloc()` has a logic bug~~
-
-In `src/stdc/heap.c`, the function `valloc()` contains:
-```c
-assert(map != NULL && map == (void *) - 1);
-```
-This assertion is always false: it asserts the mapping both succeeds
-(`!= NULL`) and fails (`== (void*)-1`).  The `valloc` path is therefore
-dead.  Should be `!= (void*)-1`.
-
-File: `src/stdc/heap.c`.
-
----
-
 ### MEM-2 — Page bitmap zones are allocated with `kalloc` before the heap exists
 
 `page_range()` in `src/mem/pages.c` calls `kalloc()` to allocate
@@ -58,17 +34,6 @@ the MMU to be configured.  This chicken-and-egg issue needs an explicit
 static zone for early allocations.
 
 File: `src/mem/pages.c`, `arch/i386/boot/mmu.c`.
-
----
-
-### VFS-1 — `fnode_t` scavenging policy is undefined
-
-Comment in `src/vfs/fnode.c`: *"RCU+LRU mechanisms, but note that
-scavenge policy haven't been properly defined yet."*  `vfs_scavenge()`
-exists but the LRU list is never pruned automatically.  Under memory
-pressure the fnode cache will grow without bound.
-
-Files: `src/vfs/fnode.c`, `src/vfs/device.c`.
 
 ---
 
@@ -174,45 +139,6 @@ File: `src/mem/vmsp.c`, `src/mem/vma_anon.c`.
 
 ## VFS / Filesystem
 
-### VFS-3 — ext2 large file support is broken (>12 direct blocks)
-
-The README / TESTING.md notes: *"I have some known issue on file larger
-than 12 blocks (ext2 specific)."*  Indirect block handling in
-`drivers/fs/ext2/blocks.c` needs verification and testing.
-
-File: `drivers/fs/ext2/blocks.c`.
-
----
-
-### VFS-4 — VFAT long filename (LFN) support is missing
-
-Multiple TODOs in `drivers/fs/vfat/diterator.c` note that long name
-matching is not implemented — only 8.3 short names are compared.
-Writing LFN entries is also stubbed out.
-
-File: `drivers/fs/vfat/diterator.c`.
-
----
-
-### VFS-5 — VFAT directory cluster extension is not implemented
-
-`// TODO - alloc cluster` / `// TODO - Got next cluster...` in
-`drivers/fs/vfat/diterator.c`.  Creating more files than fit in an
-existing directory cluster will fail silently.
-
-File: `drivers/fs/vfat/diterator.c`.
-
----
-
-### VFS-6 — VFAT format calculation is incomplete
-
-`drivers/fs/vfat/format.c` has several TODOs including FAT32 sector
-count and the case where two computed values collide.
-
-File: `drivers/fs/vfat/format.c`.
-
----
-
 ### VFS-7 — ext2 rollback on error is missing
 
 `drivers/fs/ext2/ext2.c` has multiple `// TODO -- Rollback` comments
@@ -223,16 +149,12 @@ File: `drivers/fs/ext2/ext2.c`.
 
 ---
 
-### VFS-8 — Block cache race condition on page allocation
+### VFS-11 — No system call to change a directory
 
-`src/vfs/block.c` line ~71:
-```c
-// TODO -- Race condition, is page_mutex released !?
-```
-The page fetch path may race when two threads fault on the same file
-page simultaneously.
+There is no `mkdir`, `rmdir`, `unlink`, `link`, `symlink`, `rename`, `chmod`,
+`truncate` or `umount` for the programs, though the VFS has most of them.
 
-File: `src/vfs/block.c`.
+Files: `src/core/scall_fs.c`, `src/core/syscalls.c`.
 
 ---
 
@@ -244,16 +166,6 @@ is called directly rather than going through a pluggable partition layer.
 This prevents stacking (software RAID, encryption modules).
 
 File: `src/vfs/parts.c`, `src/vfs/device.c`.
-
----
-
-### VFS-10 — `sys_opendir` syscall slot is not wired
-
-`SYS_OPENDIR` appears in the enum in `include/kernel/syscalls.h` but
-has no entry in `__syscalls_info[]` in `src/core/syscalls.c`.  Userspace
-cannot open directories via the system call interface.
-
-File: `src/core/syscalls.c`.
 
 ---
 
@@ -298,15 +210,6 @@ File: `src/tasks/threads.c`.
 
 ---
 
-### TASKS-6 — No `waitpid` / child status collection syscall
-
-`sys_wait` is referenced in comments but absent from the syscall table.
-A parent that `spawn()`s a child has no way to collect its exit status.
-
-File: `include/kernel/syscalls.h`, `src/core/scall_task.c`.
-
----
-
 ## Security / Multi-user
 
 ### SEC-1 — No permission checks anywhere
@@ -320,13 +223,15 @@ Files: `src/core/scall_*.c`, `src/vfs/fnode.c`.
 
 ---
 
-### SEC-2 — `vmsp_check` / `mspace_check` is not used consistently
+### SEC-2 — Memory of an application changed during a system call
 
-`vmsp_check_str()` is called before some string arguments in syscalls
-but not all pointer arguments are validated.  A malicious userspace
-pointer could dereference kernel memory.
+`vmsp_check()` runs at the start of a system call, then the kernel uses the
+pointer directly. Another thread of the process can unmap this memory in the
+meantime: the kernel faults, the task is stopped where it was, and its resources
+are lost with the locks it had. Every access should go through a pair of
+functions (as `copy_from_user`) which give `EFAULT` when the page is missing.
 
-Files: `src/core/scall_fs.c`, `src/core/scall_io.c`.
+Files: `src/core/scall_*.c`, `src/tasks/clock.c`, `src/vfs/pipe.c`, `arch/i386/boot/irq.c`.
 
 ---
 
@@ -405,11 +310,9 @@ File: `docs/Home.md`.
 | MIN-3 | `src/stdc/format_vfprintf.c:233` | `FIXME change arg position` — positional format args broken |
 | MIN-4 | `src/vfs/pipe.c:299` | Pipe size is hardcoded to `PAGE_SIZE`; auto-extend to 64 KB is noted but not done |
 | MIN-5 | `drivers/pc/ata/ata.c:289` | `// TODO -- use parameter to know which bus` — ATA bus selection is hard-coded |
-| MIN-6 | `drivers/pc/e1000/e1000.c:101` | TX semaphore not used; may overflow TX ring under heavy load |
 | MIN-7 | `drivers/pc/ps2/ps2.c:61` | `// TODO - Remove this hack!` — PS/2 initialisation contains a workaround |
 | MIN-8 | `src/vfs/block.c:326` | Entire page is marked dirty even for sub-page writes |
 | MIN-9 | `src/core/launch.c:122` | Module `setup()` runs in the loader context; isolation noted as TODO |
-| MIN-10 | `src/mem/dlib.c:270` | Symbol relocation loop `while (base == 0 && true)` is an infinite loop if relocation fails |
 
 ---
 
@@ -419,19 +322,19 @@ File: `docs/Home.md`.
 
 - [x] Signal delivery
 - [ ] Stop and continue a process (TASKS-1)
-- [ ] Zombie reaping (TASKS-2)
-- [ ] `waitpid` (TASKS-6)
-- [x] Fix `valloc` bug (MEM-1)
-- [ ] `sys_opendir` wired (VFS-10)
-- [ ] ext2 large file (VFS-3)
-- [ ] VFAT LFN support (VFS-4, VFS-5)
+- [x] Zombie reaping
+- [x] `waitpid`
+- [x] Fix `valloc` bug
+- [x] `sys_opendir` wired
+- [x] ext2 large file
+- [x] VFAT long names, directory extension and format
 
 ### v0.2 — "Stable userspace"
 
 - [ ] TCP state machine (NET-1)
 - [ ] Full permission checks (SEC-1)
 - [ ] VMA merging (MEM-3)
-- [ ] Fnode scavenging (VFS-1)
+- [x] Fnode scavenging
 - [ ] Elapsed time accounting (TASKS-3)
 
 ### v0.3 — "Multi-user + networking"

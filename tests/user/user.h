@@ -45,6 +45,7 @@ enum {
     SYS_ACCESS = 20,
     SYS_FCNTL = 21,
     SYS_PIPE = 22,
+    SYS_WINDOW = 23, /* Not written yet */
     SYS_FSTAT = 24,
     SYS_XTIME = 25,
     SYS_MKFS = 26,
@@ -59,6 +60,7 @@ enum {
 typedef long long xtime_t;
 
 #define MSEC 1000
+#define XTIME_MONOTONIC 3
 
 /* Same as on include/kernel/syscalls.h */
 #define SNFO_RESOURCES 5
@@ -136,8 +138,10 @@ struct sigact {
 #define ENOMEM 12
 #define EACCES 13
 #define EFAULT 14
+#define ENOTBLK 15
 #define ENODEV 19
 #define EINVAL 22
+#define EMFILE 24
 #define EPIPE 32
 #define ENOSYS 38
 #define ENOTSUP 95

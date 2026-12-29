@@ -31,7 +31,8 @@ DELAY=180
 # The scenarios to run. Others files of tests/ are parts, included by those.
 SCENARIOS="mm_start mm_elf net_ip0 net_ping0 net_ping1 net_udp0 net_udp1
 net_dhcp0 net_dns0 net_fuzz0 tsk_main"
-SCENARIOS="$SCENARIOS fs_main fs_ext2 fs_ext2img fs_fat12 fs_tarfs fs_isofs"
+SCENARIOS="$SCENARIOS fs_main fs_walk fs_ext2 fs_ext2img fs_tarfs fs_isofs
+fs_fat12 fs_fat16 fs_fat32 fs_fatimg"
 
 while getopts "b:o:m:t:h" opt; do
     case "$opt" in
@@ -49,7 +50,8 @@ VALGRIND="valgrind --error-exitcode=9 --leak-check=full
     --show-leak-kinds=definite,indirect,possible --suppressions=threads.supp"
 
 # With homebrew, those tools aren't on the PATH
-for dir in /opt/homebrew/opt/e2fsprogs/sbin /usr/local/opt/e2fsprogs/sbin; do
+for dir in /opt/homebrew/opt/e2fsprogs/sbin /usr/local/opt/e2fsprogs/sbin \
+    /opt/homebrew/sbin /usr/local/sbin; do
     [ -d "$dir" ] && PATH="$PATH:$dir"
 done
 
@@ -95,6 +97,22 @@ make_tree() {
     find tree -type f -exec chmod 644 {} +
 }
 
+# Links and long paths, for the archives and the CD
+make_links() {
+    local long="a_directory_with_a_very_long_name_$(printf 'x%.0s' $(seq 40))"
+    mkdir -p tree/Links "tree/$long/$long"
+    cp lorem_sm.txt "tree/$long/$long/file.txt"
+    : >tree/Links/empty1
+    : >tree/Links/empty2
+    ln -s ../Kah/Bar.txt tree/Links/short
+    ln -s ../Kah/ tree/Links/directory
+    ln -s ./../Links/../Kah/Sto/Lorem.txt tree/Links/dots
+    ln -s missing tree/Links/broken
+    ln tree/Kah/Bar.txt tree/Links/hard
+    chmod 755 tree/Links "tree/$long" "tree/$long/$long"
+    chmod 644 tree/Links/empty* "tree/$long/$long/file.txt"
+}
+
 # Volumes for ext2 written by the Linux tools: large directories (with an index),
 # holes, long and short symlinks, a pipe...
 make_ext2() {
@@ -130,12 +148,38 @@ make_ext2() {
     done
 }
 
+# Volumes for FAT written by the Linux tools: name, size, and options
+make_fat() {
+    local name size opts
+    make_tree
+    mkdir -p "tree/A directory with a long name"
+    cp lorem_sm.txt "tree/A directory with a long name/été 2026 €.text"
+    cp lorem_sm.txt tree/SHORT.TXT
+    cp lorem_sm.txt tree/lower.txt
+    head -c 1048576 lorem_md.txt >lorem_md.img
+    while read -r name size opts; do
+        dd if=/dev/zero of="$name.img" bs=1048576 count=0 seek="$size" 2>/dev/null
+        # shellcheck disable=SC2086
+        mkfs.fat $opts "$name.img" || return 1
+        MTOOLS_SKIP_CHECK=1 LC_ALL=C.UTF-8 mcopy -s -i "$name.img" tree/* ::/ || return 1
+    done <<EOF
+img12 4 -F 12 -s 4
+img16 200 -F 16 -s 64
+img32 40 -F 32 -s 1
+img4k 64 -F 16 -S 4096 -s 1
+EOF
+}
+
 # Fill MISSING with the reason when a scenario can't run
 prepare() {
     MISSING=
     case "$1" in
-        fs_fat12)
-            MISSING="known, FORMAT isn't written yet for FAT12" ;;
+        fs_fatimg)
+            if ! command -v mkfs.fat >/dev/null || ! command -v mcopy >/dev/null; then
+                MISSING="needs mkfs.fat and mcopy, from dosfstools and mtools"
+            else
+                make_fat >fat.log 2>&1 || MISSING="mkfs.fat failed, see $OUT/fat.log"
+            fi ;;
         mm_elf)
             # An i386 module, from a build of the kernel
             if [ -f "$REPO_ROOT/lib/ata.ko" ]; then
@@ -153,12 +197,14 @@ prepare() {
             make_tree
             chmod 444 tree/Kah/Lorem.txt
             chmod 640 tree/Kah/Foo.blank
+            make_links
             # Without the extended attributes of macOS (busybox has no --format)
             export COPYFILE_DISABLE=1
             tar --format=ustar -C tree -cf dsk.tar . 2>/dev/null \
                 || tar -C tree -cf dsk.tar . || MISSING="tar failed" ;;
         fs_isofs)
             make_tree
+            make_links
             if command -v xorriso >/dev/null; then
                 xorriso -as mkisofs -quiet -R -o dsk.iso tree >iso.log 2>&1
             elif command -v mkisofs >/dev/null; then
@@ -190,13 +236,20 @@ show() {
     sed -e "s/$(printf '\033')\[[0-9;]*m//g" -e 's/^/         /'
 }
 
-# Check the volumes that the scenario has written, if the tool is available
+# Check the volumes that the scenario has written, if the tool is available. The
+# images of the previous scenarios are still there.
 check_images() {
     local img
-    case "$1" in fs_ext2*) ;; *) return 0 ;; esac
-    command -v e2fsck >/dev/null || return 0
     for img in ./*.img; do
-        e2fsck -fn "$img" >>"$1.log" 2>&1 || return 1
+        case "$1:$img" in
+            fs_ext2:./hdd* | fs_ext2img:./ext*)
+                command -v e2fsck >/dev/null || return 0
+                e2fsck -fn "$img" ;;
+            fs_fat[0-9]*:./fat* | fs_fatimg:./img*)
+                command -v fsck.fat >/dev/null || return 0
+                fsck.fat -nv "$img" ;;
+            *) ;;
+        esac >>"$1.log" 2>&1 || return 1
     done
 }
 
@@ -228,7 +281,7 @@ for name in $SCENARIOS; do
 
     if [ $ret -eq 0 ] && ! check_images "$name"; then
         FAILS=$((FAILS + 1))
-        echo "[FAIL] $name: e2fsck found errors on the volume"
+        echo "[FAIL] $name: fsck found errors on the volume"
         tail -n 6 "$name.log" | show
         continue
     fi

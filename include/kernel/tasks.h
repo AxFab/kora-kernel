@@ -250,11 +250,12 @@ void stream_close_set(streamset_t *strms);
 
 
 
+#define RESX_MAX 1024 /* Highest number of descriptors */
 int resx_put(streamset_t *strms, int type, void *data, void(*close)(void *));
 /* Use the first free handle from this one, or exactly this one: see dup() */
 int resx_put_from(streamset_t *strms, int first, int type, void *data, void(*close)(void *));
 int resx_put_at(streamset_t *strms, int handle, int type, void *data, void(*close)(void *));
-void *resx_get(streamset_t *strms, int type, int handle);
+void *resx_open(streamset_t *strms, int type, int handle, void *(*open)(void *));
 int resx_remove(streamset_t *strms, int handle);
 
 

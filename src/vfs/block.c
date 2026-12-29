@@ -26,109 +26,97 @@
 typedef struct block_file block_file_t;
 typedef struct block_page block_page_t;
 
+/* Page cache of a file */
 struct block_file {
-    // Page cache
     bbtree_t tree;
-    splock_t lock;
-    llhead_t llru;
-
-    bool async;
 };
 
 struct block_page {
     bool ready;
     bool dirty;
-    bool in_ops;
-    bool idle; // The page is on the LRU list, it stays there while it's used again
+    bool idle; // Nobody uses the page, it's on the LRU list
     bbnode_t node;
-    atomic_int rcu;
+    block_file_t *file;
+    int rcu;
     size_t phys;
     mtx_t mtx;
-    cnd_t cnd;
     llnode_t nlru;
 };
 
+/* Protects the pages of all the files: their trees, `rcu` and `idle`. The heap
+ * can't be used with this lock, as it might have to map some memory. */
+static splock_t block_lock = INIT_SPLOCK;
+/* The pages without any user, they are kept until the memory is required */
+static llhead_t block_lru = INIT_LLHEAD;
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
-void block_scavenge(block_file_t *block, int max)
+/* Forget a page nobody uses, it must be removed from the lists before */
+static void block_free(block_page_t *page)
 {
-    splock_lock(&block->lock);
-    while (max-- > 0) {
-        block_page_t *page = ll_dequeue(&block->llru, block_page_t, nlru);
+    if (page->phys != 0)
+        page_release(page->phys);
+    mtx_destroy(&page->mtx);
+    kfree(page);
+}
+
+/* Forget the pages which are not used since the longest time. Returns how many. */
+int block_scavenge(int max)
+{
+    int count = 0;
+    while (count < max) {
+        splock_lock(&block_lock);
+        block_page_t *page = ll_dequeue(&block_lru, block_page_t, nlru);
+        if (page != NULL)
+            bbtree_remove(&page->file->tree, page->node.value);
+        splock_unlock(&block_lock);
         if (page == NULL)
             break;
-        page->idle = false;
-        if (page->rcu != 0 || page->dirty)
-            continue; // Will be back on the list once released
-        int lba = page->node.value;
-        // TODO -- Race condition, is page_mutex released !?
-        bbtree_remove(&block->tree, lba);
-        page_release(page->phys);
-        kfree(page);
+        block_free(page);
+        ++count;
     }
-    splock_unlock(&block->lock);
+    return count;
 }
 
 static int block_fill(inode_t *ino, block_page_t *page)
 {
-    int ret;
     char tmp[20];
     might_sleep();
 
     mtx_lock(&page->mtx);
-    if (page->ready && !page->in_ops) {
-        mtx_unlock(&page->mtx);
-        return 0;
-    }
-
-    while (page->in_ops) {
-        // Wait for end of operaton
-        cnd_wait(&page->cnd, &page->mtx);
-    }
-
     if (page->ready) {
         mtx_unlock(&page->mtx);
         return 0;
     }
 
-    block_file_t *block = ino->fl_data;
+    size_t phys = page_alloc();
+    if (phys == 0) {
+        mtx_unlock(&page->mtx);
+        errno = ENOMEM;
+        return -1;
+    }
 
-    // assert(page->phys == 0);
-    if (page->phys == 0)
-        page->phys = page_new();
     // A device might not end on a page boundary, never read after the last sector
     xoff_t off = (xoff_t)page->node.value * PAGE_SIZE;
     size_t len = PAGE_SIZE;
     if (ino->type == FL_BLK && ino->length - off < PAGE_SIZE)
         len = (size_t)(ino->length - off);
-    if (block->async) {
-        // Asynchronous read
-        int bpp = PAGE_SIZE / ino->dev->block;
-        size_t lba = page->node.value * bpp;
-        bio_t *bio = bio_alloc(ino, BIO_READ, page->phys, lba, bpp);
-        bio_submit(bio);
-        ret = bio_wait(bio);
-        bio_free(bio);
-    } else {
-        // Synchronous read
-        void *ptr = kmap(PAGE_SIZE, NULL, page->phys, VM_RW | VMA_PHYS);
-        assert(ptr != NULL);
-        if (len < PAGE_SIZE)
-            memset((char *)ptr + len, 0, PAGE_SIZE - len);
-        kprintf(KL_BIO, "Alloc page %p for inode %s, read at %llx\n", page->phys, vfs_inokey(ino, tmp), off);
-        ret = ino->ops->read(ino, ptr, len, off, 0);
-        kunmap(ptr, PAGE_SIZE);
-    }
+    void *ptr = kmap(PAGE_SIZE, NULL, phys, VM_RW | VMA_PHYS);
+    if (len < PAGE_SIZE)
+        memset((char *)ptr + len, 0, PAGE_SIZE - len);
+    kprintf(KL_BIO, "Alloc page %p for inode %s, read at %llx\n", phys, vfs_inokey(ino, tmp), off);
+    int ret = ino->ops->read(ino, ptr, len, off, 0);
+    kunmap(ptr, PAGE_SIZE); // This doesn't release the physical page
     if (ret != 0) {
-        page_release(page->phys); // kunmap with VMA_PHYS do not release the page
-        page->phys = 0;
+        page_release(phys);
         kprintf(-1, "\033[35mError while reading page: %s, pg:%d\033[0m\n", vfs_inokey(ino, tmp), page->node.value);
         mtx_unlock(&page->mtx);
+        errno = EIO;
         return -1;
     }
-    page->ready = true;
 
+    page->phys = phys;
+    page->ready = true;
     mtx_unlock(&page->mtx);
     return 0;
 }
@@ -137,40 +125,18 @@ static int block_fill(inode_t *ino, block_page_t *page)
 static int block_writeback(inode_t *ino, block_page_t *page)
 {
     // The file might have been truncated since the page is mapped
-    if ((xoff_t)page->node.value * PAGE_SIZE >= ino->length) {
+    xoff_t off = (xoff_t)page->node.value * PAGE_SIZE;
+    if (off >= ino->length) {
         page->dirty = false;
         return 0;
     }
 
-    int ret;
     char tmp[20];
-    block_file_t *block = ino->fl_data;
-    // assert(page->phys == 0);
-    if (block->async) {
-        // Asynchronous write
-        int bpp = PAGE_SIZE / ino->dev->block;
-        size_t lba = page->node.value * bpp;
-        page->in_ops = true;
-        bio_t *bio = bio_alloc(ino, BIO_WRITE, page->phys, lba, bpp);
-        bio_submit(bio);
-        ret = bio_wait(bio);
-        bio_free(bio);
-    } else {
-        // Synchronous write
-        void *ptr = kmap(PAGE_SIZE, NULL, (xoff_t)page->phys, VM_RW | VMA_PHYS);
-        assert(ptr != NULL);
-        xoff_t off = (xoff_t)page->node.value * PAGE_SIZE;
-        kprintf(KL_BIO, "Write back page %p for inode %s at %llx\n", page->phys, vfs_inokey(ino, tmp), off);
-
-        int len = PAGE_SIZE;
-        assert(off < ino->length);
-        if (off + len > ino->length)
-            len = ino->length - off;
-
-        ret = ino->ops->write(ino, ptr, len, off, 0);
-        kunmap(ptr, PAGE_SIZE);
-    }
-
+    size_t len = (size_t)MIN((xoff_t)PAGE_SIZE, ino->length - off);
+    void *ptr = kmap(PAGE_SIZE, NULL, (xoff_t)page->phys, VM_RW | VMA_PHYS);
+    kprintf(KL_BIO, "Write back page %p for inode %s at %llx\n", page->phys, vfs_inokey(ino, tmp), off);
+    int ret = ino->ops->write(ino, ptr, len, off, 0);
+    kunmap(ptr, PAGE_SIZE);
     if (ret != 0) {
         kprintf(-1, "\033[35mError while syncing page: %s, pg:%d\033[0m\n", vfs_inokey(ino, tmp), page->node.value);
         return -1;
@@ -180,58 +146,72 @@ static int block_writeback(inode_t *ino, block_page_t *page)
     return 0;
 }
 
+/* Take a page already known, with the lock held */
+static block_page_t *block_use(block_file_t *file, size_t lba)
+{
+    block_page_t *page = bbtree_search_eq(&file->tree, lba, block_page_t, node);
+    if (page == NULL)
+        return NULL;
+    page->rcu++;
+    if (page->idle)
+        ll_remove(&block_lru, &page->nlru);
+    page->idle = false;
+    return page;
+}
+
 static block_page_t *block_get(inode_t *ino, xoff_t off, bool create)
 {
     assert(IS_ALIGNED(off, PAGE_SIZE));
-    block_file_t *block = ino->fl_data;
-    splock_lock(&block->lock);
-
+    block_file_t *file = ino->fl_data;
     size_t lba = (size_t)(off / PAGE_SIZE);
-    block_page_t *page = bbtree_search_eq(&block->tree, lba, block_page_t, node);
-    if (page == NULL) {
-        if (!create) {
-            splock_unlock(&block->lock);
-            return NULL;
-        }
-        page = kalloc(sizeof(block_page_t));
-        mtx_init(&page->mtx, mtx_plain);
-        cnd_init(&page->cnd);
-        page->rcu = 0;
-        page->node.value = lba;
-        bbtree_insert(&block->tree, &page->node);
-    }
-    // TODO -- Can be locked !?
+    splock_lock(&block_lock);
+    block_page_t *page = block_use(file, lba);
+    splock_unlock(&block_lock);
+    if (page != NULL || !create)
+        return page;
 
-    atomic_inc(&page->rcu);
-    splock_unlock(&block->lock);
+    block_page_t *fresh = kalloc(sizeof(block_page_t));
+    mtx_init(&fresh->mtx, mtx_plain);
+    fresh->file = file;
+    fresh->rcu = 1;
+    fresh->node.value = lba;
+
+    splock_lock(&block_lock);
+    page = block_use(file, lba); // Another task might have done it
+    if (page == NULL)
+        bbtree_insert(&file->tree, &fresh->node);
+    splock_unlock(&block_lock);
+    if (page == NULL)
+        return fresh;
+    block_free(fresh);
     return page;
 }
 
 /* Release a page, the last user writes it if it's modified.
- * If this fails, the page stays dirty and we try again on the next release. */
+ * Returns an error if this write failed, the page is then kept as modified. */
 static int block_rel(inode_t *ino, block_page_t *page)
 {
     int ret = 0;
-    might_sleep();
-    block_file_t *block = ino->fl_data;
-    if (atomic_xadd(&page->rcu, -1) != 1)
-        return 0;
+    for (;;) {
+        splock_lock(&block_lock);
+        assert(page->rcu > 0);
+        if (page->rcu > 1 || !page->dirty || ret != 0) {
+            if (--page->rcu == 0 && !page->dirty) {
+                ll_enqueue(&block_lru, &page->nlru);
+                page->idle = true;
+            }
+            splock_unlock(&block_lock);
+            return ret;
+        }
+        splock_unlock(&block_lock);
 
-    mtx_lock(&page->mtx);
-    if (page->rcu == 0) {
+        // We still use the page, so nobody can remove it during the write
+        might_sleep();
+        mtx_lock(&page->mtx);
         if (page->dirty)
             ret = block_writeback(ino, page);
-
-        // Put into LRU, unless someone took the page during the write
-        splock_lock(&block->lock);
-        if (!page->dirty && page->rcu == 0 && !page->idle) {
-            ll_enqueue(&block->llru, &page->nlru);
-            page->idle = true;
-        }
-        splock_unlock(&block->lock);
+        mtx_unlock(&page->mtx);
     }
-    mtx_unlock(&page->mtx);
-    return ret;
 }
 
 
@@ -253,22 +233,22 @@ size_t block_fetch(inode_t *ino, xoff_t off, bool blocking)
     if (page == NULL)
         return 0;
 
-    // Someone else is still reading it
-    if (!blocking && !page->ready) {
+    // Someone else might be still reading it, but the caller holds a lock
+    int ret = page->ready ? 0 : -1;
+    if (ret != 0 && !blocking) {
         block_rel(ino, page);
         return 0;
     }
 
-    // Don't wait for a write, the caller might hold a lock
-    if (!blocking)
-        return page->phys;
-
-    int ret = -1;
-    for (int i = 0; ret != 0 && i < 3; ++i)
+    // An error might be only temporary, but not the lack of memory
+    errno = 0;
+    for (int i = 0; ret != 0 && errno != ENOMEM && i < 3; ++i)
         ret = block_fill(ino, page);
 
     if (ret != 0) {
+        int err = errno;
         block_rel(ino, page);
+        errno = err;
         return 0; // Unable to get the page
     }
 
@@ -299,17 +279,17 @@ int block_release(inode_t *ino, xoff_t off, size_t pg, bool dirty)
  * Otherwise those would come back if the file grows again. */
 void block_shorten(inode_t *ino, xoff_t length)
 {
-    block_file_t *block = ino->fl_data;
+    block_file_t *file = ino->fl_data;
     size_t lba = (size_t)(length / PAGE_SIZE);
     size_t start = (size_t)(length % PAGE_SIZE);
     for (;;) {
-        splock_lock(&block->lock);
-        block_page_t *page = bbtree_search_ge(&block->tree, lba, block_page_t, node);
+        splock_lock(&block_lock);
+        block_page_t *page = bbtree_search_ge(&file->tree, lba, block_page_t, node);
         if (page != NULL) {
             lba = page->node.value;
-            atomic_inc(&page->rcu);
+            block_use(file, lba);
         }
-        splock_unlock(&block->lock);
+        splock_unlock(&block_lock);
         if (page == NULL)
             break;
 
@@ -347,10 +327,8 @@ int block_read(inode_t *ino, char *buf, size_t len, xoff_t off, int flags)
         if (cap == 0)
             break;
         size_t page = block_fetch(ino, po, true);
-        if (page == 0) {
-            errno = EIO;
-            return -1;
-        }
+        if (page == 0) // The errno is already set
+            return bytes > 0 ? bytes : -1;
         map = kmap(PAGE_SIZE, NULL, page, VM_RD | VMA_PHYS);
         memcpy(buf, &map[mo], cap);
         kunmap(map, PAGE_SIZE);
@@ -382,10 +360,8 @@ int block_write(inode_t *ino, const char *buf, size_t len, xoff_t off, int flags
         if (cap == 0)
             break;
         size_t page = block_fetch(ino, po, true);
-        if (page == 0) {
-            errno = EIO;
-            return -1;
-        }
+        if (page == 0) // The errno is already set
+            return bytes > 0 ? bytes : -1;
         map = kmap(PAGE_SIZE, NULL, page, VM_RW | VMA_PHYS);
         memcpy(&map[mo], buf, cap);
         kunmap(map, PAGE_SIZE);
@@ -407,23 +383,27 @@ int block_write(inode_t *ino, const char *buf, size_t len, xoff_t off, int flags
 void block_destroy(inode_t *ino)
 {
     char tmp[16];
-    block_file_t *block = ino->fl_data;
-    // TODO - Check bbtree is clean !!
-    block_page_t *page = bbtree_first(&block->tree, block_page_t, node);
-    while (page) {
+    block_file_t *file = ino->fl_data;
+    for (;;) {
+        splock_lock(&block_lock);
+        block_page_t *page = bbtree_first(&file->tree, block_page_t, node);
+        if (page != NULL) {
+            bbtree_remove(&file->tree, page->node.value);
+            if (page->idle)
+                ll_remove(&block_lru, &page->nlru);
+        }
+        splock_unlock(&block_lock);
+        if (page == NULL)
+            break;
+
         if (page->dirty)
             kprintf(-1, "Error: dirty page haven't been sync %s\n", vfs_inokey(ino, tmp));
         if (page->rcu != 0)
             kprintf(-1, "Error: page is still mapped\n", vfs_inokey(ino, tmp));
-        kprintf(KL_BIO, "Release page %p for inode %s at %llx\n", page->phys, vfs_inokey(ino, tmp), (xoff_t)page->node.value * PAGE_SIZE);
-        if (page->phys != 0)
-            page_release(page->phys);
-        bbtree_remove(&block->tree, page->node.value);
-        kfree(page);
-        page = bbtree_first(&block->tree, block_page_t, node);
+        block_free(page);
     }
 
-    kfree(block);
+    kfree(file);
 }
 
 
@@ -437,9 +417,7 @@ fl_ops_t block_ops = {
 
 block_file_t *block_create()
 {
-    block_file_t *block = kalloc(sizeof(block_file_t));
-    splock_init(&block->lock);
-    bbtree_init(&block->tree);
-    block->async = false;
-    return block;
+    block_file_t *file = kalloc(sizeof(block_file_t));
+    bbtree_init(&file->tree);
+    return file;
 }

@@ -25,6 +25,7 @@
 static char child_path[64];
 static char fpu_path[64];
 static char missing_path[64];
+static char big_path[64];
 static char invalid_path[64];
 static int tests = 0;
 static int failures = 0;
@@ -103,6 +104,11 @@ static void test_spawn()
     success = success && spawn(invalid_path, args, streams) == -1 && sys_errno == ENOEXEC;
     success = success && spawn(missing_path, args, streams) == -1 && sys_errno == ENOEXEC;
     report("spawn: give the reason of the failure", success);
+
+    struct exitinfo info;
+    pid = spawn(big_path, args, streams);
+    success = pid > 0 && wait(pid, &info, 0) == pid && info.signum == 0 && info.code == 42;
+    report("spawn: a program of more than 4 Mb", success);
     close_pipe(fds);
 
     success = 1;
@@ -166,6 +172,19 @@ static void test_pipe()
     report("pipe: send 400000 bytes to a process", success && answer(fds));
     close_pipe(in);
     close_pipe(fds);
+
+    /* The pipe has to grow while the first byte isn't at its start */
+    static unsigned char data[20000], copy[20000];
+    for (int i = 0; i < 20000; ++i)
+        data[i] = i * 13 + (i >> 8);
+    success = pipe(in) == 0 && write(in[1], data, 4096) == 4096;
+    success = success && read_all(in[0], (char *)copy, 1000) == 0;
+    success = success && write(in[1], &data[4096], 15904) == 15904;
+    success = success && read_all(in[0], (char *)&copy[1000], 19000) == 0;
+    for (int i = 0; i < 20000 && success; ++i)
+        success = copy[i] == data[i];
+    report("pipe: grows without mixing its content", success);
+    close_pipe(in);
 }
 
 static void test_fault(const char *name, const char *title)
@@ -361,6 +380,79 @@ static volatile int futexes[2] = { 0, 0 };
 static int failed(long ret, int error)
 {
     return ret == -1 && sys_errno == error;
+}
+
+/* Descriptors which are closed by a thread while another one uses them */
+
+static volatile int closer_fds[2];
+static volatile int closer_stop;
+
+static void closer_thread(long value)
+{
+    (void)value;
+    while (!closer_stop) {
+        for (int i = 0; i < 2; ++i) {
+            int fd = closer_fds[i];
+            if (fd > 0) {
+                closer_fds[i] = 0;
+                close(fd);
+            }
+        }
+        syscall(SYS_SLEEP, (long)&(xtime_t){ 0 }, 0, 0, 0, 0);
+    }
+    end_thread(0);
+}
+
+static void test_closed()
+{
+    static char entries[2048];
+    int fds[2], success = 1;
+    closer_stop = 0;
+    long pid = thread(closer_thread, 0);
+    xtime_t end = now() + 300 * MSEC;
+    int count = 0;
+    for (; now() < end && success; ++count) {
+        int dir = syscall(SYS_OPENDIR, (long)"/", 0, 0, 0, 0);
+        int fd = open(child_path, O_RDONLY);
+        success = dir > 0 && fd > 0;
+        closer_fds[0] = dir;
+        closer_fds[1] = fd;
+        while (closer_fds[0] != 0 || closer_fds[1] != 0) {
+            xtime_t offset = 10;
+            syscall(SYS_READDIR, dir, (long)entries, sizeof(entries), 0, 0);
+            syscall(SYS_SEEK, fd, (long)&offset, 0, 0, 0);
+            char *ptr = (char *)mmap_at(0, 4096, MAP_PRIVATE | PROT_READ, fd, 0);
+            if ((long)ptr != -1)
+                munmap(ptr, 4096);
+        }
+    }
+    closer_stop = 1;
+    success = pid > 0 && wait(pid, 0, 0) == pid && success;
+    report("descriptor: closed while it's used", success && count > 0);
+
+    /* All those after the first one are ours */
+    int first = open(child_path, O_RDONLY);
+    for (count = 0; count < 2000 && pipe(fds) == 0; ++count);
+    success = count > 400 && count < 520 && sys_errno == EMFILE;
+    success = success && failed(open(child_path, O_RDONLY), EMFILE);
+    for (int fd = first; fd < 1024; ++fd)
+        close(fd);
+    report("descriptor: EMFILE when there are too many", success);
+}
+
+static void test_calls()
+{
+    xtime_t time = -1;
+    report("syscall: ENOSYS for an unknown one", failed(syscall(200, 0, 0, 0, 0, 0), ENOSYS)
+        && failed(syscall(SYS_WINDOW, 0, 0, 0, 0, 0), ENOSYS));
+    int success = syscall(SYS_XTIME, XTIME_MONOTONIC, (long)&time, 0, 0, 0) == 0 && time > 0;
+    xtime_t before = time;
+    sleep_us(30 * MSEC);
+    success = success && syscall(SYS_XTIME, XTIME_MONOTONIC, (long)&time, 0, 0, 0) == 0;
+    report("clock: the monotonic one goes on", success && time - before >= 30 * MSEC && time - before < 300 * MSEC);
+    report("clock: EINVAL for an unknown one", failed(syscall(SYS_XTIME, 12, (long)&time, 0, 0, 0), EINVAL));
+    report("format: only what a driver knows", failed(syscall(SYS_MKFS, (long)child_path, (long)"nothing", 0, 0, 0), ENOSYS)
+        && failed(syscall(SYS_MKFS, (long)"/null", (long)"ext2", 0, 0, 0), ENOTBLK));
 }
 
 /* -- Signals --------------------------------------------------------------- */
@@ -1597,6 +1689,11 @@ static void test_mmap_file()
     report("mmap file: can't change a file opened O_RDONLY", success && !can_write(second));
     munmap(second, 4096);
 
+    second = mmap_at(0, 64 * 4096, PROT_READ, fd, 0);
+    success = can_read(second) && !can_read(second + 63 * 4096) && sys_errno == EFAULT;
+    report("mmap file: the kernel can't read after the end", success);
+    munmap(second, 64 * 4096);
+
     success = failed((long)mmap_at(0, 4096, PROT_READ, fd, 10), EINVAL);
     second = mmap_at(0, 4096, PROT_READ, fd, 0);
     close(fd);
@@ -1787,11 +1884,17 @@ static void test_leak(const char *name, int (*action)())
     int success = 1;
     for (int i = 0; i < 3; ++i)
         success = success && action() == 0;
-    success = success && settle(&before) == 0;
-    for (int i = 0; i < LOOPS && success; ++i)
-        success = action() == 0;
-    success = success && settle(&after) == 0;
-    success = success && print_leak(name, &before, &after) == 0;
+    /* The kernel can empty its caches during the first measure only, when the memory
+     * is missing. A real leak is there both times. */
+    int leaks = 1;
+    for (int n = 0; n < 2 && success && leaks; ++n) {
+        success = settle(&before) == 0;
+        for (int i = 0; i < LOOPS && success; ++i)
+            success = action() == 0;
+        success = success && settle(&after) == 0;
+        leaks = success && print_leak(name, &before, &after) != 0;
+    }
+    success = success && !leaks;
 
     char title[80];
     int len = put_text(title, 0, "leak: ");
@@ -2014,8 +2117,19 @@ static int leak_thread()
     return pid > 0 && wait(pid, 0, 0) == pid ? 0 : -1;
 }
 
+static int leak_full()
+{
+    const char *args[] = { "full", 0 };
+    int streams[] = { 0, 1, 1 };
+    struct exitinfo info = { 0, 0 };
+    long pid = spawn(child_path, args, streams);
+    int success = pid > 0 && wait(pid, &info, 0) == pid && info.signum == SIGKILL;
+    return success ? 0 : -1;
+}
+
 static void test_leaks()
 {
+    test_leak("take all the memory", leak_full);
     test_leak("sleep", leak_sleep);
     test_leak("wait on a futex", leak_futex);
     test_leak("open a pipe", leak_pipe);
@@ -2175,6 +2289,7 @@ int main(int argc, char **argv)
     set_path(child_path, argv[0], dir, "child");
     set_path(fpu_path, argv[0], dir, "fpu");
     set_path(missing_path, argv[0], dir, "missing");
+    set_path(big_path, argv[0], dir, "big");
     set_path(invalid_path, argv[0], dir, "invalid");
 
     /* Most of the tests look at the error, the children have the same */
@@ -2219,6 +2334,8 @@ int main(int argc, char **argv)
     test_signals();
     test_signal_process();
     test_pty_signals();
+    test_closed();
+    test_calls();
     test_processors();
     test_fpu();
     test_futex();

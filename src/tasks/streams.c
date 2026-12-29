@@ -51,13 +51,23 @@ static void resx_insert(streamset_t *strms, resx_t *resx, int handle, int type, 
     bbtree_insert(&strms->tree, &resx->node);
 }
 
+/* Give the first free handle, from this one. The resource is closed if there are
+ * too many of them. */
 int resx_put_from(streamset_t *strms, int first, int type, void *data, void(*close)(void *))
 {
     resx_t *resx = kalloc(sizeof(resx_t));
     splock_lock(&strms->lock);
     int handle = first;
-    while (bbtree_search_eq(&strms->tree, handle, resx_t, node) != NULL)
+    while (handle < RESX_MAX && bbtree_search_eq(&strms->tree, handle, resx_t, node) != NULL)
         handle++;
+    if (handle >= RESX_MAX) {
+        splock_unlock(&strms->lock);
+        kfree(resx);
+        if (close)
+            close(data);
+        errno = EMFILE;
+        return -1;
+    }
     resx_insert(strms, resx, handle, type, data, close);
     splock_unlock(&strms->lock);
     return handle;
@@ -86,28 +96,32 @@ int resx_put_at(streamset_t *strms, int handle, int type, void *data, void(*clos
     return handle;
 }
 
-void *resx_get(streamset_t *strms, int type, int handle)
+/* Get a resource with a new reference, taken before another thread can close it */
+void *resx_open(streamset_t *strms, int type, int handle, void *(*open)(void *))
 {
+    void *data = NULL;
     splock_lock(&strms->lock);
     resx_t *resx = bbtree_search_eq(&strms->tree, handle, resx_t, node);
+    if (resx != NULL && resx->type == type)
+        data = open(resx->data);
     splock_unlock(&strms->lock);
-    return resx != NULL && resx->type == type ? resx->data : NULL;
+    if (data == NULL)
+        errno = EBADF;
+    return data;
 }
 
 int resx_remove(streamset_t *strms, int handle)
 {
     splock_lock(&strms->lock);
     resx_t *resx = bbtree_search_eq(&strms->tree, handle, resx_t, node);
-    if (resx != NULL) {
+    if (resx != NULL)
         bbtree_remove(&strms->tree, resx->node.value);
-        if (resx->close) {
-            splock_unlock(&strms->lock);
+    splock_unlock(&strms->lock);
+    if (resx != NULL) {
+        if (resx->close)
             resx->close(resx->data);
-            splock_lock(&strms->lock);
-        }
         kfree(resx);
     }
-    splock_unlock(&strms->lock);
     return resx != NULL ? 0 : -1;
 }
 
@@ -175,17 +189,16 @@ void file_close(file_t *file)
     file_release(file);
 }
 
+static void *file_hold(void *data)
+{
+    file_t *file = data;
+    atomic_inc(&file->uses);
+    return file;
+}
+
 file_t *file_use(streamset_t *strms, int fd)
 {
-    splock_lock(&strms->lock);
-    resx_t *resx = bbtree_search_eq(&strms->tree, fd, resx_t, node);
-    file_t *file = resx != NULL && resx->type == RESX_FILE ? resx->data : NULL;
-    if (file != NULL)
-        atomic_inc(&file->uses);
-    splock_unlock(&strms->lock);
-    if (file == NULL)
-        errno = EBADF;
-    return file;
+    return resx_open(strms, RESX_FILE, fd, file_hold);
 }
 
 void file_release(file_t *file)

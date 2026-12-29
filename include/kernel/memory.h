@@ -119,6 +119,10 @@ vmsp_t *memory_uspace(void);
 void page_range(long long base, long long length);
 /* Allocate a single page for the system and return it's physical address */
 size_t page_new();
+/* Allocate a page for an application, or zero if there is not enough memory */
+size_t page_alloc(void);
+/* Check there is enough memory for a number of pages */
+int page_require(size_t count);
 /* Look for count pages in continuous memory */
 size_t page_get(int zone, int count);
 /* Mark a physique page, returned by `mmu_new_page`, as available again */

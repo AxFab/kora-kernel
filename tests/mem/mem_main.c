@@ -152,6 +152,7 @@ void mmu_destroy_uspace(vmsp_t *vmsp)
 
 
 void page_release_kmap_stub(size_t page);
+int block_scavenge(int max) { return 0; } // There is no cache
 size_t mmu_read_kmap_stub(size_t address);
 
 static size_t __mmu_set(mmu_dir_t *dir, size_t idx, size_t phys, int flags)
@@ -552,6 +553,7 @@ int do_start(void *ctx, size_t *params)
     dlib_add_symbol(proc, lib, "irq_register", (no++ * 0x40));
     dlib_add_symbol(proc, lib, "irq_enable", (no++ * 0x40));
     dlib_add_symbol(proc, lib, "__divdi3", (no++ * 0x40));
+    dlib_add_symbol(proc, lib, "__moddi3", (no++ * 0x40));
     dlib_add_symbol(proc, lib, "itimer_create", (no++ * 0x40));
     dlib_add_symbol(proc, lib, "vfs_write", (no++ * 0x40));
     dlib_add_symbol(proc, lib, "pci_search", (no++ * 0x40));
@@ -709,6 +711,60 @@ int do_kprotect(void *ctx, size_t *params)
 int do_kdlib(void *ctx, size_t *params)
 {
     return __dlib(__mmu.kspace, params);
+}
+
+/* Break some bytes of a library, again and again: it might be refused, but the
+ * kernel has to survive and to release everything */
+int do_elf_fuzz(void *ctx, size_t *params)
+{
+    char *name = (char *)params[0];
+    int rounds = cli_read_size((char *)params[1]);
+    const char *copy = "elf_fuzz.tmp";
+    FILE *fp = fopen(name, "rb");
+    if (fp == NULL)
+        return cli_error("Can't open file '%s'", name);
+    static unsigned char origin[262144], data[262144];
+    int length = fread(origin, 1, sizeof(origin), fp);
+    fclose(fp);
+
+    dlproc_t *proc = __mmu.kspace->proc;
+    unsigned seed = 0x1234567;
+    int accepted = 0;
+    for (int i = 0; i < rounds; ++i) {
+        memcpy(data, origin, length);
+        int size = length;
+        for (int j = 0; j < 1 + i % 5; ++j) {
+            seed = seed * 1103515245 + 12345;
+            // Most often the headers, or the tables which follow them
+            int range = (seed >> 8) % 3 == 0 ? length : (seed >> 8) % 3 == 1 ? 0x200 : MIN(length, 0x2000);
+            seed = seed * 1103515245 + 12345;
+            int place = (seed >> 8) % range;
+            seed = seed * 1103515245 + 12345;
+            data[place] = seed & 0x10000 ? seed >> 20 : seed & 0x20000 ? 0xffu : data[place] ^ (1 << ((seed >> 20) & 7));
+        }
+        if (i % 7 == 0)
+            size = (seed >> 6) % length;
+        fp = fopen(copy, "wb");
+        fwrite(data, 1, size, fp);
+        fclose(fp);
+
+        inode_t *ino = vfs_search_ino(NULL, copy, NULL, true);
+        dlib_t *lib = dlib_create("fuzz", ino);
+        vfs_close_inode(ino);
+        if (dlib_parse(proc, lib) == 0) {
+            accepted++;
+            dlib_resolve(&proc->symbols_map, lib);
+            for (size_t off = 0; off < MIN(lib->length, 64 * PAGE_SIZE); off += PAGE_SIZE) {
+                size_t page = dlib_fetch_page(lib, off, true);
+                if (page != 0)
+                    dlib_release_page(lib, off, page);
+            }
+        }
+        dlib_clean(proc, lib);
+    }
+    remove(copy);
+    printf("Loaded %d of the %d broken libraries\n", accepted, rounds);
+    return 0;
 }
 
 int do_ksym(void *ctx, size_t *params)
@@ -873,6 +929,7 @@ cli_cmd_t __commands[] = {
     { "KUNMAP", "", { ARG_STR, ARG_STR, 0, 0, 0, 0 }, (void *)do_kunmap, 2 },
     { "KPROTECT", "", { ARG_STR, ARG_STR, ARG_STR, 0, 0, 0 }, (void *)do_kprotect, 3 },
     { "KDLIB", "", { ARG_STR, 0, 0, 0, 0, 0 }, (void *)do_kdlib, 1 },
+    { "ELF_FUZZ", "", { ARG_STR, ARG_STR, 0, 0, 0, 0 }, (void *)do_elf_fuzz, 2 },
     { "KSYM", "", { ARG_STR, ARG_STR, 0, 0, 0, 0 }, (void *)do_ksym, 1 },
 
     { "MMAP", "", { ARG_STR, ARG_STR, ARG_STR, ARG_STR, 0, 0 }, (void *)do_mmap, 2 },

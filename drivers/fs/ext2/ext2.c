@@ -326,6 +326,7 @@ int ext2_unlink(inode_t *dir, const char *name)
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
+/* Copy the target of a link, return its length */
 int ext2_readlink(inode_t *ino, char *buf, size_t len)
 {
     int ret = -1;
@@ -341,7 +342,7 @@ int ext2_readlink(inode_t *ino, char *buf, size_t len)
         errno = EIO;
         goto err;
     } else if (len < size + 1) {
-        errno = EAGAIN;
+        errno = ERANGE;
         goto err;
     }
 
@@ -355,7 +356,7 @@ int ext2_readlink(inode_t *ino, char *buf, size_t len)
         ext2_unmap(vol, data);
     }
     buf[size] = '\0';
-    ret = 0;
+    ret = (int)size;
 err:
     if (en != NULL)
         ext2_unmap(vol, en);

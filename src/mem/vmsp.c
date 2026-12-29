@@ -175,7 +175,7 @@ static int vma_resolve_missing(vmsp_t *vmsp, vma_t *vma, size_t vaddr)
     if (page == 0) {
         page = vma->ops->fetch(vmsp, vma, offset, true);
         if (page == 0) {
-            kprintf(KL_PF, PF_ERR"Mapping can't retrieve the page at '%p'\n", (void *)vaddr);
+            kprintf(KL_PF, PF_ERR"Mapping can't retrieve the page at '%p'%s\n", (void *)vaddr, errno == ENOMEM ? ", there is no more memory" : "");
             return -1;
         }
 
@@ -202,7 +202,11 @@ static int vma_resolve_copy(vmsp_t *vmsp, vma_t *vma, size_t vaddr)
         return 0;
 
     splock_unlock(&vmsp->lock);
-    size_t page = page_new();
+    size_t page = vmsp == __mmu.kspace ? page_new() : page_alloc();
+    if (page == 0) {
+        splock_lock(&vmsp->lock);
+        return -1;
+    }
     void *ptr = kmap(PAGE_SIZE, NULL, page, VMA_PHYS | VM_RW);
     int status = VPG_SHARED;
     if (vma->flags & VMA_BACKEDUP)

@@ -163,6 +163,7 @@ struct vfs_share
 struct fs_anchor {
     fnode_t *root;
     fnode_t *pwd;
+    splock_t lock; // Protects both nodes
     int umask;
     atomic_int rcu;
 };
@@ -278,6 +279,7 @@ int vfs_umount(fs_anchor_t *fsanchor, const char *path, user_t *user, int flags)
 // DIRECTORY SYSCALLS
 diterator_t *vfs_opendir(fs_anchor_t *fsanchor, const char *name, user_t *user);
 inode_t *vfs_readdir(diterator_t *it, char *buf, int len);
+diterator_t *vfs_sharedir(diterator_t *it);
 int vfs_closedir(diterator_t *it);
 
 
@@ -342,6 +344,7 @@ int vfs_release_page(inode_t *ino, xoff_t off, size_t pg, bool dirty);
 
 void vfs_usage(inode_t *ino, int access, int count);
 
+#define VFS_FORCE (1 << 30) /* Unmount even if some nodes are used, at the shutdown */
 int vfs_umount_at(fnode_t *node, user_t *user, int flags);
 
 // // int vfs_stat(inode_t *ino, xstat_t *stat);
@@ -357,6 +360,7 @@ fnode_t *vfs_search(fs_anchor_t *fsanchor, const char *pathname, user_t *user, b
 inode_t *vfs_search_ino(fs_anchor_t *fsanchor, const char *pathname, user_t *user, bool follow);
 
 void vfs_scavenge(int max);
+int vfs_fnode_bellow(fnode_t *root, fnode_t *dir);
 
 
 // Generic
@@ -387,6 +391,8 @@ int vfs_early_mount(inode_t *ino, const char *name);
 
 inode_t *tar_mount(void *base, size_t length, const char *name);
 
+/* Forget some pages of the cache, returns how many */
+int block_scavenge(int max);
 page_t block_fetch(inode_t *ino, xoff_t off, bool blocking);
 int block_release(inode_t *ino, xoff_t off, page_t pg, bool dirty);
 
@@ -423,7 +429,6 @@ void bio_complete(bio_t *bio, int err);
 
 
 struct bkmap {
-    size_t addr;
     size_t off;
     size_t len;
     void *map;
@@ -434,13 +439,11 @@ static inline void *bkmap(struct bkmap *bm, size_t blkno, size_t blksize, size_t
     assert(POW2(blksize));
     if (size == 0)
         size = blksize;
-    size_t by = blkno * blksize;
-    size_t bo = ALIGN_DW(by, PAGE_SIZE);
-    size_t be = ALIGN_UP(by + size, PAGE_SIZE);
-    bm->addr = bo;
-    bm->off = by - bo;
-    bm->len = be - bo;
-    bm->map = kmap(bm->len, dev, (xoff_t)bm->addr, flg); // TODO -- VM_BLK
+    xoff_t by = (xoff_t)blkno * blksize;
+    xoff_t bo = by & ~(xoff_t)(PAGE_SIZE - 1);
+    bm->off = (size_t)(by - bo);
+    bm->len = ALIGN_UP(bm->off + size, PAGE_SIZE);
+    bm->map = kmap(bm->len, dev, bo, flg); // TODO -- VM_BLK
     if (bm->map == NULL)
         return NULL;
     return ((char *)bm->map) + bm->off;

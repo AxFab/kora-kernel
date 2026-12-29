@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # scripts/test-disk.sh
 #
-# Check the disk drivers (ata and ext2) on the kernel, under QEMU.
+# Check the disk drivers (ata, ext2 and vfat) on the kernel, under QEMU.
 #
 # The kernel, the drivers and the test (tests/disk) are built inside the
-# axfab/kora-gcc Docker image. The three drivers are packed on a ramdisk, and the
+# axfab/kora-gcc Docker image. The drivers are packed on a ramdisk, and the
 # test starts as soon as it's loaded. It only writes on images created here:
 #   - sda, an ext2 volume of 64 Mb, checked by e2fsck at the end
 #   - sdb, an empty disk of 160 Gb (the file has holes, it uses less than 1 Mb)
+#   - sdc, an empty disk of 64 Mb, that the kernel formats as FAT. It's checked by
+#     fsck.fat at the end, if it's available
 #
-# It needs mke2fs, debugfs and e2fsck. On macOS: brew install e2fsprogs
+# It needs mke2fs, debugfs and e2fsck. On macOS: brew install e2fsprogs dosfstools
 #
 # Usage:
 #   scripts/test-disk.sh [-s] [-v] [-t SECONDS]
@@ -41,7 +43,8 @@ while getopts "svt:h" opt; do
 done
 
 # With homebrew, those tools aren't on the PATH
-for dir in /opt/homebrew/opt/e2fsprogs/sbin /usr/local/opt/e2fsprogs/sbin; do
+for dir in /opt/homebrew/opt/e2fsprogs/sbin /usr/local/opt/e2fsprogs/sbin \
+    /opt/homebrew/sbin /usr/local/sbin; do
     [ -d "$dir" ] && PATH="$PATH:$dir"
 done
 for tool in docker qemu-system-i386 mke2fs debugfs e2fsck; do
@@ -75,11 +78,12 @@ fi
 # The drivers are loaded in this order
 # COPYFILE_DISABLE avoids the "._name" entries added by macOS
 export COPYFILE_DISABLE=1
-cp lib/ata.ko lib/ext2.ko "$OUT/mods/"
-(cd "$OUT/mods" && tar cf ../disk.tar ata.ko ext2.ko disk.ko)
+cp lib/ata.ko lib/ext2.ko lib/vfat.ko "$OUT/mods/"
+(cd "$OUT/mods" && tar cf ../disk.tar ata.ko ext2.ko vfat.ko disk.ko)
 
 dd if=/dev/zero of="$OUT/sda.img" bs=1048576 count=0 seek=64 2>/dev/null
 dd if=/dev/zero of="$OUT/sdb.img" bs=1048576 count=0 seek=163840 2>/dev/null
+dd if=/dev/zero of="$OUT/sdc.img" bs=1048576 count=0 seek=64 2>/dev/null
 echo "Hello from host" >"$OUT/hello.txt"
 mke2fs -q -t ext2 -b 1024 "$OUT/sda.img"
 debugfs -w -R "write $OUT/hello.txt hello.txt" "$OUT/sda.img" >/dev/null 2>&1
@@ -91,6 +95,7 @@ LOG="$OUT/serial.log"
 qemu-system-i386 -kernel bin/kora-i386.krn -initrd "$OUT/disk.tar" \
     -drive "file=$OUT/sda.img,format=raw,if=ide,index=0" \
     -drive "file=$OUT/sdb.img,format=raw,if=ide,index=1" \
+    -drive "file=$OUT/sdc.img,format=raw,if=ide,index=2" \
     -serial "file:$LOG" -display none -no-reboot -net none -smp 2 -m 64 \
     >"$OUT/qemu.log" 2>&1 &
 QEMU=$!
@@ -127,6 +132,14 @@ if ! debugfs -R "ls -l /old" "$OUT/sda.img" 2>/dev/null | grep -q "file0"; then
     exit 1
 fi
 echo "[ OK ] Check of the volume by e2fsck"
+
+if command -v fsck.fat >/dev/null; then
+    if ! fsck.fat -nv "$OUT/sdc.img" >"$OUT/fsck.log" 2>&1; then
+        echo "[FAIL] fsck.fat found errors on the volume, see $OUT/fsck.log"
+        exit 1
+    fi
+    echo "[ OK ] Check of the volume by fsck.fat"
+fi
 
 if grep -aq '\[DONE\] success' "$LOG"; then
     echo "==> Success"

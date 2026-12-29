@@ -22,16 +22,13 @@
 #include <string.h>
 #include <ctype.h>
 #include <errno.h>
-#include <fcntl.h>
+#include <kernel/fcntl.h>
 #include <unistd.h>
 #include <time.h>
 #include "cli-vfs.h"
 
 #ifndef O_BINARY
 # define O_BINARY 0
-#endif
-#ifndef O_NOFOLLOW
-# define O_NOFOLLOW 0x100000
 #endif
 
 #ifdef WIN32
@@ -247,10 +244,26 @@ int do_pwd(vfs_ctx_t *ctx, size_t *param)
         vfs_scavenge(0);
     char buf[4096];
     int ret = vfs_readpath(ctx->fsa, ".", ctx->user, buf, 4096, false);
-    if (ret == 0)
+    if (ret == 0) {
         printf("Pwd: %s\n", buf);
-    else
+        const char *expected = (const char *)param[0];
+        if (expected != NULL && *expected != '\0' && strcmp(expected, buf) != 0)
+            return cli_error("Expected path '%s' and got '%s'\n", expected, buf);
+    } else
         return cli_error("Readlink failure (%d: %s)\n", errno, strerror(errno));
+    return 0;
+}
+
+int do_readlink(vfs_ctx_t *ctx, size_t *param)
+{
+    if (ctx->auto_scavenge)
+        vfs_scavenge(0);
+    char buf[256];
+    int ret = vfs_readlink(ctx->fsa, (char *)param[0], ctx->user, buf, sizeof(buf));
+    if (ret < 0)
+        return cli_error("Error on reading a link (%d: %s)\n", errno, strerror(errno));
+    if (ret != (int)strlen(buf) || strcmp(buf, (char *)param[1]) != 0)
+        return cli_error("Expected target '%s' and got '%s'\n", (char *)param[1], buf);
     return 0;
 }
 
@@ -507,22 +520,22 @@ int do_dd(vfs_ctx_t *ctx, size_t *param)
     if (len == 0)
         len = src_ino->length;
 
+    int ret = 0;
     if (vfs_truncate(dst_ino, len) != 0)
-        return cli_error("Error truncate file at: %s!\n", __func__);
+        ret = cli_error("Error truncate file at: %s!\n", __func__);
 
     xoff_t off = 0;
     xoff_t soff = 0;
     char *buf = malloc(bsz);
-    while (len > 0) {
+    while (len > 0 && ret == 0) {
         int cap = MIN(len, bsz);
         if (src_ino->length > 0 && (xoff_t)cap > src_ino->length - soff)
             cap = (int)(src_ino->length - soff);
 
         if (vfs_read(src_ino, buf, cap, soff, 0) < 0)
-            return cli_error("Error reading file at: %s!\033[0m\n", __func__);
-
-        if (vfs_write(dst_ino, buf, cap, off, 0) < 0)
-            return cli_error("Error writing file at: %s!\n", __func__);
+            ret = cli_error("Error reading file at: %s!\033[0m\n", __func__);
+        else if (vfs_write(dst_ino, buf, cap, off, 0) < 0)
+            ret = cli_error("Error writing file at: %s!\n", __func__);
 
         off += cap;
         soff += cap;
@@ -533,7 +546,7 @@ int do_dd(vfs_ctx_t *ctx, size_t *param)
     free(buf);
     vfs_close_inode(src_ino);
     vfs_close_inode(dst_ino);
-    return 0;
+    return ret;
 }
 
 int do_truncate(vfs_ctx_t *ctx, size_t *param)
@@ -856,7 +869,7 @@ int do_format(vfs_ctx_t *ctx, size_t *param)
         printf("Error during the format operation\n");
 
     vfs_close_fnode(blk);
-    return 0;
+    return ret;
 }
 
 int do_chmod(vfs_ctx_t *ctx, size_t *param)

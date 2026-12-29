@@ -17,7 +17,7 @@
 ; C P U   R O U T I N E S -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
 use32
 
-extern apic_ptr, cpu_kstacks
+extern apic_ptr, cpu_kstacks, cpu_ids
 
 %define KCS 0x8
 %define KDS 0x10
@@ -53,7 +53,7 @@ cpu_no:
 .n:
     mov eax, [eax + 0x20] ; Read APIC ID
     shr eax, 24
-    and eax, 0xf
+    movzx eax, byte [cpu_ids + eax]
     ret
 
 ; -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=

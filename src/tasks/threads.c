@@ -52,6 +52,11 @@ _Noreturn void task_usermode(task_params_t *info)
     void *start = info->func;
     void *stack = (void *)vmsp_map(__current->vmsp, 0, _Mib_, NULL, 0, VMA_STACK | VM_RW);
     __current->ustack = (size_t)stack;
+    void *base = ADDR_OFF(stack, _Mib_ - PAGE_SIZE - info->len);
+    if (stack == NULL || vmsp_check(__current->vmsp, base, PAGE_SIZE + info->len, VM_WR) != 0) {
+        task_params_free(info);
+        task_abort(SIGKILL, true); // No memory to start
+    }
     stack = ADDR_OFF(stack, _Mib_ - sizeof(size_t));
     size_t *args = ADDR_PUSH(stack, ALIGN_UP(info->len, sizeof(void *)));
     memcpy(args, info->params, info->len);

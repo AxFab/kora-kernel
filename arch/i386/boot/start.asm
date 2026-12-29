@@ -18,7 +18,7 @@ global start, _start
 extern code, bss, end
 extern x86_gdt, x86_idt, x86_paging
 extern kstart, serial_early_init
-extern apic_ptr, cpu_kstacks, kready
+extern apic_ptr, cpu_kstacks, cpu_ids, kready
 
 ; Define some constant values
 %define MBOOT_MAGIC1     0x1BADB002
@@ -152,6 +152,7 @@ start32:
 
 
 ; -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
+; Reading an unused port takes about one microsecond
 global x86_delay
 x86_delay:
     push ecx
@@ -160,7 +161,7 @@ x86_delay:
     mov dx, 0x1fc
 .loop:
     in al, dx
-    loopnz .loop
+    loop .loop
     pop edx
     pop ecx
     ret
@@ -188,6 +189,7 @@ x86_cpuid:
     push ebx
     push ecx
     push edx
+    push edi
     mov eax, [ebp + 8]
     mov ecx, [ebp + 12]
     cpuid
@@ -196,6 +198,7 @@ x86_cpuid:
     mov [edi + 4], ebx
     mov [edi + 8], edx
     mov [edi + 12], ecx
+    pop edi
     pop edx
     pop ecx
     pop ebx
@@ -313,7 +316,9 @@ ap_boot:
     mov edi, [apic_ptr]
     mov ecx, [edi + 0x20] ; Read APIC ID
     shr ecx, 24
-    and ecx, 0xf
+    movzx ecx, byte [cpu_ids + ecx]
+    cmp ecx, 0xff
+    je .unknown ; It wasn't on the ACPI table, or there are too many of them
 
     ; Get stack pointer
     mov ebx, [cpu_kstacks]
@@ -322,6 +327,7 @@ ap_boot:
 
     call kready
 
-    sti
+.unknown:
+    cli
     hlt
-    jmp $
+    jmp .unknown

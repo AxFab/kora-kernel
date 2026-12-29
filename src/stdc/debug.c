@@ -25,6 +25,23 @@
 
 const char *ksymbol(void *ip, char *buf, int lg);
 
+#ifdef KORA_KRN
+size_t mmu_read(size_t vaddr);
+#endif
+
+/* An application which crashed can have anything in its registers. We are often
+ * handling a fault already, so check the address rather than causing another. */
+static bool stack_readable(const size_t *bp)
+{
+    if (!IS_ALIGNED((size_t)bp, sizeof(size_t)))
+        return false;
+#ifdef KORA_KRN
+    return mmu_read((size_t)bp) != 0 && mmu_read((size_t)&bp[1]) != 0;
+#else
+    return bp != NULL;
+#endif
+}
+
 void stackdump(size_t frame)
 {
     static const char *pad = "        ";
@@ -47,6 +64,9 @@ void stackdump(size_t frame)
         bp = (size_t *)(bp[0]);
         ksymbol((void *)ip, buf, 30);
         kprintf(KL_DBG, "  0x%x - %s() %s[bp: %x] \n", ip, buf, pad, (size_t)bp);
+
+        if (!stack_readable(bp))
+            break;
 
         // Check we won't change of stack
         if (usermode == 0 && (bp[0] & STACK_MASK) != kstack) {

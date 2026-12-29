@@ -6,8 +6,7 @@ typedef struct pelmt pelmt_t;
 struct path {
     llhead_t list;
     fnode_t *node;
-    bool absolute;
-    bool directory;
+    bool directory; // Ends by a slash
 };
 
 struct pelmt {
@@ -36,91 +35,97 @@ static fnode_t *vfs_release_path(path_t *path, bool keep_node)
     return node;
 }
 
-static path_t *vfs_breakup_path(fs_anchor_t *fsanchor, const char *path)
+/* Cut a path into its names, a slash at the end asks for a directory */
+static int vfs_split(const char *str, llhead_t *list, bool *directory)
 {
-    pelmt_t *el;
-    path_t *pl = kalloc(sizeof(path_t));
-    pl->node = vfs_open_fnode(*path == '/' ? fsanchor->root : fsanchor->pwd);
-
-    while (*path) {
-        while (*path == '/')
-            path++;
-        if (*path == '\0') {
-            pl->directory = true;
-            break;
+    for (;;) {
+        while (*str == '/')
+            str++;
+        if (*str == '\0') {
+            *directory = true; // Only for those with a slash at the end
+            return 0;
         }
 
         int s = 0;
-        while (path[s] != '/' && path[s] != '\0')
+        while (str[s] != '/' && str[s] != '\0')
             s++;
-
-        if (s >= 256) {
-            errno = ENAMETOOLONG;
-            vfs_release_path(pl, false);
-            return NULL;
-        }
-
-        if (s == 1 && path[0] == '.') {
-            path += s;
-            continue;
-        } else if (s == 2 && path[0] == '.' && path[1] == '.') {
-            // This cancels the previous name, but not another `..`
-            el = ll_last(&pl->list, pelmt_t, node);
-            if (el != NULL && strcmp(el->name, "..") != 0) {
-                ll_remove(&pl->list, &el->node);
-                kfree(el);
-                path += s;
-                continue;
-                //errno = EPERM;
-                //vfs_release_path(pl, false);
-                //return NULL;
-            }
-        }
-
-        el = kalloc(sizeof(pelmt_t) + s + 1);
-        memcpy(el->name, path, s);
-        el->name[s] = '\0';
-        ll_push_back(&pl->list, &el->node);
-        path += s;
-    }
-
-    return pl;
-}
-
-static int vfs_concatpath(const char *lnk, path_t *path)
-{
-    if (*lnk == '/') {
-        // TODO -- Reset node!!!
-        errno = EIO;
-        return -1;
-    }
-
-    llhead_t plist = INIT_LLHEAD;
-    while (*lnk) {
-        int s = 0;
-        while (lnk[s] != '/' && lnk[s] != '\0')
-            s++;
-
         if (s >= 256) {
             errno = ENAMETOOLONG;
             return -1;
         }
-        if (s == 0) {
-            lnk++;
-            continue;
-        }
 
-        pelmt_t *el = kalloc(sizeof(pelmt_t) + s + 1);
-        memcpy(el->name, lnk, s);
-        el->name[s] = '\0';
-        ll_push_back(&plist, &el->node);
-        lnk += s;
+        if (s != 1 || str[0] != '.') {
+            pelmt_t *el = kalloc(sizeof(pelmt_t) + s + 1);
+            memcpy(el->name, str, s);
+            el->name[s] = '\0';
+            ll_push_back(list, &el->node);
+        } else
+            *directory = true;
+        str += s;
+        if (*str == '\0')
+            return 0;
+        *directory = false;
+    }
+}
+
+static path_t *vfs_breakup_path(fs_anchor_t *fsanchor, const char *str)
+{
+    path_t *path = kalloc(sizeof(path_t));
+    splock_lock(&fsanchor->lock);
+    path->node = vfs_open_fnode(*str == '/' ? fsanchor->root : fsanchor->pwd);
+    splock_unlock(&fsanchor->lock);
+    if (vfs_split(str, &path->list, &path->directory) != 0) {
+        vfs_release_path(path, false);
+        return NULL;
+    }
+    return path;
+}
+
+/* Replace the link by its target: its names come before those left on the path */
+static int vfs_follow(fs_anchor_t *fsanchor, path_t *path, inode_t *ino, int *links)
+{
+    if ((*links)++ > 25) {
+        errno = ELOOP;
+        return -1;
     }
 
-    while (plist.count_ > 0) {
-        pelmt_t *el = ll_dequeue(&plist, pelmt_t, node);
-        ll_enqueue(&path->list, &el->node);
+    char *target = kalloc(PAGE_SIZE);
+    if (vfs_readsymlink(ino, target, PAGE_SIZE) < 0) {
+        kfree(target);
+        errno = EIO;
+        return -1;
     }
+
+    target[PAGE_SIZE - 1] = '\0';
+    bool absolute = *target == '/';
+    bool empty = *target == '\0';
+    bool last = path->list.count_ == 0;
+    bool directory = false;
+    llhead_t names = INIT_LLHEAD;
+    int ret = empty ? 0 : vfs_split(target, &names, &directory);
+    kfree(target);
+    while (names.count_ > 0) {
+        pelmt_t *el = itemof(ll_pop_back(&names), pelmt_t, node);
+        if (ret == 0)
+            ll_push_front(&path->list, &el->node);
+        else
+            kfree(el);
+    }
+    if (empty)
+        errno = ENOENT;
+    if (ret != 0 || empty)
+        return -1;
+    if (last && directory)
+        path->directory = true;
+
+    fnode_t *node = path->node;
+    if (absolute) {
+        splock_lock(&fsanchor->lock);
+        path->node = vfs_open_fnode(fsanchor->root);
+        splock_unlock(&fsanchor->lock);
+    } else
+        path->node = vfs_open_fnode(node->parent);
+    vfs_close_fnode(node);
     return 0;
 }
 
@@ -140,127 +145,80 @@ EXPORT_SYMBOL(vfs_inokey, 0);
 
 int vfs_lookup(fnode_t *node);
 
-static int vfs_check_dir_inode(path_t *path, user_t *user, int *links, char **lnk_buf)
+/* Go one step further on the path */
+static int vfs_walk(fs_anchor_t *fsanchor, path_t *path, user_t *user, int *links)
 {
+    if (vfs_lookup(path->node) != 0)
+        return -1;
     inode_t *ino = vfs_inodeof(path->node);
-    if (ino->type == FL_LNK) {
-        if ((*links)++ > 25) {
-            errno = ELOOP;
-            vfs_close_inode(ino);
-            return -1;
-        }
+    if (ino == NULL)
+        return -1;
 
-        if (*lnk_buf == NULL)
-            *lnk_buf = kalloc(PAGE_SIZE);
-        vfs_readsymlink(ino, *lnk_buf, PAGE_SIZE);
-        if (vfs_concatpath(*lnk_buf, path) != 0) {
-            vfs_close_inode(ino);
-            return -1;
-        }
-        fnode_t *node = vfs_open_fnode(path->node->parent);
-        vfs_close_fnode(path->node);
-        path->node = node;
-    } else if (ino->type != FL_DIR) {
+    int ret = -1;
+    if (ino->type == FL_LNK) {
+        ret = vfs_follow(fsanchor, path, ino, links);
+        vfs_close_inode(ino);
+        return ret;
+    }
+
+    fnode_t *node = path->node;
+    if (ino->type != FL_DIR)
         errno = ENOTDIR;
-        vfs_close_inode(ino);
-        return -1;
-    } else if (vfs_access(ino, user, VM_EX) != 0) {
+    else if (vfs_access(ino, user, VM_EX) != 0)
         errno = EACCES;
-        vfs_close_inode(ino);
-        return -1;
+    else {
+        ret = 0;
+        pelmt_t *el = itemof(ll_pop_front(&path->list), pelmt_t, node);
+        if (strcmp(el->name, "..") != 0)
+            path->node = vfs_fsnode_from(node, el->name);
+        else if (node != fsanchor->root && node->parent != NULL)
+            path->node = vfs_open_fnode(node->parent);
+        else
+            path->node = vfs_open_fnode(node); // The root is its own parent
+        kfree(el);
+        vfs_close_fnode(node);
     }
     vfs_close_inode(ino);
-    return 0;
+    return ret;
 }
 
+/* Find the node of a path. If it has to be resolved, the file must exist.
+ * With `follow` a link is replaced by its target, even when that one is missing
+ * and doesn't have to be resolved. */
 fnode_t *vfs_search(fs_anchor_t *fsanchor, const char *pathname, user_t *user, bool resolve, bool follow)
 {
-    char *lnk_buf = NULL;
     might_sleep();
     path_t *path = vfs_breakup_path(fsanchor, pathname);
     if (path == NULL)
         return NULL;
-    else if (path->list.count_ == 0) {
-        if (path->node->mode != FN_OK) {
-            if (vfs_lookup(path->node) != 0)
-                return vfs_release_path(path, false);
-        }
-        assert(path->node->mode == FN_OK);
-        return vfs_release_path(path, true);
-    }
 
     int links = 0;
     for (;;) {
-        if (vfs_lookup(path->node) != 0) {
-            if (lnk_buf != NULL)
-                kfree(lnk_buf);
-            return vfs_release_path(path, false);
-        }
-
-        if (vfs_check_dir_inode(path, user, &links, &lnk_buf) != 0) {
-            if (lnk_buf != NULL)
-                kfree(lnk_buf);
-            return vfs_release_path(path, false);
-        }
-
-        pelmt_t *el = itemof(ll_pop_front(&path->list), pelmt_t, node);
-        assert(el != NULL);
-
-        if (strcmp(el->name, "..") == 0) {
-            if (path->node == fsanchor->root) {
-                errno = EPERM;
-                if (lnk_buf != NULL)
-                    kfree(lnk_buf);
+        while (path->list.count_ > 0) {
+            if (vfs_walk(fsanchor, path, user, &links) != 0)
                 return vfs_release_path(path, false);
-            }
-            fnode_t *node = vfs_open_fnode(path->node->parent);
-            vfs_close_fnode(path->node);
-            path->node = node;
-        } else {
-            fnode_t *node = vfs_fsnode_from(path->node, el->name);
-            vfs_close_fnode(path->node);
-            path->node = node;
         }
 
-        kfree(el);
-        if (path->list.count_ == 0) {
-            if (resolve) {
-                if (vfs_lookup(path->node) != 0) {
-                    if (lnk_buf != NULL)
-                        kfree(lnk_buf);
-                    return vfs_release_path(path, false);
-                }
-                assert(path->node->mode == FN_OK);
-            }
-            if (resolve && follow) {
-                inode_t *ino = path->node->ino;
-                if (ino->type == FL_LNK) {
-                    if (links++ > 25) {
-                        errno = ELOOP;
-                        if (lnk_buf != NULL)
-                            kfree(lnk_buf);
-                        return vfs_release_path(path, false);
-                    }
-
-                    if (lnk_buf == NULL)
-                        lnk_buf = kalloc(PAGE_SIZE);
-                    vfs_readsymlink(ino, lnk_buf, PAGE_SIZE);
-                    fnode_t *node = vfs_open_fnode(path->node->parent);
-                    vfs_close_fnode(path->node);
-                    path->node = node;
-                    if (vfs_concatpath(lnk_buf, path) != 0) {
-                        if (lnk_buf != NULL)
-                            kfree(lnk_buf);
-                        return vfs_release_path(path, false);
-                    }
-                    continue;
-                }
-            }
-            if (lnk_buf != NULL)
-                kfree(lnk_buf);
+        if (!resolve && !follow)
             return vfs_release_path(path, true);
-        }
 
+        inode_t *ino = vfs_lookup(path->node) == 0 ? vfs_inodeof(path->node) : NULL;
+        if (ino == NULL) {
+            if (!resolve)
+                errno = 0;
+            return vfs_release_path(path, !resolve);
+        }
+        bool link = ino->type == FL_LNK && (follow || path->directory);
+        int ret = link ? vfs_follow(fsanchor, path, ino, &links) : 0;
+        if (!link && path->directory && ino->type != FL_DIR) {
+            errno = ENOTDIR;
+            ret = -1;
+        }
+        vfs_close_inode(ino);
+        if (ret != 0)
+            return vfs_release_path(path, false);
+        if (!link)
+            return vfs_release_path(path, true);
     }
 }
 

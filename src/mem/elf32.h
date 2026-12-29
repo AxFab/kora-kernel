@@ -18,7 +18,6 @@
  *   - - - - - - - - - - - - - - -
  */
 #include <kernel/dlib.h>
-#include <kernel/blkmap.h>
 #include <kernel/errno.h>
 #include <string.h>
 
@@ -87,52 +86,26 @@ PACK(struct elf_sym32
 PACK(struct elf_reloc32
 {
     uint32_t offset;
-    uint32_t type:4;
-    uint32_t unused: 4;
+    uint32_t type:8;
     uint32_t symbol:24;
 });
 
-PACK(struct elf_dynamic
+/* What we need from the dynamic section. The addresses are virtual ones. */
+struct elf_dynamic
 {
-    uint32_t unused0;
-    uint32_t unused1;
-    uint32_t plt_rel_sz;
-    uint32_t plt_got;
-    uint32_t hash;
-    uint32_t str_tab;
-    uint32_t sym_tab;
-    uint32_t rela;
-    uint32_t rela_sz;
-    uint32_t rela_ent;
-    uint32_t str_sz;
-    uint32_t sym_ent;
-    uint32_t init;
-    uint32_t fini;
-    uint32_t soname;
-    uint32_t rpath;
-    uint32_t symbolic;
-    uint32_t rel;
-    uint32_t rel_sz;
-    uint32_t rel_ent;
-    uint32_t plt_rel;
-    uint32_t debug;
-    uint32_t text_rel;
-    uint32_t jmp_rel;
-    uint32_t reserved0;
-    uint32_t init_array;
-    uint32_t fini_array;
-    uint32_t init_array_sz;
-    uint32_t fini_array_sz;
-    uint32_t reserved1;
-    uint32_t reserved2;
-    uint32_t reserved3;
-});
-
-typedef struct elf_string_helper elf_string_helper_t;
-struct elf_string_helper
-{
-    blkmap_t *bkm;
-    size_t offset;
+    size_t hash;
+    size_t str_tab;
+    size_t str_sz;
+    size_t sym_tab;
+    size_t sym_ent;
+    size_t rel;
+    size_t rel_sz;
+    size_t rel_ent;
+    size_t jmp_rel;
+    size_t plt_rel_sz;
+    size_t init;
+    size_t fini;
+    bool rela;
 };
 
 #define ELF_TYPE_EXEC  2
@@ -156,6 +129,24 @@ struct elf_string_helper
 #define SHT_NOBITS   8
 #define SHT_REL      9
 
-#define ELF_DYN_NEEDED  1
+#define SHT_DYNSYM  11
 
-int elf_parse(dlib_t *lib, blkmap_t *bkm);
+#define ELF_SHN_UNDEF 0
+#define ELF_SHN_ABS 0xfff1
+
+#define ELF_DYN_NULL  0
+#define ELF_DYN_NEEDED  1
+#define ELF_DYN_PLTRELSZ  2
+#define ELF_DYN_HASH  4
+#define ELF_DYN_STRTAB  5
+#define ELF_DYN_SYMTAB  6
+#define ELF_DYN_RELA  7
+#define ELF_DYN_STRSZ  10
+#define ELF_DYN_SYMENT  11
+#define ELF_DYN_INIT  12
+#define ELF_DYN_FINI  13
+#define ELF_DYN_REL  17
+#define ELF_DYN_RELSZ  18
+#define ELF_DYN_RELENT  19
+#define ELF_DYN_JMPREL  23
+

@@ -57,36 +57,45 @@ static inline uint8_t cmos_rd(uint8_t idx)
 //     outb(CMOS_DATA, val);
 // }
 
+/* Read the registers, without any conversion */
 static inline void cmos_read_tm(struct tm *date)
 {
     do {
-        outb(CMOS_CMD, 0x0A);
+        outb(CMOS_CMD, RTC_REGISTER_A);
     } while (inb(CMOS_DATA) & 0x80);
 
-    date->tm_sec = BCD2DEC(cmos_rd(RTC_SECONDS));
-    date->tm_min = BCD2DEC(cmos_rd(RTC_MINUTES));
-    int hour = cmos_rd(RTC_HOURS);
-    date->tm_hour = BCD2DEC(hour & 0x7F) | (hour & 0x80);
-    date->tm_wday = BCD2DEC(cmos_rd(RTC_DAY_WEEK));
-    date->tm_mday = BCD2DEC(cmos_rd(RTC_DAY_MONTH));
-    date->tm_mon = BCD2DEC(cmos_rd(RTC_MONTH));
-    date->tm_year = CURRENT_CENTURY * 100 + BCD2DEC(cmos_rd(RTC_YEAR));
+    date->tm_sec = cmos_rd(RTC_SECONDS);
+    date->tm_min = cmos_rd(RTC_MINUTES);
+    date->tm_hour = cmos_rd(RTC_HOURS);
+    date->tm_wday = cmos_rd(RTC_DAY_WEEK);
+    date->tm_mday = cmos_rd(RTC_DAY_MONTH);
+    date->tm_mon = cmos_rd(RTC_MONTH);
+    date->tm_year = cmos_rd(RTC_YEAR);
 }
 
 static inline void cmos_fix_tm(struct tm *date)
 {
     int regB = cmos_rd(RTC_REGISTER_B);
-    /* Convert 12 hour clock to 24 hour clock */
-    if (!(regB & 0x02) && (date->tm_hour & 0x80))
-        date->tm_hour = ((date->tm_hour & 0x7F) + 12) % 24;
+    bool pm = date->tm_hour & 0x80;
+    date->tm_hour &= 0x7F;
+    if (!(regB & 0x04)) {
+        date->tm_sec = BCD2DEC(date->tm_sec);
+        date->tm_min = BCD2DEC(date->tm_min);
+        date->tm_hour = BCD2DEC(date->tm_hour);
+        date->tm_wday = BCD2DEC(date->tm_wday);
+        date->tm_mday = BCD2DEC(date->tm_mday);
+        date->tm_mon = BCD2DEC(date->tm_mon);
+        date->tm_year = BCD2DEC(date->tm_year);
+    }
+    /* Convert 12 hour clock to 24 hour clock, where midnight and noon are 12 */
+    if (!(regB & 0x02))
+        date->tm_hour = date->tm_hour % 12 + (pm ? 12 : 0);
 
     date->tm_yday = 0;
     date->tm_isdst = 0;
-    date->tm_year -= 1900;
+    date->tm_year += CURRENT_CENTURY * 100 - 1900;
     date->tm_mon--;
-    date->tm_wday--;
-
-    date->tm_wday = date->tm_wday % 7;
+    date->tm_wday = (date->tm_wday + 6) % 7;
 }
 
 xtime_t rtc_time()

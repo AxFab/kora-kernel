@@ -33,6 +33,7 @@ void module_init();
 void cpu_setup(sys_info_t *);
 void arch_init();
 _Noreturn void kloader();
+_Noreturn void memory_deamon();
 
 sys_info_t sysinfo;
 #ifndef _VTAG_
@@ -61,6 +62,7 @@ void kstart()
     arch_init();
 
     task_start("kloader", kloader, NULL);
+    task_start("memory", memory_deamon, NULL);
 
     sysinfo.is_ready = 1;
     irq_zero();
@@ -80,6 +82,19 @@ void kready()
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
 
+/* Load all the pages of a module now: its code is used by interruptions, and by
+ * tasks which hold a lock. They can't wait for a file. */
+static int kloader_load_pages(dlib_t *mlib)
+{
+    dlsection_t *sec;
+    for ll_each(&mlib->sections, sec, dlsection_t, node) {
+        int flags = VM_RD | (sec->rights & VM_WR);
+        if (vmsp_check(__mmu.kspace, (void *)(mlib->base + sec->offset), sec->length, flags) != 0)
+            return -1;
+    }
+    return 0;
+}
+
 static int kloader_open_module(const char *name, inode_t *ino)
 {
     dlproc_t *proc = __mmu.kspace->proc;
@@ -95,13 +110,13 @@ static int kloader_open_module(const char *name, inode_t *ino)
 
     // Resolve symbols
     if (dlib_resolve(&proc->symbols_map, mlib) != 0) {
-        // Missing symbols
+        dlib_clean(proc, mlib); // Missing symbols
         return -1;
     }
 
     // Map section of library
     if (dlib_rebase(__mmu.kspace, &proc->symbols_map, mlib) != 0) {
-        // Missing memory space
+        dlib_clean(proc, mlib); // Missing memory space
         return -1;
     }
 
@@ -111,13 +126,14 @@ static int kloader_open_module(const char *name, inode_t *ino)
     kmodule_t *module = NULL;
     for ll_each(&mlib->intern_symbols, symbol, dlsym_t, node)
     {
-        if (memcmp(symbol->name, "kmodule_", 8) == 0) {
+        if (strncmp(symbol->name, "kmodule_", 8) == 0) {
             // TODO -- Check version
             module = (kmodule_t *)symbol->address;
             break;
         }
     }
-    if (module == NULL) {
+    if (module == NULL || kloader_load_pages(mlib) != 0) {
+        vmsp_unmap(__mmu.kspace, mlib->base, mlib->length);
         dlib_clean(proc, mlib);
         return -1;
     }

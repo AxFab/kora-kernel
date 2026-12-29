@@ -35,18 +35,19 @@ long sys_fstat(const char *path, struct filemeta *meta, int flags)
     if (vmsp_check(__current->vmsp, meta, sizeof(struct filemeta), VM_WR) != 0)
         return -1;
 
-    fnode_t *node = vfs_search(__current->fsa, path, NULL, true, true);
-    if (node == NULL)
+    inode_t *ino = vfs_search_ino(__current->fsa, path, __current->user, true);
+    if (ino == NULL)
         return -1;
 
-    meta->ino = node->ino->no;
-    meta->ftype = node->ino->type;
-    meta->size = node->ino->length;
-    meta->ctime = node->ino->ctime;
-    meta->mtime = node->ino->mtime;
-    meta->atime = node->ino->atime;
-    meta->btime = node->ino->btime;
-    vfs_close_fnode(node);
+    meta->ino = ino->no;
+    meta->ftype = ino->type;
+    meta->size = ino->length;
+    meta->ctime = ino->ctime;
+    meta->mtime = ino->mtime;
+    meta->atime = ino->atime;
+    meta->btime = ino->btime;
+    vfs_close_inode(ino);
+    errno = 0;
     return 0;
 }
 
@@ -58,6 +59,8 @@ long sys_pipe(int *fds, int flags)
     if (vmsp_check(__current->vmsp, fds, 2 * sizeof(int), VM_WR) != 0)
         return -1;
 
+    if (page_require(1) != 0)
+        return -1;
     inode_t *ino = vfs_pipe();
     if (ino == NULL)
         return -1;
@@ -66,12 +69,19 @@ long sys_pipe(int *fds, int flags)
 
     // Parse oflags (flags)
     file_t *reader = file_from_inode(ino, VM_RD | oflags);
-    fds[0] = resx_put(__current->fset, RESX_FILE, reader, (void *)file_close);
-
     file_t *writer = file_from_inode(ino, VM_WR | oflags);
-    fds[1] = resx_put(__current->fset, RESX_FILE, writer, (void *)file_close);
-
     vfs_close_inode(ino);
+
+    int rd = resx_put(__current->fset, RESX_FILE, reader, (void *)file_close);
+    int wr = resx_put(__current->fset, RESX_FILE, writer, (void *)file_close);
+    if (rd < 0 || wr < 0) {
+        if (rd >= 0)
+            resx_remove(__current->fset, rd);
+        errno = EMFILE;
+        return -1;
+    }
+    fds[0] = rd;
+    fds[1] = wr;
     return 0;
 }
 
@@ -106,10 +116,13 @@ int sys_mkfs(const char *device, const char *fstype, const char *options, int fl
     if (blk->type != FL_BLK && blk->type != FL_REG) {
         // "We can only format block devices\n";
         vfs_close_inode(blk);
+        errno = ENOTBLK;
         return -1;
     }
 
-    int ret = vfs_format(fstype, blk, options);
+    int ret = vfs_format(fstype, blk, options ? options : "");
+    int err = errno;
     vfs_close_inode(blk);
+    errno = err;
     return ret;
 }

@@ -26,6 +26,8 @@
 
 #define FILENAME_MAX 255
 #define ISOFS_SECTOR_SIZE  2048
+#define ISOFS_MAX_DESCRIPTORS  64
+#define ISOFS_ROOT_INO  1 /* The others are the places of their records */
 
 /* Identificators for volume descriptors */
 #define ISOFS_STD_ID1    0x30444300
@@ -38,45 +40,61 @@
 
 typedef struct ISOFS_entry ISOFS_entry_t;
 typedef struct ISOFS_descriptor ISOFS_descriptor_t;
-typedef struct ISOFS_entry_extra ISOFS_entry_extra_t;
+typedef struct ISOFS_susp ISOFS_susp_t;
+typedef struct ISOFS_file ISOFS_file_t;
 typedef struct ISO_info ISO_info_t;
-typedef struct ISO_dirctx ISO_dirctx_t;
 
-#define ISOFS_nextEntry(e)  ((ISOFS_entry_t*)&(((char*)(e))[(e)->lengthRecord]));
 
 /* Structure of a Directory entry in isofs FS */
 PACK(struct ISOFS_entry {
     uint8_t lengthRecord;
-    char extLengthRecord;
-    int locExtendLE;
+    uint8_t extLengthRecord;
+    uint32_t locExtendLE;
     int locExtendBE;
-    int dataLengthLE;
+    uint32_t dataLengthLE;
     int dataLengthBE;
-    char recordYear;
-    char recordMonth;
-    char recordDay;
-    char recordHour;
-    char recordMinute;
-    char recordSecond;
+    uint8_t recordYear;
+    uint8_t recordMonth;
+    uint8_t recordDay;
+    uint8_t recordHour;
+    uint8_t recordMinute;
+    uint8_t recordSecond;
     char recordTimelag;
-    char fileFlag;
-    char fileUnitSize;
-    char gapSize;
+    uint8_t fileFlag;
+    uint8_t fileUnitSize;
+    uint8_t gapSize;
     short volSeqNumLE;
     short volSeqNumBE;
-    char lengthFileId;
+    uint8_t lengthFileId;
     char fileId[1];
 });
 
-/* Can't find on the spec, only way to get the filename ! */
-PACK(struct ISOFS_entry_extra {
-    uint16_t pm; // 50 58  (PX)
-    uint16_t r1[21];
-    uint16_t r2[2];
-    uint32_t r3[4];
-    uint8_t r4[3];
-    uint8_t filename[1];
+/* Entries of the "System Use Sharing Protocol", they follow the name of the file.
+ * The extension Rock Ridge uses them for the names and the modes of UNIX. */
+PACK(struct ISOFS_susp {
+    char sign[2];
+    uint8_t length;
+    uint8_t version;
+    uint8_t data[1];
 });
+
+#define ISOFS_NM_CONTINUE 1 /* The name goes on with the next entry */
+#define ISOFS_SL_CONTINUE 1
+#define ISOFS_SL_CURRENT 2
+#define ISOFS_SL_PARENT 4
+#define ISOFS_SL_ROOT 8
+
+/* Content of a directory record */
+struct ISOFS_file {
+    unsigned no;
+    unsigned lba;
+    unsigned length;
+    int mode; // Type and mode of UNIX, zero without Rock Ridge
+    bool directory;
+    time_t time;
+    char name[256];
+    char link[256];
+};
 
 /* Structure of the Primary volume descriptor in isofs FS */
 PACK(struct ISOFS_descriptor {
@@ -124,20 +142,12 @@ PACK(struct ISOFS_descriptor {
 struct ISO_info {
     time_t created;
     bool bootable;
-    int lbaroot;
-    int lgthroot;
+    uint32_t lbaroot;
+    uint32_t lgthroot;
     int sectorCount;
     int sectorSize;
     char name[128];
     atomic_int rcu;
-};
-
-struct ISO_dirctx {
-    size_t off;
-    size_t lba;
-    size_t map_lba;
-    uint8_t *map_ptr;
-    uint8_t *base;
 };
 
 #endif  /* _SRC_ISOFS_H */

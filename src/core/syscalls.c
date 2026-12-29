@@ -201,8 +201,7 @@ long irq_syscall(unsigned no, long a1, long a2, long a3, long a4, long a5)
 
     if (info == NULL || info->scall == NULL) {
         kprintf(-1, "Task.%d] Unknown syscall %d\n", task->pid, no);
-        task_stop(-1);
-        scheduler_switch(TS_ZOMBIE);
+        errno = ENOSYS;
         return -1;
     }
 

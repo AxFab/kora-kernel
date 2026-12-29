@@ -156,8 +156,8 @@ Creates a named entry in the device namespace (visible under `/dev` via
 
 | Driver | Type | Status |
 |---|---|---|
-| `ext2` | Read/write | Mostly complete; known issue with files > 12 blocks |
-| `vfat` | Read/write | Short names only; directory extension incomplete |
+| `ext2` | Read/write | Working; no rollback when an operation fails half-way |
+| `vfat` | Read/write | Working: FAT12, FAT16 and FAT32, long names, format; no links |
 | `isofs` | Read-only | Working |
 | `tarfs` | Read-only (in-memory) | Working — used for initial ramdisk |
 | `devfs` | Synthetic | Working — populates `/dev` |
@@ -175,9 +175,6 @@ empty the reader blocks.  Auto-extension to 64 KB is noted as a TODO.
 
 ## Known issues
 
-- Fnode LRU scavenging policy is not defined (cache grows without bound).
 - Device teardown (`vfs_rmdev`) is incomplete.
-- `sys_opendir` syscall is not wired in the dispatch table.
-- ext2 files longer than 12 direct blocks (>48 KB on a 4 KB block
-  filesystem) have known reliability issues.
-- VFAT long filenames (LFN) are not supported.
+- The partitions (`parts.c`) are disabled.
+- Programs have no system call to create, rename or remove a directory entry.

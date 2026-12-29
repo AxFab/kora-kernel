@@ -22,8 +22,8 @@
 
 static void *blk_map_(blkmap_t *map, size_t no, int rights)
 {
-    xoff_t roff = no * map->block;
-    xoff_t moff = ALIGN_DW(roff, map->msize);
+    xoff_t roff = (xoff_t)no * map->block;
+    xoff_t moff = roff & ~(xoff_t)(map->msize - 1);
     if (map->ptr == NULL || map->off != moff || map->rights != rights) {
         if (map->ptr != NULL)
             kunmap(map->ptr, map->msize);

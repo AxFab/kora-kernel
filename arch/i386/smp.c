@@ -55,8 +55,10 @@ void x86_set_cr3(size_t cr3);
 static struct smp_cpu smp[SMP_MAX];
 static atomic_int smp_count = 0;
 
-static void ipi_send(uint32_t dest, uint32_t command)
+/* The destination is only used without any shorthand */
+static void ipi_send(int no, uint32_t command)
 {
+    uint32_t dest = ksys()->cpu_table[no].id;
     while (apic_ptr[APIC_ICR_LOW] & ICR_PENDING)
         atomic_break();
     apic_ptr[APIC_ICR_HIGH] = dest << 24;

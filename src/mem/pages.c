@@ -19,6 +19,7 @@
  */
 #include <kernel/memory.h>
 #include <kernel/tasks.h>
+#include <kernel/vfs.h>
 #include <kora/mcrs.h>
 #include <kora/llist.h>
 #include <kora/splock.h>
@@ -130,8 +131,37 @@ size_t page_new()
 		return idx * PAGE_SIZE;
 	}
 
-	kprintf(KL_ERR, "Error, no more pages available\n");
-	for (;;);
+	// Even the pages kept for the kernel are used, see page_alloc()
+	assert("no more pages available" == NULL);
+	return 0;
+}
+
+/* Pages which are only for the kernel, it can't do anything without them */
+static long page_reserve(void)
+{
+	return MIN(MAX((long)__mmu.pages_amount / 32, 64), 1024);
+}
+
+/* Check there is enough memory to do what an application asks for. The caches
+ * are reduced if required, so the caller can't hold any lock. */
+int page_require(size_t count)
+{
+	for (;;) {
+		long missing = page_reserve() + (long)count - __mmu.free_pages;
+		if (missing <= 0)
+			return 0;
+		if (block_scavenge(MAX(missing, 32)) == 0) {
+			errno = ENOMEM;
+			return -1;
+		}
+	}
+}
+
+/* Allocate a page for an application or a cache. Unlike page_new() it returns
+ * zero without enough memory, the last pages are for the kernel. */
+size_t page_alloc(void)
+{
+	return page_require(1) == 0 ? page_new() : 0;
 }
 
 

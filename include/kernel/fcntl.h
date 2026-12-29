@@ -25,6 +25,11 @@
 
 #include <fcntl.h>
 
+/* macOS defines it or not depending on the headers included before, so the files
+ * wouldn't agree on the value. Use our own, it's never given to the host. */
+#undef O_NOFOLLOW
+#define O_NOFOLLOW 0x40000000
+
 #else
 
 #include <bits/io.h>

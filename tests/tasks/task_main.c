@@ -106,6 +106,8 @@ void kunmap(void *addr, size_t len) { }
 
 const char *ksymbol(size_t ptr, char *buf, size_t len) { return buf; }
 
+int vmsp_check(vmsp_t *vmsp, const void *ptr, size_t len, int flags) { return 0; }
+
 int vmsp_unmap(vmsp_t *vmsp, size_t base, size_t length) { return 0; }
 
 size_t vmsp_map(vmsp_t *vmsp, size_t address, size_t length, void *ptr, xoff_t offset, int flags) { return 0; }
@@ -190,7 +192,7 @@ void scheduler_init(void);
 
 int resx_put(streamset_t *strms, int type, void *data, void(*close)(void *));
 
-void *resx_get(streamset_t *strms, int type, int handle);
+void *resx_open(streamset_t *strms, int type, int handle, void *(*open)(void *));
 
 int resx_remove(streamset_t *strms, int handle);
 

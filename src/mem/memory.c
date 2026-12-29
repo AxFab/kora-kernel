@@ -18,8 +18,7 @@
  *   - - - - - - - - - - - - - - -
  */
 #include <kernel/memory.h>
-// #include <kernel/cpu.h>
-// #include <kernel/vfs.h>
+#include <kernel/vfs.h>
 #include <kora/mcrs.h>
 #include <assert.h>
 #include <kernel/errno.h>
@@ -93,45 +92,22 @@ void memory_info()
     kprintf(KL_DBG, "MemUsed:       %9s (%dK)\n", sztoa((__mmu.pages_amount - __mmu.free_pages) * PAGE_SIZE), (__mmu.pages_amount - __mmu.free_pages) * 4);
 }
 
-// Buffers:           53664 kB
-// Cached:           862688 kB
-// SwapCached:            0 kB
-// Active:           879112 kB
-// Inactive:         768040 kB
-// Active(anon):     693192 kB
-// Inactive(anon):   237184 kB
-// Active(file):     185920 kB
-// Inactive(file):   530856 kB
-// Unevictable:          32 kB
-// Mlocked:              32 kB
-// SwapTotal:       4192252 kB
-// SwapFree:        4192252 kB
-// Dirty:                 0 kB
-// Writeback:             0 kB
-// AnonPages:        730876 kB
-// Mapped:           224552 kB
-// Shmem:            199580 kB
-// Slab:              80548 kB
-// SReclaimable:      51596 kB
-// SUnreclaim:        28952 kB
-// KernelStack:        5680 kB
-// PageTables:        19408 kB
-// NFS_Unstable:          0 kB
-// Bounce:                0 kB
-// WritebackTmp:          0 kB
-// CommitLimit:     8241420 kB
-// Committed_AS:    2872492 kB
-// VmallocTotal:   34359738367 kB
-// VmallocUsed:           0 kB
-// VmallocChunk:          0 kB
-// HardwareCorrupted:     0 kB
-// AnonHugePages:         0 kB
-// ShmemHugePages:        0 kB
-// ShmemPmdMapped:        0 kB
-// HugePages_Total:       0
-// HugePages_Free:        0
-// HugePages_Rsvd:        0
-// HugePages_Surp:        0
-// Hugepagesize:       2048 kB
-// DirectMap4k:       78604 kB
-// DirectMap2M:     8228864 kB
+#ifdef KORA_KRN
+/* Names of files we remember for the next time they are opened */
+#define FNODES_MAX 1024
+
+/* Reduce the caches before to miss some memory. The pages of the files can be
+ * released at any time (see page_require), but not the names and the inodes: a
+ * driver might be called, so we can't have any lock. */
+_Noreturn void memory_deamon()
+{
+    for (;;) {
+        sleep_timer(500 * 1000);
+        if (page_require(__mmu.pages_amount / 16) != 0)
+            vfs_scavenge(64);
+        int names = __vfs_share->fnode_llru.count_;
+        if (names > FNODES_MAX)
+            vfs_scavenge(names - FNODES_MAX * 3 / 4);
+    }
+}
+#endif

@@ -27,8 +27,6 @@
 #include <kernel/mman.h>
 #include <bits/io.h>
 
-#define DUP_MAX 1024 // Highest descriptor someone can ask
-
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
 long sys_open(const char *path, int flags, int mode)
@@ -74,11 +72,9 @@ long sys_readdir(int fd, char *buf, size_t len)
     if (vmsp_check(__current->vmsp, buf, len, VM_WR) != 0)
         return -1;
 
-    diterator_t *ctx = resx_get(__current->fset, RESX_DIR, fd);
-    if (ctx == NULL) {
-        errno = EBADF;
+    diterator_t *ctx = resx_open(__current->fset, RESX_DIR, fd, (void *)vfs_sharedir);
+    if (ctx == NULL)
         return -1;
-    }
 
     int count = 0;
     char name[256];
@@ -88,7 +84,8 @@ long sys_readdir(int fd, char *buf, size_t len)
             break;
 
         struct dirent *entry = (void *)buf;
-        strncpy(entry->d_name, name, 256);
+        strncpy(entry->d_name, name, sizeof(entry->d_name) - 1);
+        entry->d_name[sizeof(entry->d_name) - 1] = '\0';
         entry->d_ino = ino->no;
         entry->d_off = 0;
         entry->d_reclen = sizeof(struct dirent);
@@ -98,6 +95,8 @@ long sys_readdir(int fd, char *buf, size_t len)
         vfs_close_inode(ino);
         ++count;
     }
+    vfs_closedir(ctx);
+    errno = 0;
     return count;
 }
 
@@ -106,27 +105,34 @@ long sys_seek(int fd, xoff_t *poffset, int whence)
     if (vmsp_check(__current->vmsp, poffset, sizeof(xoff_t), VM_RW) != 0)
         return -1;
 
-    file_t *file = resx_get(__current->fset, RESX_FILE, fd);
-    if (file == NULL) {
-        errno = EBADF;
+    xoff_t offset = *poffset; // It might be a page fault, or changed by a thread
+    file_t *file = file_use(__current->fset, fd);
+    if (file == NULL)
         return -1;
-    }
 
-    if (whence == 0) // SEEK_BEGIN
-        file->off = *poffset;
-    else if (whence == 1) // SEEK_SET
-        file->off = file->off + *poffset;
-    else if (whence == 2) // SEEK_END
-        file->off = file->ino->length - *poffset;
-    else {
-        errno = EINVAL;
-        return -1;
-    }
+    int ret = 0;
+    xoff_t length = file->ino->length;
+    if (whence == 1) // SEEK_CUR
+        offset = offset > length ? length : offset < -length ? -length : file->off + offset;
+    else if (whence == 2) // SEEK_END, it counts backward
+        offset = offset < 0 ? length : length - offset;
+    else if (whence != 0) // SEEK_SET
+        ret = -1;
 
-    file->off = MIN(file->ino->length, MAX(0, file->off));
-    *poffset = file->off;
-    return 0;
+    if (ret == 0) {
+        offset = MIN(length, MAX(0, offset));
+        file->off = offset;
+    }
+    file_release(file);
+    if (ret == 0)
+        *poffset = offset;
+    errno = ret == 0 ? 0 : EINVAL;
+    return ret;
 }
+
+/* A transfer can be shorter than asked. All the pages of the buffer are loaded
+ * before to start, so there is a limit. */
+#define IO_LENGTH_MAX (16 * _Mib_)
 
 long sys_read(int fd, char *buf, int len)
 {
@@ -134,6 +140,7 @@ long sys_read(int fd, char *buf, int len)
         errno = EINVAL;
         return -1;
     }
+    len = MIN(len, IO_LENGTH_MAX);
     if (vmsp_check(__current->vmsp, buf, len, VM_WR) != 0)
         return -1;
 
@@ -162,6 +169,7 @@ long sys_write(int fd, const char *buf, int len)
         errno = EINVAL;
         return -1;
     }
+    len = MIN(len, IO_LENGTH_MAX);
     if (vmsp_check(__current->vmsp, buf, len, VM_RD) != 0)
         return -1;
 
@@ -210,26 +218,18 @@ long sys_access(const char *path, int flags)
     return ret;
 }
 
-// long sys_fcntl(int fd, int cmd, void **args)
-// {
-//     file_t *file = resx_get(__current->fset, RESX_FILE, fd);
-//     if (file == NULL)
-//         return -1;
-
-//     int ret = vfs_fcntl(file->ino, cmd, args);
-//     return ret;
-// }
-
 /* Give another descriptor to a file, `F_DUP2FD` replaces the one which exists */
-static long sys_dup(file_t *file, int fd, int cmd, long param)
+static long sys_dup(int fd, int cmd, long param)
 {
-    if (param < 0 || param >= DUP_MAX) {
+    if (param < 0 || param >= RESX_MAX) {
         errno = cmd == F_DUP2FD ? EBADF : EINVAL;
         return -1;
     }
     if (cmd == F_DUP2FD && fd == param)
         return fd;
-    file_open(file);
+    file_t *file = resx_open(__current->fset, RESX_FILE, fd, (void *)file_open);
+    if (file == NULL)
+        return -1;
     if (cmd == F_DUP2FD)
         return resx_put_at(__current->fset, param, RESX_FILE, file, (void *)file_close);
     return resx_put_from(__current->fset, param, RESX_FILE, file, (void *)file_close);
@@ -245,7 +245,7 @@ long sys_ioctl(int fd, int cmd, void **args)
     int ret = -1;
     if (vmsp_check(__current->vmsp, args, sizeof(void *), VM_RD) == 0) {
         if (cmd == F_DUPFD || cmd == F_DUP2FD)
-            ret = sys_dup(file, fd, cmd, (long)args[0]);
+            ret = sys_dup(fd, cmd, (long)args[0]);
         else
             ret = vfs_ioctl(file->ino, cmd, args);
     }

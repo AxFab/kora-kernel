@@ -44,77 +44,29 @@ struct pipe {
     atomic_int writers;
 };
 
-static int pipe_resize_unlock_(pipe_t *pipe, size_t size)
+/* Give twice more space to the pipe, its content is moved at the start */
+static int pipe_grow(pipe_t *pipe)
 {
-    if (size < pipe->avail || size > pipe->max_size)
+    size_t size = MIN(pipe->size * 2, pipe->max_size);
+    if (size <= pipe->size)
         return -1;
-    char *remap = kmap(size, NULL, 0, VMA_PIPE | VM_RW);
-
-    if (size > pipe->size) {
-        // TODO - Move pages will be faster!
-        memcpy(remap, pipe->base, pipe->size);
-        if (pipe->rpen < pipe->wpen) {
-
-        } else if ((size_t)(pipe->wpen - pipe->base) < size - pipe->size) {
-            memcpy(remap + pipe->size, pipe->base, pipe->wpen - pipe->base);
-            pipe->wpen += pipe->size;
-        } else {
-            memcpy(remap + pipe->size, pipe->base, size - pipe->size);
-            memcpy(remap, pipe->base + size - pipe->size,
-                   pipe->wpen - pipe->base - (size - pipe->size));
-            pipe->wpen = 0;// TODO - !?
-            return -1;
-        }
-        pipe->rpen = remap + (pipe->rpen - pipe->base);
-        pipe->wpen = remap + (pipe->wpen - pipe->base);
-    } else if (size > pipe->avail) {
-        memcpy(remap, pipe->rpen, pipe->avail);
-        pipe->rpen = remap;
-        pipe->wpen = remap + pipe->avail;
-    } else
+    char *base = kmap(size, NULL, 0, VMA_PIPE | VM_RW);
+    if (base == NULL)
         return -1;
 
+    size_t first = MIN(pipe->avail, (size_t)(pipe->end - pipe->rpen));
+    memcpy(base, pipe->rpen, first);
+    memcpy(base + first, pipe->base, pipe->avail - first);
     kunmap(pipe->base, pipe->size);
-    pipe->base = remap;
+    pipe->base = base;
     pipe->size = size;
-    pipe->end = pipe->base + size;
+    pipe->end = base + size;
+    pipe->rpen = base;
+    pipe->wpen = base + pipe->avail;
     return 0;
 }
 
-static int pipe_erase_unlock_(pipe_t *pipe, size_t len)
-{
-    int bytes = 0;
-    while (len > 0) {
-        size_t cap = MIN3(len, (size_t)(pipe->end - pipe->rpen), pipe->avail);
-        if (cap == 0)
-            break;
-        pipe->rpen += cap;
-        pipe->avail += cap;
-        len -= cap;
-        bytes += cap;
-        if (pipe->rpen == pipe->end)
-            pipe->rpen = pipe->end;
-    }
-    return bytes;
-}
-
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
-
-int pipe_resize(pipe_t *pipe, size_t size)
-{
-    mtx_lock(&pipe->mutex);
-    int ret = pipe_resize_unlock_(pipe, size);
-    mtx_unlock(&pipe->mutex);
-    return ret;
-}
-
-int pipe_erase(pipe_t *pipe, size_t len)
-{
-    mtx_lock(&pipe->mutex);
-    int ret = pipe_erase_unlock_(pipe, len);
-    mtx_unlock(&pipe->mutex);
-    return ret;
-}
 
 void pipe_hangup(pipe_t *pipe)
 {
@@ -168,9 +120,8 @@ int pipe_write(inode_t *ino, const char *buf, size_t len, xoff_t off, int flags)
     int bytes = 0;
     if (pipe_lock(pipe, flags) != 0)
         return -1;
-    if (flags & IO_NOBLOCK && len > pipe->size - pipe->avail) {
-        while (len > pipe->size - pipe->avail && pipe->size * 2 <= pipe->max_size)
-            pipe_resize_unlock_(pipe, MIN(pipe->size * 2, pipe->max_size));
+    // Without waiting we might be in an interruption, where nothing can be mapped
+    if (flags & IO_ATOMIC && flags & IO_NOBLOCK) {
         if (len > pipe->size - pipe->avail) {
             mtx_unlock(&pipe->mutex);
             errno = EWOULDBLOCK;
@@ -182,9 +133,9 @@ int pipe_write(inode_t *ino, const char *buf, size_t len, xoff_t off, int flags)
             errno = E2BIG;
             return -1;
         }
-        while (len > pipe->size - pipe->avail && pipe->size * 2 <= pipe->max_size)
-            pipe_resize_unlock_(pipe, MIN(pipe->size * 2, pipe->max_size));
         while (len > pipe->size - pipe->avail && !pipe->broken) {
+            if (pipe_grow(pipe) == 0)
+                continue;
             if (cnd_wait_intr(&pipe->wr_cond, &pipe->mutex, NULL) == EINTR)
                 return pipe_interrupted(pipe, 0);
         }
@@ -197,19 +148,14 @@ int pipe_write(inode_t *ino, const char *buf, size_t len, xoff_t off, int flags)
         }
         int cap = MIN3(len, (size_t)(pipe->end - pipe->wpen), pipe->size - pipe->avail);
         if (cap == 0) {
-            if (pipe->size < pipe->max_size) {
-
-                pipe_resize_unlock_(pipe, MIN(pipe->size * 2, pipe->max_size));
-                continue;
+            if (flags & IO_NOBLOCK) {
+                mtx_unlock(&pipe->mutex);
+                errno = bytes > 0 ? 0 : EWOULDBLOCK;
+                return bytes > 0 ? bytes : -1;
             }
-            // cnd_signal(&pipe->rd_cond);
+            if (pipe_grow(pipe) == 0)
+                continue;
             cnd_broadcast(&pipe->rd_cond);
-            if (flags & IO_NOBLOCK)
-                break;
-            //if (flags & IO_CONSUME) {
-            //    pipe_erase_unlock_(pipe, len);
-            //    continue;
-            //}
             if (cnd_wait_intr(&pipe->wr_cond, &pipe->mutex, NULL) == EINTR)
                 return pipe_interrupted(pipe, bytes);
             continue;
@@ -237,7 +183,8 @@ int pipe_read(inode_t *ino, char *buf, size_t len, xoff_t off, int flags)
     int bytes = 0;
     if (pipe_lock(pipe, flags) != 0)
         return -1;
-    if (flags & IO_NOBLOCK && len > pipe->avail) {
+    size_t wanted = flags & IO_ATOMIC ? len : MIN(len, 1);
+    if (flags & IO_NOBLOCK && wanted > pipe->avail && !pipe->hangup) {
         mtx_unlock(&pipe->mutex);
         errno = EWOULDBLOCK;
         return -1;
@@ -257,10 +204,7 @@ int pipe_read(inode_t *ino, char *buf, size_t len, xoff_t off, int flags)
         if (cap == 0) {
             if (bytes > 0) // TODO -- flags !?
                 break;
-            // cnd_signal(&pipe->wr_cond);
             if (pipe->hangup && pipe->avail == 0)
-                break;
-            if (flags & IO_NOBLOCK)
                 break;
             cnd_broadcast(&pipe->wr_cond);
             if (cnd_wait_intr(&pipe->rd_cond, &pipe->mutex, NULL) == EINTR)

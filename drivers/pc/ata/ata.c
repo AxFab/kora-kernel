@@ -176,6 +176,8 @@ static void ata_detect_drive(ata_drive_t *drive)
         drive->mode = 0;
         return;
     }
+    if (ata_busy(drive) != 0) // The type is known once the command has ended
+        return;
 
     uint8_t mode_lo = inb(drive->base + ATA_REG_LBA1);
     uint8_t mode_hi = inb(drive->base + ATA_REG_LBA2);

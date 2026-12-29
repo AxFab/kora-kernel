@@ -197,14 +197,14 @@ RMDIR Bnz
 
 # ---------------------------------------------------------------------------
 # Open returns ELOOP when using O_NOFOLLOW
-# SYMLINK Kah Zig
-# ERROR
-# OPEN Zig RDONLY:CREAT:NOFOLLOW 0644
-# OPEN Zig RDONLY:NOFOLLOW
-# OPEN Zig WRONLY:NOFOLLOW
-# OPEN Zig RDWR:NOFOLLOW
-# ERROR ON
-# UNLINK Zig
+SYMLINK Kah Zig
+ERROR ELOOP
+OPEN Zig RDONLY:CREAT:NOFOLLOW 0644
+OPEN Zig RDONLY:NOFOLLOW
+OPEN Zig WRONLY:NOFOLLOW
+OPEN Zig RDWR:NOFOLLOW
+ERROR ON
+UNLINK Zig
 
 # ---------------------------------------------------------------------------
 # Open returns ENXIO (PIPE/SOCKET)

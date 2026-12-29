@@ -34,40 +34,34 @@ uint8_t mouse_btn = 0;
 #define MOUSE_V_BIT  0x08
 
 
-static inline void PS2_mouse_wait(uint8_t bit)
+/* The controller can take another byte */
+static inline void PS2_mouse_wait_write()
 {
     int timeout = 100000;
-    while (timeout--) {
-        if (inb(MOUSE_STATUS) & bit)
-            break;
-    }
+    while (timeout-- && inb(MOUSE_STATUS) & MOUSE_SIG_BIT);
 }
 
-static inline void PS2_mouse_wait_signal()
+/* The controller has something to read */
+static inline void PS2_mouse_wait_read()
 {
     int timeout = 100000;
-    while (timeout--) {
-        if (inb(MOUSE_STATUS) & 2)
-            break;
-    }
+    while (timeout-- && (inb(MOUSE_STATUS) & MOUSE_DATA_BIT) == 0);
 }
 
 static inline void PS2_mouse_write(uint8_t a)
 {
-    //Wait to be able to send a command
-    PS2_mouse_wait(MOUSE_SIG_BIT);
     //Tell the mouse we are sending a command
+    PS2_mouse_wait_write();
     outb(MOUSE_STATUS, MOUSE_WRITE);
-    //Wait for the final part
-    PS2_mouse_wait(MOUSE_SIG_BIT);
     //Finally write
+    PS2_mouse_wait_write();
     outb(MOUSE_PORT, a);
 }
 
 static inline uint8_t PS2_mouse_read()
 {
     //Get's response from mouse
-    PS2_mouse_wait(MOUSE_DATA_BIT);
+    PS2_mouse_wait_read();
     return inb(MOUSE_PORT);
 }
 
@@ -123,20 +117,20 @@ void PS2_mouse_setup()
     uint8_t status;
 
     //Enable the auxiliary mouse device
-    PS2_mouse_wait(MOUSE_SIG_BIT);
+    PS2_mouse_wait_write();
     outb(MOUSE_STATUS, 0xA8);
-    PS2_mouse_read();  //Acknowledge
 
     //Enable the interrupts
-    PS2_mouse_wait(MOUSE_SIG_BIT);
+    PS2_mouse_wait_write();
     outb(MOUSE_STATUS, 0x20);
 
-    status = PS2_mouse_read() | 3;
+    // Both interruptions, and the clock of the mouse
+    status = (PS2_mouse_read() | 3) & ~0x20;
 
-    PS2_mouse_wait(MOUSE_SIG_BIT);
+    PS2_mouse_wait_write();
     outb(MOUSE_STATUS, 0x60);
 
-    PS2_mouse_wait(MOUSE_SIG_BIT);
+    PS2_mouse_wait_write();
     outb(MOUSE_PORT, status);
 
     //Tell the mouse to use default settings

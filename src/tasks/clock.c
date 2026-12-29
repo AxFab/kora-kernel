@@ -358,10 +358,17 @@ void clock_adjtime(masterclock_t *clock, xtime_t now)
 
 xtime_t clock_read(masterclock_t *clock, xtime_name_t name)
 {
-    // TODO -- Replace by xtime_read
-    if (name == XTIME_CLOCK)
+    switch (name) {
+    case XTIME_CLOCK:
+    case XTIME_UTC:
+    case XTIME_LOCAL: // There is no time zone in the kernel
         return clock_load(&clock->wall);
-    return 0;
+    case XTIME_MONOTONIC:
+    case XTIME_UPTIME:
+        return clock_load(&clock->monotonic);
+    default:
+        return 0;
+    }
 }
 
 /* Find a timer to run now, or update the time of the next one */

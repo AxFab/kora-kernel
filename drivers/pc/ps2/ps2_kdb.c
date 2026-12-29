@@ -79,6 +79,7 @@ static uint8_t PS2_kbd_extended(uint8_t code)
 void PS2_kbd_handler()
 {
     static bool extended = false;
+    static int skip = 0;
     uint8_t c = 0;
 
     // The mouse uses the same port, its bytes are for the other handler
@@ -86,6 +87,14 @@ void PS2_kbd_handler()
         return;
 
     c = inb(0x60);
+    if (skip > 0) {
+        skip--;
+        return;
+    }
+    if (c == 0xE1) { // Pause, the next two bytes look like Ctrl and Num lock
+        skip = 2;
+        return;
+    }
     if (c == 0xE0) {
         extended = true;
         return;

@@ -6,9 +6,6 @@
 #ifndef O_BINARY
 # define O_BINARY 0
 #endif
-#ifndef O_NOFOLLOW
-# define O_NOFOLLOW 0x100000
-#endif
 
 //hmap_t __inode_map;
 //bool __inode_init = false;
