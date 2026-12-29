@@ -33,7 +33,9 @@ kernel address space).  Key fields:
 | `fset` | File descriptor table (`streamset_t *`) |
 | `net` | Network stack pointer |
 | `parent` | Spawning task |
-| `raised` | Pending signal bitmask |
+| `signals` | Actions of the signals, shared by the threads (`sigtable_t *`) |
+| `raised` | Pending signals, bit `n - 1` |
+| `blocked` | Blocked signals |
 | `advent_list` | Pending timer events |
 
 Task states:
@@ -138,18 +140,21 @@ as anonymous zero pages.
 
 ## Signal handling
 
-`task_raise(task, signum)` sets bit `signum` in `task->raised`.
-`SIGCHLD` is raised on the parent when a child exits.
+`signals.c` keeps what each process does with each signal (`sys_sigaction`), and
+what each thread blocks (`sys_sigprocmask`). `sys_kill` sends one to a process, to
+a group or to a thread; the faults, the terminals and the end of a child send
+some too.
 
-> **Incomplete:** Signal delivery (checking `raised` before returning to
-> userspace, executing the handler, `sigreturn`) is not implemented.
-> `sigaction` and `sigreturn` syscalls are absent from the dispatch table.
+A signal wakes up the thread if it waits for something which can be interrupted
+(`EINTR`). It's handled before the return to user mode by `signal_handle()`: the
+default action ends the process, or a handler is called on the stack of the program.
+The handler returns to the `restorer` of the libc, which calls `SYS_SIGRETURN`.
 
 ---
 
 ## Known issues
 
-- Signal delivery is not implemented (ROADMAP TASKS-1).
+- A process can't be stopped nor continued by a signal (`SIGSTOP`, `SIGCONT`).
 - Zombie reaping (`sch_zombie` list) never frees task memory (TASKS-2).
 - Elapsed time accounting in `scheduler_switch` is TODO (TASKS-3).
 - SMP: the scheduler lock is in place but multi-CPU testing has not been

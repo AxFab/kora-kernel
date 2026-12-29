@@ -21,6 +21,7 @@
 #include <kernel/memory.h>
 #include <kernel/vfs.h>
 #include <kernel/errno.h>
+#include <kernel/signum.h>
 #include <kernel/syscalls.h>
 
 #include <kernel/mman.h>
@@ -185,6 +186,12 @@ long sys_write(int fd, const char *buf, int len)
 
     int err = errno;
     file_release(file);
+    if (ret < 0 && err == EPIPE) {
+        // Most of the programs don't look at the result, and would never end
+        splock_lock(&__scheduler.lock);
+        task_raise_thread(__current, SIGPIPE);
+        splock_unlock(&__scheduler.lock);
+    }
     errno = err;
     return ret;
 }

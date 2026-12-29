@@ -65,6 +65,12 @@
 # undef _NSIG
 # undef SIGRTMIN
 # undef SIGRTMAX
+# undef SA_RESTART
+# undef SA_NODEFER
+# undef SA_RESETHAND
+# undef SIG_BLOCK
+# undef SIG_UNBLOCK
+# undef SIG_SETMASK
 #endif
 
 /* Type of a signal handler.  */
@@ -127,6 +133,21 @@ typedef void (*sighandler_t)(int);
    used directly at user level.  */
 #define __SIGRTMIN  32
 #define __SIGRTMAX  (_NSIG - 1)
+
+/* The kernel only knows the signals 1 to 31. A set of signals has one bit for
+ * each, as with `sigset_t` on the C library. */
+#define SIG_COUNT   32
+#define SIGBIT(n)   (1u << ((n) - 1))
+
+/* Flags of `struct sigact` */
+#define SA_RESTART      0x10000000  /* Start again the interrupted system call.  */
+#define SA_NODEFER      0x40000000  /* Not blocked during its own handler.  */
+#define SA_RESETHAND    0x80000000  /* Use the handler only once.  */
+
+/* What sys_sigprocmask() does with its set */
+#define SIG_BLOCK       0
+#define SIG_UNBLOCK     1
+#define SIG_SETMASK     2
 
 
 #endif /* _KERNEL_SIGNUM_H */

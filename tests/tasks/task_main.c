@@ -160,7 +160,7 @@ bool __is_userspace(task_t *task)
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
 
-void advent_pause_task(masterclock_t *clock, advent_t *advent, xtime_t timeout);
+void advent_pause_task(masterclock_t *clock, advent_t *advent, xtime_t timeout, bool intr);
 
 void advent_resume_task(masterclock_t *clock, advent_t *advent);
 
@@ -192,7 +192,7 @@ void *resx_get(streamset_t *strms, int type, int handle);
 
 int resx_remove(streamset_t *strms, int handle);
 
-size_t task_spawn(const char *program, const char **args, const char **envs, file_t **files);
+size_t task_spawn(const char *program, const char **args, const char **envs, file_t **files, int flags);
 
 size_t task_thread(const char *name, void *entry, void *params, size_t len, int flags);
 
@@ -260,7 +260,7 @@ int do_spawn(void *ctx, size_t *params)
     file_t *files[3];
     for (size_t i = 0; i < 3; ++i)
         files[i] = file_from_inode((inode_t *)((i + 1) * 0x1000), i == 0 ? VM_RD : VM_WR);
-    size_t pid = task_spawn(name, NULL, NULL, files);
+    size_t pid = task_spawn(name, NULL, NULL, files, 0);
     for (int i = 0; i < 3; ++i)
         file_close(files[i]);
     if (pid == 0)
@@ -455,7 +455,7 @@ int do_wait(void *ctx, size_t *params)
     advent->object = strdup(store);
 
     cli_store(store, advent, ST_ADVENT);
-    advent_pause_task(_.mclock, advent, timeout);
+    advent_pause_task(_.mclock, advent, timeout, false);
     return 0;
 }
 

@@ -25,6 +25,7 @@
 #include <kernel/seat.h>
 #include <kernel/pty.h>
 #include <kernel/core.h>
+#include <kernel/syscalls.h>
 #include <bits/atomic.h>
 
 
@@ -140,7 +141,7 @@ static size_t kloader_spawn(const char *program, inode_t *ino)
     file_t *files[3];
     for (int i = 0; i < 3; ++i)
         files[i] = file_from_inode(ino, i == 0 ? VM_RD : VM_WR);
-    size_t pid = task_spawn(program, NULL, envs, files);
+    size_t pid = task_spawn(program, NULL, envs, files, SPW_GROUP);
     for (int i = 0; i < 3; ++i)
         file_close(files[i]);
     return pid;

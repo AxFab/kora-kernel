@@ -23,6 +23,7 @@
 #include <kernel/memory.h>
 #include <kernel/vfs.h>
 #include <kernel/errno.h>
+#include <kernel/signum.h>
 
 #define PTY_INPUT 4096
 #define PTY_OUTPUT 8192
@@ -45,6 +46,7 @@ struct pty {
     unsigned no;
     int files[2]; // Descriptors of each side
     bool used; // A slave has been opened
+    int group; // Processes which receive the signals, or zero
 
     struct termios tio;
     struct winsize size;
@@ -196,9 +198,9 @@ static bool pty_type(pty_t *pty, unsigned char c)
         c = '\r';
 
     if (tio->c_lflag & ISIG && c != 0 && (c == cc[VINTR] || c == cc[VQUIT] || c == cc[VSUSP])) {
-        // TODO -- Send a signal to the programs, once there are some
         pty_echo(pty, c);
         pty->in_count = pty->in_ready;
+        task_raise_group(pty->group, c == cc[VINTR] ? SIGINT : c == cc[VQUIT] ? SIGQUIT : SIGTSTP);
         return true;
     }
 
@@ -251,7 +253,10 @@ static int pty_master_read(pty_t *pty, char *buf, size_t len, int flags)
             errno = EWOULDBLOCK;
             return -1;
         }
-        cnd_wait(&pty->out_filled, &pty->mutex);
+        if (cnd_wait_intr(&pty->out_filled, &pty->mutex, NULL) == EINTR) {
+            errno = EINTR;
+            return -1;
+        }
     }
     int bytes = MIN((int)MIN(len, PTY_OUTPUT), pty->out_count);
     for (int i = 0; i < bytes; ++i)
@@ -293,13 +298,21 @@ static int pty_slave_read(pty_t *pty, char *buf, size_t len, int flags)
         }
         const struct termios *tio = &pty->tio;
         if (tio->c_lflag & ICANON || tio->c_cc[VMIN] > 0) {
-            cnd_wait(&pty->in_filled, &pty->mutex);
+            if (cnd_wait_intr(&pty->in_filled, &pty->mutex, NULL) == EINTR) {
+                errno = EINTR;
+                return -1;
+            }
             continue;
         }
         // Only wait for some tenths of a second
         long delay = tio->c_cc[VTIME] * 100L;
         struct timespec limit = { .tv_sec = delay / 1000, .tv_nsec = delay % 1000 * 1000000 };
-        if (delay == 0 || cnd_timedwait(&pty->in_filled, &pty->mutex, &limit) != 0)
+        int ret = delay == 0 ? thrd_timedout : cnd_wait_intr(&pty->in_filled, &pty->mutex, &limit);
+        if (ret == EINTR && pty->in_ready == 0) {
+            errno = EINTR;
+            return -1;
+        }
+        if (ret != 0)
             break;
     }
 
@@ -341,7 +354,10 @@ static int pty_slave_write(pty_t *pty, const char *buf, size_t len, int flags)
         cnd_broadcast(&pty->out_filled);
         if (flags & IO_NOBLOCK)
             break;
-        cnd_wait(&pty->out_freed, &pty->mutex);
+        if (cnd_wait_intr(&pty->out_freed, &pty->mutex, NULL) == EINTR) {
+            errno = EINTR;
+            return bytes > 0 ? (int)bytes : -1;
+        }
     }
     cnd_broadcast(&pty->out_filled);
     if (bytes == 0 && len > 0) {
@@ -391,6 +407,7 @@ static int pty_ioctl(inode_t *ino, int cmd, void **params)
     union {
         struct termios tio;
         struct winsize size;
+        int group;
     } data;
     size_t input = 0, output = 0;
     switch (cmd) {
@@ -407,6 +424,12 @@ static int pty_ioctl(inode_t *ino, int cmd, void **params)
         break;
     case TIOCSWINSZ:
         input = sizeof(data.size);
+        break;
+    case TIOCGPGRP:
+        output = sizeof(data.group);
+        break;
+    case TIOCSPGRP:
+        input = sizeof(data.group);
         break;
     }
     if (input > 0) {
@@ -425,8 +448,15 @@ static int pty_ioctl(inode_t *ino, int cmd, void **params)
     case TCSETSW:
     case TCSETSF:
         // The terminal itself can't wait for its own reads
-        while (ino->no % 2 == PTY_SLAVE && pty->out_count > 0 && pty->files[PTY_MASTER] > 0)
-            cnd_wait(&pty->out_freed, &pty->mutex);
+        while (ino->no % 2 == PTY_SLAVE && pty->out_count > 0 && pty->files[PTY_MASTER] > 0) {
+            if (cnd_wait_intr(&pty->out_freed, &pty->mutex, NULL) == EINTR) {
+                errno = EINTR;
+                ret = -1;
+                break;
+            }
+        }
+        if (ret != 0)
+            break;
         if (cmd == TCSETSF)
             pty->in_count = pty->in_ready = 0;
         pty_set_termios(pty, &data.tio);
@@ -451,8 +481,21 @@ static int pty_ioctl(inode_t *ino, int cmd, void **params)
         data.size = pty->size;
         break;
     case TIOCSWINSZ:
-        // TODO -- Tell it to the programs with a signal
+        if (memcmp(&pty->size, &data.size, sizeof(data.size)) != 0)
+            task_raise_group(pty->group, SIGWINCH);
         pty->size = data.size;
+        break;
+    case TIOCGPGRP:
+        data.group = pty->group;
+        break;
+    case TIOCSPGRP:
+        // Zero is for nobody
+        if (data.group < 0 || (data.group > 0 && !task_raise_group(data.group, 0))) {
+            errno = data.group < 0 ? EINVAL : EPERM;
+            ret = -1;
+            break;
+        }
+        pty->group = data.group;
         break;
     case TIOCGPTPEER:
         if (ino->no % 2 == PTY_MASTER) {
@@ -514,6 +557,8 @@ static void pty_usage(inode_t *ino, int flags, int use)
         cnd_broadcast(&pty->in_filled);
         cnd_broadcast(&pty->out_filled);
         cnd_broadcast(&pty->out_freed);
+        if (side == PTY_MASTER)
+            task_raise_group(pty->group, SIGHUP);
     }
     mtx_unlock(&pty->mutex);
 }

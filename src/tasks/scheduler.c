@@ -67,6 +67,17 @@ void scheduler_rm(scheduler_t *sch, task_t *task, int status)
     splock_unlock(&sch->sch_lock);
 }
 
+/* The current task was blocked, and nobody can wake it up anymore. It might have
+ * been done twice (a signal and a timer): forget the second one, or the next wait
+ * would end at once. */
+void scheduler_awake(void)
+{
+    scheduler_t *sch = &__scheduler;
+    splock_lock(&sch->sch_lock);
+    __current->wakeup = false;
+    splock_unlock(&sch->sch_lock);
+}
+
 /* */
 void scheduler_switch(int status)
 {

@@ -110,6 +110,8 @@ static void test_spawn()
         close_pipe(fds);
     }
     report("spawn: 20 processes in a row", success);
+    char ch;
+    report("spawn: the null device is empty", read(0, &ch, 1) == 0);
 }
 
 static void test_memory()
@@ -315,12 +317,6 @@ static void end_thread(long value)
     exit(value);
 }
 
-static void fault_thread(long value)
-{
-    shared += value;
-    *(volatile int *)0x10 = 1;
-}
-
 static void test_threads()
 {
     struct exitinfo info = { -1, -1 };
@@ -333,8 +329,8 @@ static void test_threads()
     int fd = open(child_path, O_RDONLY);
     char *page = mmap(4096);
     page[0] = 'a';
-    pid = thread(fault_thread, 2);
-    success = pid > 0 && wait(pid, &info, 0) == pid && info.signum == SIGSEGV && shared == 7;
+    pid = thread(end_thread, 2);
+    success = pid > 0 && wait(pid, &info, 0) == pid && shared == 7;
     char ch = 0;
     success = success && page[0] == 'a' && read(fd, &ch, 1) == 1 && ch == 0x7f;
     report("thread: the memory and the files stay", success);
@@ -346,8 +342,302 @@ static void test_threads()
     report("thread: is not a process", success);
 }
 
-/* -- Futex and timers ------------------------------------------------------ */
 static volatile int futexes[2] = { 0, 0 };
+
+static int failed(long ret, int error)
+{
+    return ret == -1 && sys_errno == error;
+}
+
+/* -- Signals --------------------------------------------------------------- */
+static volatile int signals = 0;
+static volatile int last_signal = 0;
+static volatile int nested = 0;
+
+static void on_signal(int signum)
+{
+    signals++;
+    last_signal = signum;
+}
+
+/* Send another one, then look if its handler was started before our end */
+static void on_nested(int signum)
+{
+    int before = signals;
+    kill(getpid(), signum == SIGUSR1 ? SIGUSR2 : SIGUSR1);
+    nested = signals != before;
+}
+
+static int depth = 0;
+static void on_recursive(int signum)
+{
+    signals++;
+    if (++depth < 3)
+        kill_thread(0, signum);
+    depth--;
+}
+
+/* Thread, sends a signal to the first one while it's waiting */
+static void send_signal(long signum)
+{
+    sleep_us(40 * MSEC);
+    kill_thread(getpid(), signum);
+    exit(0);
+}
+
+static void read_signal(long value)
+{
+    (void)value;
+    signals = 0;
+    sleep_us(200 * MSEC);
+    exit(signals);
+}
+
+/* How a process ends, after the signal once it's ready */
+static int run_signal(const char *mode, int signum, struct exitinfo *info)
+{
+    int in[2], out[2];
+    char ch;
+    pipe(in);
+    pipe(out);
+    const char *args[] = { "signal", mode, 0 };
+    int streams[] = { in[0], out[1], out[1] };
+    info->code = info->signum = -1;
+    long pid = spawn_flags(child_path, args, streams, SPW_SIGDFL);
+    close(out[1]);
+    int success = pid > 0;
+    if (signum != 0) {
+        success = success && read(out[0], &ch, 1) == 1 && ch == 'r';
+        sleep_us(20 * MSEC);
+        success = success && kill(pid, signum) == 0;
+    }
+    success = success && wait(pid, info, 0) == pid;
+    close(out[0]);
+    close_pipe(in);
+    return success;
+}
+
+static int killed(const char *mode, int signum, int expected)
+{
+    struct exitinfo info;
+    return run_signal(mode, signum, &info) && info.signum == expected;
+}
+
+static int ended(const char *mode, int code)
+{
+    struct exitinfo info;
+    return run_signal(mode, 0, &info) && info.signum == 0 && info.code == code;
+}
+
+static void test_signals()
+{
+    collect();
+    int me = getpid();
+    signal(SIGUSR1, on_signal, 0, 0);
+    int success = kill(me, SIGUSR1) == 0 && signals == 1 && last_signal == SIGUSR1;
+    report("signal: run a handler", success);
+    signal(SIGUSR1, SIG_IGN, 0, 0);
+    success = kill(me, SIGUSR1) == 0 && kill(me, SIGCHLD) == 0 && signals == 1;
+    report("signal: ignored", success);
+
+    struct sigact action = { on_signal, 0, 0, 0 };
+    success = failed(signal(SIGKILL, SIG_IGN, 0, 0), EINVAL) && failed(signal(0, SIG_IGN, 0, 0), EINVAL);
+    success = success && failed(signal(32, SIG_IGN, 0, 0), EINVAL) && failed(signal(-1, SIG_IGN, 0, 0), EINVAL);
+    success = success && failed(syscall(SYS_SIGACTION, SIGUSR1, (long)&action, 0, 0, 0), EINVAL);
+    success = success && failed(signal(SIGUSR1, SIG_IGN, 0, 4), EINVAL);
+    success = success && failed(syscall(SYS_SIGPROCMASK, 5, (long)&action, 0, 0, 0), EINVAL);
+    report("signal: wrong actions", success);
+    success = failed(kill(99999, 0), ESRCH) && failed(kill(1, SIGKILL), EPERM) && failed(kill(-1, SIGTERM), EPERM);
+    success = success && failed(kill(me, 32), EINVAL) && failed(kill(me, -1), EINVAL);
+    success = success && failed(kill(-99999, SIGTERM), ESRCH) && failed(kill(me, SIGSTOP), ENOSYS);
+    success = success && failed(kill_thread(1, SIGTERM), ESRCH) && kill(me, 0) == 0 && kill(0, 0) == 0;
+    report("signal: wrong targets", success);
+
+    signals = 0;
+    signal(SIGUSR1, on_signal, 0, 0);
+    success = block(SIG_BLOCK, SIGBIT(SIGUSR1) | SIGBIT(SIGKILL)) == 0;
+    kill(me, SIGUSR1);
+    kill(me, SIGUSR1);
+    success = success && signals == 0 && block(SIG_SETMASK, 0) == SIGBIT(SIGUSR1) && signals == 1;
+    report("signal: blocked, then received once", success);
+
+    signals = 0;
+    signal(SIGUSR1, on_nested, SIGBIT(SIGUSR2), 0);
+    signal(SIGUSR2, on_signal, 0, 0);
+    kill(me, SIGUSR1);
+    success = signals == 1 && nested == 0 && block(SIG_BLOCK, 0) == 0;
+    report("signal: one waits for the end of another", success);
+    signals = 0;
+    signal(SIGUSR1, on_nested, 0, 0);
+    kill(me, SIGUSR1);
+    report("signal: or interrupts it", success && signals == 1 && nested == 1);
+    signals = 0;
+    signal(SIGUSR1, on_recursive, 0, SA_NODEFER);
+    kill(me, SIGUSR1);
+    report("signal: SA_NODEFER", signals == 3 && depth == 0);
+    signals = 0;
+    signal(SIGUSR1, on_signal, 0, SA_RESETHAND);
+    kill(me, SIGUSR1);
+    syscall(SYS_SIGACTION, SIGUSR1, 0, (long)&action, 0, 0);
+    report("signal: SA_RESETHAND", signals == 1 && action.handler == SIG_DFL);
+
+    /* During a system call */
+    int fds[2];
+    char ch = 0;
+    pipe(fds);
+    signals = 0;
+    signal(SIGUSR1, on_signal, 0, 0);
+    long pid = thread(send_signal, SIGUSR1);
+    success = failed(read(fds[0], &ch, 1), EINTR) && signals == 1 && wait(pid, 0, 0) == pid;
+    report("signal: stop a read", success);
+    pid = thread(send_signal, SIGUSR1);
+    xtime_t delay = 500 * MSEC, remain = 0;
+    success = failed(syscall(SYS_SLEEP, (long)&delay, (long)&remain, 0, 0, 0), EINTR);
+    success = success && remain > 300 * MSEC && remain < 480 * MSEC && wait(pid, 0, 0) == pid;
+    report("signal: stop a sleep", success);
+    pid = thread(send_signal, SIGUSR1);
+    success = failed(futex_wait(&futexes[0], 0, 1000 * MSEC), EINTR) && wait(pid, 0, 0) == pid;
+    report("signal: stop a futex", success);
+    long child = start_quiet("signal", "spin");
+    pid = thread(send_signal, SIGUSR1);
+    success = failed(wait(child, 0, 0), EINTR) && wait(pid, 0, 0) == pid;
+    success = kill(child, SIGKILL) == 0 && wait(child, 0, 0) == child && success;
+    report("signal: stop a wait", success);
+    static char large[70 * 4096];
+    pid = thread(send_signal, SIGUSR1);
+    success = write(fds[1], large, sizeof(large)) == 64 * 4096 && wait(pid, 0, 0) == pid;
+    report("signal: stop a write, with what is done", success);
+    close_pipe(fds);
+
+    pipe(fds);
+    signals = 0;
+    signal(SIGUSR1, on_signal, 0, SA_RESTART);
+    pid = thread(send_signal, SIGUSR1);
+    const char *args[] = { "fault", "slow", 0 };
+    int streams[] = { 0, fds[1], fds[1] };
+    child = spawn(child_path, args, streams);
+    success = read(fds[0], &ch, 1) == 1 && ch == 'r' && read(fds[0], &ch, 1) == 1 && ch == 's';
+    success = success && signals == 1 && wait(pid, 0, 0) == pid && wait(child, 0, 0) == child;
+    report("signal: SA_RESTART", success);
+    signal(SIGUSR1, SIG_IGN, 0, 0);
+    pid = thread(send_signal, SIGUSR1);
+    child = spawn(child_path, args, streams);
+    success = read(fds[0], &ch, 1) == 1 && ch == 'r' && read(fds[0], &ch, 1) == 1 && ch == 's';
+    report("signal: ignored during a read", success && wait(pid, 0, 0) == pid && wait(child, 0, 0) == child);
+    close_pipe(fds);
+
+    /* The timer wakes us at the right time after a signal */
+    xtime_t start = now();
+    sleep_us(100 * MSEC);
+    report("signal: the next sleep is complete", now() - start >= 100 * MSEC);
+}
+
+static void test_signal_process()
+{
+    int fds[2];
+    char ch;
+    struct exitinfo info = { -1, -1 };
+    report("signal: end a process which reads", killed("read", SIGTERM, SIGTERM));
+    report("signal: end a process which never calls the kernel", killed("spin", SIGINT, SIGINT));
+    report("signal: end a process which waits for another", killed("wait", SIGKILL, SIGKILL));
+    report("signal: end a process and its threads", killed("threads", SIGTERM, SIGTERM));
+    report("signal: a thread which crashes ends its process", killed("thread-fault", 0, SIGSEGV));
+
+    /* The handler runs at any time, and changes nothing */
+    long pid = start_child(0, fds, "signal", "count");
+    int success = pid > 0 && read(fds[0], &ch, 1) == 1;
+    while (success && wait(pid, &info, WAIT_NOHANG) == 0) {
+        kill(pid, SIGUSR1);
+        sleep_us(10 * MSEC);
+    }
+    close_pipe(fds);
+    report("signal: the registers are restored", success && info.signum == 0 && info.code == 0);
+
+    report("signal: catch a page fault", ended("fault-exit", 40 + SIGSEGV));
+    report("signal: catch a division by zero", ended("divide-exit", 40 + SIGFPE));
+    report("signal: catch a privileged instruction", ended("privilege-exit", 40 + SIGSEGV));
+    report("signal: catch an unknown instruction", ended("illegal-exit", 40 + SIGILL));
+    report("signal: go on after a page fault", ended("fault-fix", 0));
+    report("signal: a handler which crashes", killed("fault-again", 0, SIGSEGV));
+    success = killed("fault-blocked", 0, SIGSEGV) && killed("fault-ignored", 0, SIGSEGV);
+    report("signal: a fault can't be blocked or ignored", success);
+    success = killed("overflow", 0, SIGSEGV) && killed("lost-stack", 0, SIGSEGV);
+    report("signal: no space on the stack", success);
+    success = killed("return-lost", 0, SIGSEGV) && killed("return-kernel", 0, SIGSEGV);
+    report("signal: a wrong end of handler", success && killed("return-privilege", 0, SIGSEGV));
+
+    /* What a new program keeps */
+    const char *args[] = { "signal", "inherit", 0 };
+    int streams[] = { 0, 1, 1 };
+    signal(SIGUSR1, SIG_IGN, 0, 0);
+    signal(SIGUSR2, on_signal, 0, 0);
+    block(SIG_SETMASK, SIGBIT(SIGTERM));
+    pid = spawn(child_path, args, streams);
+    success = wait(pid, &info, 0) == pid && info.code == 3;
+    pid = spawn_flags(child_path, args, streams, SPW_SIGDFL);
+    success = success && wait(pid, &info, 0) == pid && info.code == 0;
+    block(SIG_SETMASK, 0);
+    success = success && failed(spawn_flags(child_path, args, streams, 0x100), EINVAL);
+    report("signal: kept by a new program", success);
+
+    signals = 0;
+    signal(SIGCHLD, on_signal, 0, SA_RESTART);
+    success = run_child("exit", "3") == 3 && signals == 1 && last_signal == SIGCHLD;
+    pid = thread(end_thread, 1);
+    success = success && wait(pid, 0, 0) == pid && signals == 1;
+    signal(SIGCHLD, SIG_DFL, 0, 0);
+    report("signal: a child has ended", success);
+
+    pipe(fds);
+    streams[1] = fds[1];
+    args[0] = "write-all";
+    pid = spawn_flags(child_path, args, streams, SPW_SIGDFL);
+    close_pipe(fds);
+    report("signal: write without any reader", wait(pid, &info, 0) == pid && info.signum == SIGPIPE);
+
+    /* A thread takes the signal if the first one can't */
+    signal(SIGUSR1, on_signal, 0, 0);
+    pid = thread(read_signal, 0);
+    block(SIG_BLOCK, SIGBIT(SIGUSR1));
+    sleep_us(30 * MSEC);
+    kill(getpid(), SIGUSR1);
+    success = wait(pid, &info, 0) == pid && info.code == 1;
+    block(SIG_SETMASK, 0);
+    report("signal: another thread receives it", success && signals == 1);
+
+    /* The first thread has ended, then the others are stopped too */
+    struct resources before, after;
+    resources(&before);
+    pid = start_child(0, fds, "signal", "main-ended");
+    success = pid > 0 && read(fds[0], &ch, 1) == 1;
+    sleep_us(20 * MSEC);
+    success = success && kill(pid, SIGTERM) == 0;
+    sleep_us(20 * MSEC);
+    success = success && wait(pid, &info, 0) == pid && info.code == 5;
+    close_pipe(fds);
+    sleep_us(50 * MSEC);
+    resources(&after);
+    report("signal: end the last threads", success && before.tasks == after.tasks);
+
+    /* Groups: the second one isn't with us */
+    const char *sleeping[] = { "signal", "read", 0 };
+    pipe(fds);
+    int reading[] = { fds[0], 1, 1 };
+    long first = spawn_flags(child_path, sleeping, reading, SPW_GROUP | SPW_SIGDFL);
+    long other = spawn_flags(child_path, sleeping, reading, SPW_SIGDFL);
+    sleep_us(20 * MSEC);
+    success = kill(-first, SIGTERM) == 0 && wait(-1, &info, 0) == first && info.signum == SIGTERM;
+    sleep_us(20 * MSEC);
+    success = success && wait(other, 0, WAIT_NOHANG) == 0 && failed(kill(-first, 0), ESRCH);
+    success = success && failed(kill(-other, 0), ESRCH) && kill(other, SIGKILL) == 0;
+    success = success && kill(other, 0) == 0 && wait(other, &info, 0) == other && info.signum == SIGKILL;
+    close_pipe(fds);
+    report("signal: a group of processes", success);
+    signal(SIGUSR1, SIG_DFL, 0, 0);
+    signal(SIGUSR2, SIG_DFL, 0, 0);
+}
+
+/* -- Futex and timers ------------------------------------------------------ */
 static volatile int awake[8];
 static volatile int awake_count = 0;
 
@@ -603,6 +893,10 @@ static void test_pointers()
         { "fstat (result)", SYS_FSTAT, 3, "PW0" },
         { "xtime", SYS_XTIME, 2, "0W" },
         { "wait", SYS_WAIT, 3, "0W0" },
+        { "sigaction", SYS_SIGACTION, 3, ":R0" },
+        { "sigaction (previous)", SYS_SIGACTION, 3, ":0W" },
+        { "sigprocmask", SYS_SIGPROCMASK, 3, "0R0" },
+        { "sigprocmask (previous)", SYS_SIGPROCMASK, 3, "00W" },
         { "mkfs", SYS_MKFS, 4, "SPP0" },
         { "mkfs (type)", SYS_MKFS, 4, "PSP0" },
         { "mkfs (options)", SYS_MKFS, 4, "PPS0" },
@@ -729,11 +1023,6 @@ static int can_write(volatile char *ptr)
         return 1;
     read(probe[0], &ch, 1);
     return 0;
-}
-
-static int failed(long ret, int error)
-{
-    return ret == -1 && sys_errno == error;
 }
 
 /* Look which ones of the pages are still mapped: "+-+" */
@@ -1074,15 +1363,22 @@ static void test_pty()
 }
 
 /* Start a program on a terminal, only the program keeps this side */
-static long start_pty(int *fd, const char *mode)
+static long start_pty_group(int *fd, const char *mode, const char *arg, int flags)
 {
     int slave;
     *fd = open_pty(&slave);
-    const char *args[] = { mode, 0 };
+    const char *args[] = { mode, arg, 0 };
     int streams[] = { slave, slave, slave };
-    long pid = spawn(child_path, args, streams);
+    long pid = spawn_flags(child_path, args, streams, flags);
     close(slave);
+    if (flags & SPW_GROUP)
+        fcntl(*fd, TIOCSPGRP, (long)&pid);
     return pid;
+}
+
+static long start_pty(int *fd, const char *mode)
+{
+    return start_pty_group(fd, mode, 0, 0);
 }
 
 /* Thread, gives the error of its read */
@@ -1319,6 +1615,64 @@ static int put_number(char *line, int len, int value)
 
 /* Print what is still used for each loop, returns zero without any leak.
  * The numbers are rounded up, to see a leak which is not on every loop. */
+static void test_pty_signals()
+{
+    int fd, group = -1;
+    char ch;
+    const int flags = SPW_GROUP | SPW_SIGDFL;
+    struct exitinfo info = { -1, -1 };
+    long pid = start_pty_group(&fd, "signal", "spin", flags);
+    int success = fcntl(fd, TIOCGPGRP, (long)&group) == 0 && group == pid;
+    group = 99999;
+    success = success && failed(fcntl(fd, TIOCSPGRP, (long)&group), EPERM);
+    group = -5;
+    success = success && failed(fcntl(fd, TIOCSPGRP, (long)&group), EINVAL);
+    success = success && failed(fcntl(fd, TIOCGPGRP, 0x10), EFAULT) && reads(fd, "r");
+    report("pty: group of the programs", success);
+    type(fd, "\003");
+    success = reads(fd, "^C") && wait(pid, &info, 0) == pid && info.signum == SIGINT;
+    report("pty: ^C ends a program", success);
+    close(fd);
+
+    pid = start_pty_group(&fd, "signal", "read", flags);
+    success = reads(fd, "r");
+    type(fd, "\x1c");
+    report("pty: ^\\ ends a program", success && wait(pid, &info, 0) == pid && info.signum == SIGQUIT);
+    close(fd);
+
+    /* It's blocked, as nobody reads what it writes */
+    pid = start_pty_group(&fd, "write-all", 0, flags);
+    sleep_us(50 * MSEC);
+    type(fd, "\003");
+    success = wait(pid, &info, 0) == pid && info.signum == SIGINT;
+    report("pty: ^C ends a program which writes", success);
+    close(fd);
+
+    pid = start_pty_group(&fd, "signal", "window", flags);
+    success = reads(fd, "r");
+    sleep_us(20 * MSEC);
+    struct winsize size = { 24, 80, 0, 0 };
+    fcntl(fd, TIOCSWINSZ, (long)&size); // The same as before
+    sleep_us(20 * MSEC);
+    success = success && wait(pid, &info, WAIT_NOHANG) == 0;
+    size.ws_col = 100;
+    fcntl(fd, TIOCSWINSZ, (long)&size);
+    report("pty: a new size", success && wait(pid, &info, 0) == pid && info.code == 7);
+    close(fd);
+
+    pid = start_pty_group(&fd, "signal", "spin", flags);
+    success = reads(fd, "r") && close(fd) == 0;
+    success = success && wait(pid, &info, 0) == pid && info.signum == SIGHUP;
+    report("pty: close it, the programs end", success);
+
+    pid = start_pty_group(&fd, "signal", "read", SPW_SIGDFL);
+    success = reads(fd, "r");
+    type(fd, "\003\n");
+    success = success && read(fd, &ch, 1) == 1 && wait(pid, &info, 0) == pid && info.code == 1;
+    report("pty: without any group", success);
+    close(fd);
+}
+
 static int print_leak(const char *name, struct resources *a, struct resources *b)
 {
     const struct {
@@ -1571,6 +1925,31 @@ static int leak_process_threads()
     return run_child("threads", 0) == 0 ? 0 : -1;
 }
 
+/* Some resources must be released by the process itself, whatever it does */
+static int leak_signal(const char *mode)
+{
+    return killed(mode, SIGTERM, SIGTERM) ? 0 : -1;
+}
+
+static int leak_signal_read()
+{
+    return leak_signal("read");
+}
+
+static int leak_signal_threads()
+{
+    return leak_signal("threads");
+}
+
+static int leak_signal_handler()
+{
+    signals = 0;
+    signal(SIGUSR2, on_signal, 0, 0);
+    kill(getpid(), SIGUSR2);
+    signal(SIGUSR2, SIG_DFL, 0, 0);
+    return signals == 1 ? 0 : -1;
+}
+
 static int leak_thread()
 {
     long pid = thread(end_thread, 5);
@@ -1602,6 +1981,9 @@ static void test_leaks()
     test_leak("run a thread", leak_thread);
     test_leak("run a process with threads", leak_process_threads);
     test_leak("run a process with orphans", leak_orphans);
+    test_leak("run a handler", leak_signal_handler);
+    test_leak("kill a process which reads", leak_signal_read);
+    test_leak("kill a process with threads", leak_signal_threads);
 }
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
@@ -1626,6 +2008,9 @@ int main(int argc, char **argv)
     set_path(child_path, argv[0], dir, "child");
     set_path(missing_path, argv[0], dir, "missing");
     set_path(invalid_path, argv[0], dir, "invalid");
+
+    /* Most of the tests look at the error, the children have the same */
+    signal(SIGPIPE, SIG_IGN, 0, 0);
 
     test_spawn();
     test_memory();
@@ -1663,6 +2048,9 @@ int main(int argc, char **argv)
     test_orphans();
     test_pipe_end();
     test_threads();
+    test_signals();
+    test_signal_process();
+    test_pty_signals();
     test_futex();
     test_locks();
     test_timers();

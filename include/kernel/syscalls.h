@@ -65,6 +65,21 @@ struct exitinfo {
 
 #define WAIT_NOHANG 1 // Return zero if there is nothing to collect yet
 
+/* Options of sys_spawn() */
+#define SPW_GROUP 1  // Start a new group of processes, its id is the one of the process
+#define SPW_SIGDFL 2 // Don't keep the signals ignored or blocked by the parent
+
+/* Options of sys_kill() */
+#define KILL_THREAD 1 // Send it only to this thread, zero is the current one
+
+/* What to do with a signal, that's `struct sigaction` on the C library */
+struct sigact {
+    void (*handler)(int); // Or SIG_DFL or SIG_IGN
+    uint32_t mask; // Signals to block during the handler
+    uint32_t flags;
+    void (*restorer)(void); // Calls SYS_SIGRETURN at the end of the handler
+};
+
 enum sys_vars {
     SNFO_NONE = 0,
     SNFO_ARCH,
@@ -126,6 +141,11 @@ enum syscall_no {
     SYS_MOUNT,
 
     SYS_WAIT, // 28
+
+    SYS_KILL,
+    SYS_SIGACTION, // 30
+    SYS_SIGPROCMASK,
+    SYS_SIGRETURN, // 32, see x86_syscall()
 };
 
 // #define SPW_SHUTDOWN 0xcafe
@@ -147,6 +167,10 @@ long sys_futex_wake(int *addr, int val);
 
 long sys_spawn(const char *program, const char **args, const char **envs, int *streams, int flags);
 long sys_thread(const char *name, void *entry, void *params, size_t len, int flags);
+
+long sys_kill(int pid, int signum, int flags);
+long sys_sigaction(int signum, const struct sigact *action, struct sigact *previous);
+long sys_sigprocmask(int how, const uint32_t *set, uint32_t *previous);
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 // Memory
@@ -184,10 +208,6 @@ int sys_mkfs(const char *device, const char *fstype, const char *options, int fl
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
-// Signals
-// #define SYS_SIGRAISE  15
-// #define SYS_SIGACTION  16
-// #define SYS_SIGRETURN  17
 
 
 

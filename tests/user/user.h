@@ -50,6 +50,10 @@ enum {
     SYS_MKFS = 26,
     SYS_MOUNT = 27,
     SYS_WAIT = 28,
+    SYS_KILL = 29,
+    SYS_SIGACTION = 30,
+    SYS_SIGPROCMASK = 31,
+    SYS_SIGRETURN = 32,
 };
 
 typedef long long xtime_t;
@@ -76,8 +80,42 @@ struct exitinfo {
 
 #define WAIT_NOHANG 1
 
+#define SPW_GROUP 1
+#define SPW_SIGDFL 2
+
+/* Same as on include/kernel/signum.h */
+#define SIGHUP 1
+#define SIGINT 2
+#define SIGQUIT 3
+#define SIGILL 4
+#define SIGABRT 6
 #define SIGFPE 8
+#define SIGKILL 9
+#define SIGUSR1 10
 #define SIGSEGV 11
+#define SIGUSR2 12
+#define SIGPIPE 13
+#define SIGTERM 15
+#define SIGCHLD 17
+#define SIGSTOP 19
+#define SIGWINCH 28
+#define SIGBIT(n) (1u << ((n) - 1))
+#define SIG_DFL ((void (*)(int))0)
+#define SIG_IGN ((void (*)(int))1)
+#define SA_RESTART 0x10000000
+#define SA_NODEFER 0x40000000
+#define SA_RESETHAND 0x80000000
+#define SIG_BLOCK 0
+#define SIG_UNBLOCK 1
+#define SIG_SETMASK 2
+#define KILL_THREAD 1
+
+struct sigact {
+    void (*handler)(int);
+    unsigned mask;
+    unsigned flags;
+    void (*restorer)(void);
+};
 
 /* Same as on the C library */
 #define O_RDONLY 0
@@ -89,6 +127,7 @@ struct exitinfo {
 #define ENOENT 2
 #define EIO 5
 #define ESRCH 3
+#define EINTR 4
 #define E2BIG 7
 #define ENOEXEC 8
 #define EBADF 9
@@ -132,6 +171,8 @@ struct exitinfo {
 #define TCGETS 0x5401
 #define TCSETS 0x5402
 #define TCSETSF 0x5404
+#define TIOCGPGRP 0x540F
+#define TIOCSPGRP 0x5410
 #define TIOCGWINSZ 0x5413
 #define TIOCSWINSZ 0x5414
 #define TIOCGPTPEER 0x5441
@@ -202,6 +243,11 @@ static inline long spawn_env(const char *program, const char **args, const char 
     return syscall(SYS_SPAWN, (long)program, (long)args, (long)envs, (long)streams, 0);
 }
 
+static inline long spawn_flags(const char *program, const char **args, int *streams, int flags)
+{
+    return syscall(SYS_SPAWN, (long)program, (long)args, 0, (long)streams, flags);
+}
+
 static inline long spawn(const char *program, const char **args, int *streams)
 {
     return spawn_env(program, args, 0, streams);
@@ -216,6 +262,46 @@ static inline long thread(void (*entry)(long), long param)
 static inline long wait(long pid, struct exitinfo *info, int flags)
 {
     return syscall(SYS_WAIT, pid, (long)info, flags, 0, 0);
+}
+
+static inline int getpid()
+{
+    int pid = -1;
+    syscall(SYS_GINFO, SNFO_PID, (long)&pid, sizeof(pid), 0, 0);
+    return pid;
+}
+
+static inline long kill(long pid, int signum)
+{
+    return syscall(SYS_KILL, pid, signum, 0, 0, 0);
+}
+
+/* Only for one thread of our own process, zero is the current one */
+static inline long kill_thread(long pid, int signum)
+{
+    return syscall(SYS_KILL, pid, signum, KILL_THREAD, 0, 0);
+}
+
+/* The end of all the handlers */
+void signal_restorer(void);
+__asm__(".globl signal_restorer\n"
+        ".hidden signal_restorer\n"
+        "signal_restorer:\n"
+        "    mov $32, %eax\n"
+        "    int $0x40\n");
+
+static inline long signal(int signum, void (*handler)(int), unsigned mask, unsigned flags)
+{
+    struct sigact action = { handler, mask, flags, signal_restorer };
+    return syscall(SYS_SIGACTION, signum, (long)&action, 0, 0, 0);
+}
+
+/* Change the blocked signals, returns those which were blocked */
+static inline unsigned block(int how, unsigned set)
+{
+    unsigned previous = 0;
+    syscall(SYS_SIGPROCMASK, how, (long)&set, (long)&previous, 0, 0);
+    return previous;
 }
 
 /* Wait if `*addr` is still `val`, forever with a negative timeout */

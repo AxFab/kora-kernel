@@ -132,7 +132,9 @@ static void do_memory_fault(const char *name, const char *program)
 static void do_fault(const char *name, const char *program)
 {
     write(1, "r", 1);
-    if (equals(name, "null"))
+    if (equals(name, "slow")) // Nothing wrong
+        sleep_us(100 * MSEC);
+    else if (equals(name, "null"))
         *(volatile int *)0x10 = 1;
     else if (equals(name, "unmapped"))
         *(volatile int *)0xB0000000 = 1;
@@ -243,6 +245,199 @@ static void do_seat(const char *mode)
         *(volatile int *)0x10 = 1;
 }
 
+/* -- Signals --------------------------------------------------------------- */
+static volatile int signals = 0;
+static volatile char *broken;
+
+static void on_signal(int signum)
+{
+    (void)signum;
+    signals++;
+}
+
+static void on_fault_exit(int signum)
+{
+    exit(40 + signum);
+}
+
+/* Make the memory valid, so the program goes on */
+static void on_fault_fix(int signum)
+{
+    (void)signum;
+    signals++;
+    mprotect((void *)broken, 4096, PROT_READ | PROT_WRITE);
+}
+
+static void on_fault_again(int signum)
+{
+    (void)signum;
+    signals++;
+    *(volatile int *)0x10 = 1;
+}
+
+static int overflow(int value)
+{
+    volatile char buf[1000];
+    buf[value % 1000] = value;
+    return overflow(value + 1) + buf[0];
+}
+
+/* The result depends on all the registers */
+static unsigned compute()
+{
+    unsigned a = 1, b = 2, c = 3, d = 5, e = 7;
+    for (int i = 0; i < 3000000; ++i) {
+        a = a * 31 + b;
+        b = (b ^ c) + (a >> 7);
+        c += d * 17;
+        d = (d << 3) ^ (e >> 2);
+        e = e + a + (b > c);
+    }
+    return a ^ b ^ c ^ d ^ e;
+}
+
+static void wait_futex(long value)
+{
+    (void)value;
+    data[1] = 0;
+    futex_wait(&data[1], 0, -1);
+    exit(0);
+}
+
+static void spin_thread(long value)
+{
+    (void)value;
+    for (;;)
+        work(100000);
+}
+
+static void fault_thread(long value)
+{
+    *(volatile int *)0x10 = value;
+}
+
+/* Give our own registers to the kernel, as if a handler was at its end */
+static void fake_return(unsigned eip, unsigned eflags)
+{
+    static unsigned frame[32];
+    static unsigned stack[1024];
+    // signum, mask, edi, esi, ebp, ebx, edx, ecx, eax, eip, eflags, esp
+    frame[11] = eip;
+    frame[12] = eflags;
+    frame[13] = (unsigned)&stack[1000];
+    __asm__ volatile("mov %0, %%esp; int $0x40" : : "r"(&frame[2]), "a"(SYS_SIGRETURN));
+}
+
+static void privileged()
+{
+    write(1, "r", 1);
+    __asm__ volatile("cli");
+    write(1, "s", 1);
+    exit(0);
+}
+
+/* Receive some signals. We write one byte once we are ready. */
+static int do_signal(const char *mode, const char *program)
+{
+    char ch;
+    if (equals(mode, "count")) { // During a long computation
+        unsigned expected = compute();
+        signal(SIGUSR1, on_signal, 0, 0);
+        write(1, "r", 1);
+        while (signals < 20) {
+            if (compute() != expected)
+                return 1;
+        }
+        return 0;
+    }
+    if (equals(mode, "spin")) {
+        write(1, "r", 1);
+        spin_thread(0);
+    } else if (equals(mode, "read")) {
+        write(1, "r", 1);
+        read(0, &ch, 1);
+        return 1;
+    } else if (equals(mode, "wait")) {
+        const char *args[] = { "sleep", 0 };
+        int streams[] = { 0, 1, 1 };
+        spawn(program, args, streams);
+        write(1, "r", 1);
+        wait(-1, 0, 0);
+        return 1;
+    } else if (equals(mode, "threads")) { // Blocked, or not
+        thread(wait_futex, 0);
+        thread(spin_thread, 0);
+        write(1, "r", 1);
+        wait_futex(0);
+    } else if (equals(mode, "thread-fault")) {
+        thread(fault_thread, 0);
+        write(1, "r", 1);
+        for (;;)
+            sleep_us(1000 * MSEC);
+    } else if (equals(mode, "main-ended")) { // Only a thread remains
+        thread(wait_futex, 0);
+        write(1, "r", 1);
+        return 5;
+    } else if (equals(mode, "fault-exit")) {
+        signal(SIGSEGV, on_fault_exit, 0, 0);
+        *(volatile int *)0x10 = 1;
+        return 1;
+    } else if (equals(mode, "divide-exit")) {
+        volatile int zero = 0;
+        signal(SIGFPE, on_fault_exit, 0, 0);
+        return 1 / zero;
+    } else if (equals(mode, "privilege-exit")) {
+        signal(SIGSEGV, on_fault_exit, 0, 0);
+        __asm__ volatile("cli");
+        return 1;
+    } else if (equals(mode, "illegal-exit")) {
+        signal(SIGILL, on_fault_exit, 0, 0);
+        __asm__ volatile("ud2");
+        return 1;
+    } else if (equals(mode, "fault-fix")) {
+        broken = mmap(4096);
+        mprotect((void *)broken, 4096, PROT_READ);
+        signal(SIGSEGV, on_fault_fix, 0, 0);
+        broken[5] = 'z';
+        return broken[5] == 'z' && signals == 1 ? 0 : 1;
+    } else if (equals(mode, "fault-again")) {
+        signal(SIGSEGV, on_fault_again, 0, 0);
+        *(volatile int *)0x10 = 1;
+    } else if (equals(mode, "fault-blocked")) {
+        signal(SIGSEGV, on_fault_exit, 0, 0);
+        block(SIG_BLOCK, ~0u);
+        *(volatile int *)0x10 = 1;
+    } else if (equals(mode, "fault-ignored")) {
+        signal(SIGSEGV, SIG_IGN, 0, 0);
+        *(volatile int *)0x10 = 1;
+    } else if (equals(mode, "overflow")) {
+        signal(SIGSEGV, on_fault_exit, 0, 0);
+        return overflow(0);
+    } else if (equals(mode, "lost-stack")) {
+        signal(SIGUSR1, on_signal, 0, 0);
+        __asm__ volatile("mov $0xC0100000, %%esp; int $0x40" : : "a"(SYS_KILL), "c"(0), "d"(SIGUSR1), "b"(KILL_THREAD));
+    } else if (equals(mode, "return-lost")) {
+        __asm__ volatile("mov $0xC0100000, %%esp; int $0x40" : : "a"(SYS_SIGRETURN));
+    } else if (equals(mode, "return-kernel")) {
+        fake_return(0x00102000, 0x202);
+    } else if (equals(mode, "return-privilege")) {
+        fake_return((unsigned)privileged, 0x3002); // I/O allowed, without interruptions
+    } else if (equals(mode, "inherit")) {
+        // What our parent has ignored or blocked
+        struct sigact action = { 0, 0, 0, 0 };
+        syscall(SYS_SIGACTION, SIGUSR1, 0, (long)&action, 0, 0);
+        int code = action.handler == SIG_IGN ? 1 : action.handler == SIG_DFL ? 0 : 100;
+        syscall(SYS_SIGACTION, SIGUSR2, 0, (long)&action, 0, 0);
+        code += action.handler == SIG_DFL ? 0 : 100;
+        return code + (block(SIG_BLOCK, 0) == SIGBIT(SIGTERM) ? 2 : 0);
+    } else if (equals(mode, "window")) {
+        signal(SIGWINCH, on_signal, 0, 0);
+        write(1, "r", 1);
+        return read(0, &ch, 1) == -1 && sys_errno == EINTR && signals == 1 ? 7 : 1;
+    }
+    return 1;
+}
+
 static int number(const char *text)
 {
     int value = 0;
@@ -309,6 +504,8 @@ int main(int argc, char **argv)
         return do_orphans(argv[0]);
     else if (equals(mode, "threads"))
         return do_threads();
+    else if (equals(mode, "signal"))
+        return do_signal(argv[2], argv[0]);
     else if (equals(mode, "futex"))
         return do_futex(argv[0], equals(argv[2], "shared"));
     else

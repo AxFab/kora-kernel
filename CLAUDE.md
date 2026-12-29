@@ -124,6 +124,7 @@ directories inside the build tree (defaults to the source tree).
 make                   # Build the kernel (freestanding, requires cross-compiler)
 make check             # Build and run all hosted unit tests (scripts/check.sh)
 make check TESTS="fs_ext2 net_ip0"  # Only some scenarios
+scripts/test-libc.sh   # Check signals and processes of kora-libc (C89), the same way
 scripts/test-user.sh   # Run programs on the kernel, under QEMU (needs Docker)
 scripts/run-app.sh calc  # Run a graphical program of kora-utils alone, under QEMU (needs Docker and xorriso)
 scripts/test-disk.sh   # Check ata and ext2 on the kernel, under QEMU (needs Docker and e2fsprogs)
@@ -385,7 +386,7 @@ TS_RUNNING → TS_ABORTED`.
 - **`scall_mem.c`** — `sys_mmap`, `sys_munmap`, `sys_mprotect`
 - **`scall_sys.c`** — `sys_ginfo`, `sys_sinfo`, `sys_xtime`
 - **`scall_task.c`** — `sys_exit`, `sys_spawn`, `sys_thread`,
-  `sys_sleep`, `sys_futex_*`, `sys_wait` (children of the calling task, a
+  `sys_sleep`, `sys_futex_*`, the signals, `sys_wait` (children of the calling task, a
   thread only with its id)
 - **`common.c`** — `stackdump()`, misc helpers
 - **`modules.c`** — Commented-out stubs (kept as reference during refactors)
@@ -467,8 +468,25 @@ to be used as the streams of a program: there is no `/dev/pts`, nor `/dev/tty`.
   `EAGAIN`. The terminal would block with its own program otherwise.
 - The end: the master reads zero once all the slaves are closed (and everything
   has been read), slaves read zero and write with `EIO` once the master is closed.
-- `^C`, `^\`, `^Z` only forget the line, and a new size isn't told to the
-  programs: look for `TODO` in this file once there are signals.
+- `^C`, `^\` and `^Z` forget the line and send `SIGINT`, `SIGQUIT`, `SIGTSTP` to
+  the group of `TIOCSPGRP`. A new size sends `SIGWINCH`, the end of the master
+  `SIGHUP`. Without any group (the default) nobody gets them.
+
+### Signals (`src/tasks/signals.c`)
+
+- The actions are shared by the threads of a process (`sigtable_t`), each thread
+  has its own mask. The bit of the signal `n` is `n - 1`, as in `sigset_t`.
+- They are handled on the way back to user mode (`signal_handle()` on
+  `arch/i386/boot/irq.c`): system call, interrupt or fault. What was interrupted is
+  on the stack of the program, `SYS_SIGRETURN` restores it. The kernel has no code
+  in user space: `sigaction` needs a `restorer`, given by `kora-libc`.
+- The default action ends the whole process, a fault in one of its threads too.
+- What can block for long must give up with `EINTR`: `cnd_wait_intr()`, or
+  `task_pause()`. `read`, `write`, `wait` and `fcntl` start again when no
+  handler was called or with `SA_RESTART`, but never `sleep` and `futex_wait`.
+- Order of the locks: `sch->lock`, then the one of `sigtable_t`, then `sch_lock`.
+- `SPW_GROUP` puts a new process in its own group. Ignored and blocked signals are
+  kept by the children, unless `SPW_SIGDFL`.
 
 ### Files of the processes
 
@@ -570,8 +588,9 @@ The `.ksymbols` ELF section holds pointers to all `kapi_t` records;
 - **DNS / NTP**: Not implemented (stubs only).
 - **SMP**: Data structures are lock-protected and SMP-ready, but
   `kready()` / multi-CPU scheduling is untested.
-- **Signals**: `task_raise()` sets a bitmask; delivery of `SIGCHLD` is
-  wired; full `sigaction` / `sigreturn` not implemented.
+- **Signals**: no stop nor continue (`SIGSTOP` is refused, `SIGTSTP` does nothing
+  by default), no `SA_SIGINFO`, no alarm. The FPU state isn't saved around a
+  handler.
 - **Process end**: `exit` only ends the calling task, the other threads of
   the process continue.  A thread nobody waits for stays a zombie until its
   creator ends.  A fault inside the kernel loses the resources of the task.

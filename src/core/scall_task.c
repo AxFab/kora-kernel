@@ -21,15 +21,11 @@
 #include <kernel/memory.h>
 #include <kernel/vfs.h>
 #include <kernel/errno.h>
+#include <kernel/signum.h>
 #include <kernel/syscalls.h>
 
 #include <kernel/mman.h>
 #include <bits/io.h>
-
-// Signals
-// #define SYS_SIGRAISE  15
-// #define SYS_SIGACTION  16
-// #define SYS_SIGRETURN  17
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
@@ -70,9 +66,13 @@ long sys_sleep(xtime_t *timeout, xtime_t *remain)
     if (delay <= 0)
         scheduler_switch(TS_READY);
     else {
-        xtime_t rest = sleep_timer(delay);
+        xtime_t rest = sleep_timer_intr(delay);
         if (remain)
             *remain = rest;
+        if (rest > 0) {
+            errno = EINTR;
+            return -1;
+        }
     }
     errno = 0;
     return 0;
@@ -98,7 +98,7 @@ long sys_futex_wait(int *addr, int val, xtime_t *timeout, int flags)
         return -1;
     if (vmsp_check(__current->vmsp, timeout, sizeof(xtime_t), VM_RD) != 0)
         return -1;
-    int ret = futex_wait(addr, val, *timeout, flags);
+    int ret = futex_wait(addr, val, *timeout, flags | FUTEX_INTR);
     if (ret == 0)
         return 0;
     errno = ret;
@@ -132,6 +132,10 @@ long sys_spawn(const char *program, const char **args, const char **envs, int *s
         return -1;
     if (vmsp_check(__current->vmsp, streams, 3 * sizeof(int), VM_RD) != 0)
         return -1;
+    if (flags & ~(SPW_GROUP | SPW_SIGDFL)) {
+        errno = EINVAL;
+        return -1;
+    }
 
     file_t *files[3];
 
@@ -148,7 +152,7 @@ long sys_spawn(const char *program, const char **args, const char **envs, int *s
     }
     // Unlock fset
 
-    size_t pid = task_spawn(program, args, envs, files);
+    size_t pid = task_spawn(program, args, envs, files, flags);
 
     int err = errno;
     for (int i = 0; i < 3; ++i)
@@ -170,4 +174,97 @@ long sys_thread(const char *name, void *entry, void *params, size_t len, int fla
     }
 
     return task_thread(name, entry, params, len, KEEP_FS | KEEP_FSET | KEEP_VM);
+}
+
+/* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
+
+/* Send a signal to a process. Zero is our own group, -N is the group N. Without
+ * any signal (zero), this only checks if there is someone. */
+long sys_kill(int pid, int signum, int flags)
+{
+    if (signum < 0 || signum >= SIG_COUNT || (flags & ~KILL_THREAD) != 0 || (flags != 0 && pid < 0)) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (pid == -1) { // Everyone, that's never a good idea without users
+        errno = EPERM;
+        return -1;
+    }
+    if (signum == SIGSTOP) { // A process can't be stopped yet
+        errno = ENOSYS;
+        return -1;
+    }
+
+    if (pid < 0 || (pid == 0 && flags == 0)) {
+        if (task_raise_group(pid != 0 ? (size_t)-pid : signal_group(__current), signum))
+            return 0;
+        errno = ESRCH;
+        return -1;
+    }
+
+    // The scheduler is locked, so this task can't be released
+    scheduler_t *sch = &__scheduler;
+    int err = 0;
+    splock_lock(&sch->lock);
+    task_t *task = pid == 0 ? __current : bbtree_search_eq(&sch->task_tree, pid, task_t, node);
+    if (task == NULL)
+        err = ESRCH;
+    else if (flags & KILL_THREAD && task->signals != __current->signals)
+        err = ESRCH; // Only for our own threads
+    else if (task->signals == NULL)
+        err = EPERM; // A task of the kernel
+    else if (signum != 0 && flags & KILL_THREAD)
+        task_raise_thread(task, signum);
+    else if (signum != 0)
+        task_raise(task, signum);
+    splock_unlock(&sch->lock);
+    errno = err;
+    return err == 0 ? 0 : -1;
+}
+
+long sys_sigaction(int signum, const struct sigact *action, struct sigact *previous)
+{
+    if (action != NULL && vmsp_check(__current->vmsp, action, sizeof(*action), VM_RD) != 0)
+        return -1;
+    if (previous != NULL && vmsp_check(__current->vmsp, previous, sizeof(*previous), VM_WR) != 0)
+        return -1;
+
+    struct sigact copy, old;
+    if (action != NULL) {
+        copy = *action;
+        bool caught = copy.handler != SIG_DFL && copy.handler != SIG_IGN;
+        if ((copy.flags & ~(SA_RESTART | SA_NODEFER | SA_RESETHAND)) != 0 || (caught && copy.restorer == NULL)) {
+            errno = EINVAL;
+            return -1;
+        }
+    }
+    if (signum < 0 || signal_action(signum, action != NULL ? &copy : NULL, &old) != 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (previous != NULL)
+        *previous = old;
+    return 0;
+}
+
+/* Which signals must wait? This is only for the current thread. */
+long sys_sigprocmask(int how, const uint32_t *set, uint32_t *previous)
+{
+    if (set != NULL && vmsp_check(__current->vmsp, set, sizeof(*set), VM_RD) != 0)
+        return -1;
+    if (previous != NULL && vmsp_check(__current->vmsp, previous, sizeof(*previous), VM_WR) != 0)
+        return -1;
+    if (set != NULL && (how < SIG_BLOCK || how > SIG_SETMASK)) {
+        errno = EINVAL;
+        return -1;
+    }
+
+    // Both can be the same variable
+    uint32_t blocked = __current->blocked;
+    uint32_t value = set != NULL ? *set : 0;
+    if (previous != NULL)
+        *previous = blocked;
+    if (set != NULL)
+        signal_return(how == SIG_BLOCK ? blocked | value : how == SIG_UNBLOCK ? blocked & ~value : value);
+    return 0;
 }

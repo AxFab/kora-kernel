@@ -59,7 +59,8 @@ enum task_status {
 typedef struct task task_t;
 typedef enum task_status task_status_t;
 typedef struct scheduler scheduler_t;
-typedef void *sig_handler_t;
+typedef struct sigtable sigtable_t; /* See signals.c */
+typedef struct sigact sigact_t;
 
 typedef struct task_params task_params_t;
 typedef struct masterclock masterclock_t;
@@ -120,8 +121,10 @@ struct task {
     bool wakeup; /* Someone tried to wake up the task before it stops */
     size_t ustack; /* User stack */
 
-    uint32_t raised;
-    sig_handler_t shandler[32];
+    sigtable_t *signals; /* Shared with the threads, NULL for the kernel */
+    uint32_t raised; /* Signals for this thread */
+    uint32_t blocked;
+    bool interruptible; /* Blocked, but a signal can wake it up */
 
     char sc_log[SCLOG_SIZE]; // System call in progress, see irq_syscall()
 
@@ -183,7 +186,18 @@ int cpu_no();
 task_t *task_search(size_t pid);
 task_t *task_next(size_t pid);
 size_t task_start(const char *name, void *func, void *arg);
+/* Signals: the scheduler must be locked for the first two */
 void task_raise(task_t *task, unsigned signum);
+void task_raise_thread(task_t *task, unsigned signum);
+bool task_raise_group(size_t group, unsigned signum);
+void signal_setup(task_t *task, task_t *parent, int flags);
+void signal_release(task_t *task);
+void signal_fault(unsigned signum);
+unsigned signal_next(sigact_t *action, uint32_t *mask);
+void signal_return(uint32_t mask);
+int signal_action(unsigned signum, const sigact_t *action, sigact_t *previous);
+size_t signal_group(task_t *task);
+bool task_pause(bool intr);
 void task_stop(int code);
 /* Root and working directory of the current task */
 fs_anchor_t *task_fsa();
@@ -194,7 +208,7 @@ long task_wait(long pid, struct exitinfo *info, int flags);
 
 /* All the arguments and the environment of a program */
 #define TASK_PARAMS_MAX (8 * PAGE_SIZE)
-size_t task_spawn(const char *program, const char **args, const char **envs, file_t **files);
+size_t task_spawn(const char *program, const char **args, const char **envs, file_t **files, int flags);
 size_t task_thread(const char *name, void *entry, void *params, size_t len, int flags);
 
 // _Noreturn void task_firstinit();
@@ -204,6 +218,7 @@ size_t task_thread(const char *name, void *entry, void *params, size_t len, int 
 void scheduler_add(scheduler_t *sch, task_t *task);
 void scheduler_rm(scheduler_t *sch, task_t *task, int status);
 void scheduler_switch(int status);
+void scheduler_awake(void);
 
 
 void scheduler_init(void);
@@ -228,6 +243,7 @@ int futex_wake(int *addr, int val, int flags);
 
 void itimer_create(inode_t *ino, long delay, long interval);
 xtime_t sleep_timer(xtime_t timeout);
+xtime_t sleep_timer_intr(xtime_t timeout);
 
 
 masterclock_t *clock_init(xtime_t now);

@@ -85,19 +85,20 @@ static void advent_wake_task(masterclock_t *clock, advent_t *advent)
 }
 
 /* Block the current task until the delay, or a call to advent_resume_task() */
-void advent_pause_task(masterclock_t *clock, advent_t *advent, xtime_t timeout)
+void advent_pause_task(masterclock_t *clock, advent_t *advent, xtime_t timeout, bool intr)
 {
     might_sleep();
     splock_lock(&clock->lock);
     advent_register(clock, advent, timeout);
     splock_unlock(&clock->lock);
-    scheduler_switch(TS_BLOCKED);
+    task_pause(intr);
     might_sleep();
 #ifdef KORA_KRN
     // Someone else might have woken us up
     splock_lock(&clock->lock);
     advent_unregister(clock, advent);
     splock_unlock(&clock->lock);
+    scheduler_awake();
 #endif
 }
 
@@ -167,10 +168,10 @@ static void futex_wake_advent(masterclock_t *clock, advent_t *advent)
 
 /* Block the current task while the value at this address is `val`. A negative
  * timeout is endless. Returns zero, or the code of an error: EAGAIN if the value
- * is not the same, or ETIMEDOUT. The task might be awake without any reason. */
+ * is not the same, ETIMEDOUT, or EINTR for a signal with FUTEX_INTR. The task might
+ * be awake without any reason. */
 int futex_wait(int *addr, int val, xtime_t timeout, int flags)
 {
-    (void)flags;
     size_t key;
     bbtree_t *tree;
     might_sleep();
@@ -197,14 +198,16 @@ int futex_wait(int *addr, int val, xtime_t timeout, int flags)
     ll_append(&futex->queue, &advent.node);
     advent_register(&__clock, &advent, timeout);
     splock_unlock(&__clock.lock);
-    scheduler_switch(TS_BLOCKED);
+    bool pending = task_pause(flags & FUTEX_INTR);
 
     // Nothing remains here, unless someone else woke us up
     splock_lock(&__clock.lock);
+    bool interrupted = pending && advent.object != NULL;
     futex_leave(&advent);
     advent_unregister(&__clock, &advent);
     splock_unlock(&__clock.lock);
-    return advent.did_timeout ? ETIMEDOUT : 0;
+    scheduler_awake();
+    return advent.did_timeout ? ETIMEDOUT : interrupted ? EINTR : 0;
 }
 
 /* Wake up to `val` tasks, then move up to `val2` others to the second futex.
@@ -302,8 +305,7 @@ static xtime_t clock_load(const xtime_t *time)
     return value;
 }
 
-/* Block the current task, returns the remaining time if it's awake before */
-xtime_t sleep_timer(xtime_t timeout)
+static xtime_t sleep_until(xtime_t timeout, bool intr)
 {
     if (timeout <= 0) {
         scheduler_switch(TS_READY);
@@ -313,11 +315,23 @@ xtime_t sleep_timer(xtime_t timeout)
     memset(&advent, 0, sizeof(advent));
     advent.wake = advent_wake_task;
     xtime_t start = clock_load(&__clock.monotonic);
-    advent_pause_task(&__clock, &advent, timeout);
+    advent_pause_task(&__clock, &advent, timeout, intr);
     if (advent.did_timeout)
         return 0;
     xtime_t elapsed = clock_load(&__clock.monotonic) - start;
     return MAX(0, timeout - elapsed);
+}
+
+/* Block the current task, returns the remaining time if it's awake before */
+xtime_t sleep_timer(xtime_t timeout)
+{
+    return sleep_until(timeout, false);
+}
+
+/* The same, but a signal also wakes it up */
+xtime_t sleep_timer_intr(xtime_t timeout)
+{
+    return sleep_until(timeout, true);
 }
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */

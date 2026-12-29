@@ -109,6 +109,7 @@ void kwrite(const char *buf);
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
+#define FUTEX_INTR 0x10000 /* A signal can stop the wait: EINTR */
 int futex_wait(int *addr, int val, xtime_t timeout, int flags);
 int futex_requeue(int *addr, int val, int val2, int *addr2, int flags);
 int futex_wake(int *addr, int val, int flags);

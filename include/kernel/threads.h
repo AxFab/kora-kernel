@@ -24,6 +24,12 @@
 
 #include <threads.h>
 
+/* There are no signals on the host tests, see the one of the kernel below */
+static inline int cnd_wait_intr(cnd_t *cond, mtx_t *mutex, const struct timespec *time_point)
+{
+    return time_point == NULL ? cnd_wait(cond, mutex) : cnd_timedwait(cond, mutex, time_point);
+}
+
 #else /* KORA_KRN */
 
 #include <bits/cdefs.h>
@@ -130,6 +136,8 @@ int cnd_broadcast(cnd_t *cond);
 int cnd_wait(cnd_t *cond, mtx_t *mutex);
 /* blocks on a condition variable, with a timeout */
 int cnd_timedwait(cnd_t *restrict cond, mtx_t *restrict mutex, const struct timespec *restrict time_point);
+/* The same, but returns EINTR if there is a signal to handle (only on the kernel) */
+int cnd_wait_intr(cnd_t *cond, mtx_t *mutex, const struct timespec *time_point);
 /* destroys a condition variable */
 void cnd_destroy(cnd_t *cond);
 

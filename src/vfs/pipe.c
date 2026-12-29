@@ -145,6 +145,14 @@ static int pipe_lock(pipe_t *pipe, int flags)
     return -1;
 }
 
+/* A signal stopped the wait: give what is already done, or an error */
+static int pipe_interrupted(pipe_t *pipe, int bytes)
+{
+    mtx_unlock(&pipe->mutex);
+    errno = bytes > 0 ? 0 : EINTR;
+    return bytes > 0 ? bytes : -1;
+}
+
 int pipe_write(inode_t *ino, const char *buf, size_t len, xoff_t off, int flags)
 {
     pipe_t *pipe = ino->fl_data;
@@ -172,8 +180,10 @@ int pipe_write(inode_t *ino, const char *buf, size_t len, xoff_t off, int flags)
         }
         while (len > pipe->size - pipe->avail && pipe->size * 2 <= pipe->max_size)
             pipe_resize_unlock_(pipe, MIN(pipe->size * 2, pipe->max_size));
-        while (len > pipe->size - pipe->avail && !pipe->broken)
-            cnd_wait(&pipe->wr_cond, &pipe->mutex);
+        while (len > pipe->size - pipe->avail && !pipe->broken) {
+            if (cnd_wait_intr(&pipe->wr_cond, &pipe->mutex, NULL) == EINTR)
+                return pipe_interrupted(pipe, 0);
+        }
     }
     while (len > 0) {
         if (pipe->broken) {
@@ -196,7 +206,8 @@ int pipe_write(inode_t *ino, const char *buf, size_t len, xoff_t off, int flags)
             //    pipe_erase_unlock_(pipe, len);
             //    continue;
             //}
-            cnd_wait(&pipe->wr_cond, &pipe->mutex);
+            if (cnd_wait_intr(&pipe->wr_cond, &pipe->mutex, NULL) == EINTR)
+                return pipe_interrupted(pipe, bytes);
             continue;
         }
         memcpy(pipe->wpen, buf, cap);
@@ -232,8 +243,10 @@ int pipe_read(inode_t *ino, char *buf, size_t len, xoff_t off, int flags)
             errno = E2BIG;
             return -1;
         }
-        while (len > pipe->avail && !pipe->hangup)
-            cnd_wait(&pipe->rd_cond, &pipe->mutex);
+        while (len > pipe->avail && !pipe->hangup) {
+            if (cnd_wait_intr(&pipe->rd_cond, &pipe->mutex, NULL) == EINTR)
+                return pipe_interrupted(pipe, 0);
+        }
     }
     while (len > 0) {
         int cap = MIN3(len, (size_t)(pipe->end - pipe->rpen), pipe->avail);
@@ -246,7 +259,8 @@ int pipe_read(inode_t *ino, char *buf, size_t len, xoff_t off, int flags)
             if (flags & IO_NOBLOCK)
                 break;
             cnd_broadcast(&pipe->wr_cond);
-            cnd_wait(&pipe->rd_cond, &pipe->mutex);
+            if (cnd_wait_intr(&pipe->rd_cond, &pipe->mutex, NULL) == EINTR)
+                return pipe_interrupted(pipe, bytes);
             continue;
         }
         memcpy(buf, pipe->rpen, cap);

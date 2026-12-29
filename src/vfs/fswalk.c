@@ -18,6 +18,7 @@ struct pelmt {
 
 static fnode_t *vfs_release_path(path_t *path, bool keep_node)
 {
+    int err = errno; // kfree() clears it
     fnode_t *node = path->node;
     pelmt_t *el;
     for (;;) {
@@ -31,6 +32,7 @@ static fnode_t *vfs_release_path(path_t *path, bool keep_node)
         node = NULL;
     }
     kfree(path);
+    errno = err;
     return node;
 }
 

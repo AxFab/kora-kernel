@@ -24,6 +24,7 @@
 #include <kernel/irq.h>
 #include <kernel/signum.h>
 #include <kernel/errno.h>
+#include <kernel/syscalls.h>
 
 typedef struct regs regs_t;
 struct regs {
@@ -83,7 +84,7 @@ x86fault_t x86_exceptions[] = {
     { .name = "Breakpoint", .mnemonic = "#BP", .raise = SIGTRAP }, // 3 - TRAP
     { .name = "Overflow", .mnemonic = "#OF", .raise = SIGTRAP }, // 4 - TRAP
     { .name = "Bound Range Exceeded", .mnemonic = "#BR", .raise = SIGABRT }, // 5 - FAULT
-    { .name = "Invalid Opcode", .mnemonic = "#UD", .raise = SIGKILL }, // 6 - FAULT
+    { .name = "Invalid Opcode", .mnemonic = "#UD", .raise = SIGILL }, // 6 - FAULT
     { .name = "Device Not Available", .mnemonic = "#NM", .raise = SIGKILL }, // 7 - FAULT
     { .name = "Double Fault", .mnemonic = "#DF", .raise = SIGKILL }, // 8 - ABORT, ERR_CODE
     { .name = "Coprocessor Segment Overrun", .mnemonic = NULL, .raise = SIGABRT }, // 9 - FAULT
@@ -115,11 +116,113 @@ static bool is_usermode(uint32_t cs)
     return (cs & 3) == 3;
 }
 
+// -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
+
+/* The processor saves those when it leaves an application */
+struct x86iret {
+    uint32_t eip;
+    uint32_t cs;
+    uint32_t eflags;
+    uint32_t esp;
+    uint32_t ss;
+};
+
+/* What we write on the stack of an application to run a handler. At the end it
+ * returns to the restorer, which calls SYS_SIGRETURN to put all this back. */
+struct x86sigframe {
+    uint32_t restorer; // Return address of the handler
+    uint32_t signum; // Its parameter
+    uint32_t mask;
+    uint32_t edi, esi, ebp, ebx, edx, ecx, eax;
+    uint32_t eip, eflags, esp;
+};
+
+/* The flags an application can change: CF PF AF ZF SF TF DF OF AC ID */
+#define x86_EFLAGS_USER 0x00240DD5
+#define x86_EFLAGS_DF 0x00000400
+#define x86_EFLAGS_TF 0x00000100
+
+/* We are going back to an application, but there might be some signals to handle
+ * before. `iret` is what will be used to go back. For a system call interrupted by
+ * a signal, `restart` has the registers EAX and EDX before the call. */
+static void signal_handle(regs_t *regs, uint32_t *back, const uint32_t *restart)
+{
+    struct x86iret *iret = (struct x86iret *)back;
+    if (!is_usermode(iret->cs))
+        return;
+
+    // The interruptions were off, but the stack of the application is not always
+    // loaded, and the process might have to end.
+    irq_reset(true);
+    for (;;) {
+        sigact_t action;
+        uint32_t mask;
+        unsigned signum = signal_next(&action, &mask);
+        if (restart != NULL && (signum == 0 || action.flags & SA_RESTART)) {
+            regs->eax = restart[0];
+            regs->edx = restart[1];
+            iret->eip -= 2; // Size of `int 0x40`
+        }
+        restart = NULL;
+        if (signum == 0)
+            return;
+
+        // As for any function call, the stack is aligned before the return address
+        size_t top = (iret->esp - sizeof(struct x86sigframe)) & ~15;
+        struct x86sigframe *frame = (struct x86sigframe *)(top - sizeof(uint32_t));
+        if (vmsp_check(__current->vmsp, frame, sizeof(*frame), VM_WR) != 0) {
+            // The stack is full, or lost
+            signal_return(~0u);
+            signal_fault(SIGSEGV);
+        }
+        frame->restorer = (uint32_t)action.restorer;
+        frame->signum = signum;
+        frame->mask = mask;
+        frame->edi = regs->edi;
+        frame->esi = regs->esi;
+        frame->ebp = regs->frame;
+        frame->ebx = regs->ebx;
+        frame->edx = regs->edx;
+        frame->ecx = regs->ecx;
+        frame->eax = regs->eax;
+        frame->eip = iret->eip;
+        frame->eflags = iret->eflags;
+        frame->esp = iret->esp;
+        iret->eip = (uint32_t)action.handler;
+        iret->esp = (uint32_t)frame;
+        iret->eflags &= ~(x86_EFLAGS_DF | x86_EFLAGS_TF);
+    }
+}
+
+/* End of a handler, everything comes back as it was before */
+static void signal_restore(regs_t *regs)
+{
+    // The return address has already been used
+    struct x86sigframe *frame = (struct x86sigframe *)(regs->esp - sizeof(uint32_t));
+    irq_reset(true);
+    if (vmsp_check(__current->vmsp, frame, sizeof(*frame), VM_RD) != 0) {
+        signal_return(~0u);
+        signal_fault(SIGSEGV);
+    }
+    regs->edi = frame->edi;
+    regs->esi = frame->esi;
+    regs->frame = frame->ebp;
+    regs->ebx = frame->ebx;
+    regs->edx = frame->edx;
+    regs->ecx = frame->ecx;
+    regs->eax = frame->eax;
+    regs->eip = frame->eip;
+    regs->eflags = (regs->eflags & ~x86_EFLAGS_USER) | (frame->eflags & x86_EFLAGS_USER);
+    regs->esp = frame->esp;
+    signal_return(frame->mask);
+}
+
 void x86_fault(int no, regs_t *regs)
 {
     x86fault_t *fault = &x86_exceptions[MIN(0x17, (unsigned)no)];
     dump_x86_regs(regs);
     irq_fault(fault->name, fault->raise, is_usermode(regs->cs));
+    signal_handle(regs, &regs->eip, NULL);
 }
 
 /* Some faults push an error code, just before the instruction pointer */
@@ -141,6 +244,7 @@ void x86_error(int no, int code, regs_t *regs)
     kprintf(-1, "\033[31m#GP: %d\033[0m\n", code);
     dump_x86_error_regs(regs);
     irq_fault(fault->name, fault->raise, is_usermode((&regs->eip)[2]));
+    signal_handle(regs, &regs->eip + 1, NULL);
 }
 
 void x86_pgflt(size_t vaddr, int code, regs_t *regs)
@@ -162,16 +266,13 @@ void x86_pgflt(size_t vaddr, int code, regs_t *regs)
 
     int ret = forbidden ? -1 : vmsp_resolve(vmsp, vaddr, missing, write);
     if (ret != 0) {
-        task_raise(__current, SIGSEGV);
-        // TODO -- Sigsegv should crash application!
         x86fault_t *fault = &x86_exceptions[14];
         vmsp_display(__mmu.kspace);
         if (__mmu.uspace)
             vmsp_display(__mmu.uspace);
         dump_x86_error_regs(regs);
         irq_fault(fault->name, fault->raise, code & x86_PFEC_USR);
-        scheduler_switch(TS_ZOMBIE);
-        // scheduler_switch(TS_READY);
+        signal_handle(regs, &regs->eip + 1, NULL);
     }
 }
 
@@ -201,6 +302,7 @@ void x86_irq(int no, regs_t *regs)
         pic_ack(no);
     irq_enter(no);
     // kprintf(-1, "cpu%d - x86-IRQ %d\n", cpu_no(), no);
+    signal_handle(regs, &regs->eip, NULL);
 }
 
 void x86_ipi(int no, regs_t *regs)
@@ -210,8 +312,20 @@ void x86_ipi(int no, regs_t *regs)
 
 void x86_syscall(regs_t *regs)
 {
+    if (regs->eax == SYS_SIGRETURN) {
+        signal_restore(regs);
+        signal_handle(regs, &regs->eip, NULL);
+        return;
+    }
+
+    const uint32_t before[] = { regs->eax, regs->edx };
     int ret = irq_syscall(regs->eax, regs->ecx, regs->edx,
                           regs->ebx, regs->esi, regs->edi);
     regs->eax = ret;
     regs->edx = errno;
+
+    // Those can be done again without any side effect
+    bool restart = ret == -1 && errno == EINTR && (before[0] == SYS_READ || before[0] == SYS_WRITE
+                                                   || before[0] == SYS_WAIT || before[0] == SYS_FCNTL);
+    signal_handle(regs, &regs->eip, restart ? before : NULL);
 }

@@ -286,16 +286,12 @@ ino_ops_t devfs_dir_ops = {
 int null_read(inode_t *ino, char *buf, size_t len, xoff_t off, int flags)
 {
     (void)ino;
+    (void)buf;
+    (void)len;
     (void)off;
-    if (flags & IO_NOBLOCK) {
-        errno = EWOULDBLOCK;
-        return 0;
-    }
-
-    mtx_t mtx;
-    mtx_init(&mtx, mtx_plain);
-    for (;;)
-        mtx_lock(&mtx);
+    (void)flags;
+    errno = 0;
+    return 0; // Always at the end of the file
 }
 
 /* Write opertion of '/dev/null */

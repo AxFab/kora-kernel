@@ -296,8 +296,9 @@ static int seat_read(inode_t *ino, char *buf, size_t len, xoff_t off, int flags)
             errno = EWOULDBLOCK;
             return -1;
         }
-        if (futex_wait(&client->ticket, ticket, timeout, 0) == ETIMEDOUT) {
-            errno = ETIMEDOUT;
+        int ret = futex_wait(&client->ticket, ticket, timeout, FUTEX_INTR);
+        if (ret == ETIMEDOUT || ret == EINTR) {
+            errno = ret;
             return -1;
         }
         if (timeout > 0)

@@ -111,6 +111,7 @@ static task_t *task_create(scheduler_t *sch, task_t *parent, const char *name, i
 /* Free what remains of a task, once it has been removed from the scheduler */
 static void task_free(task_t *task)
 {
+    signal_release(task);
     kunmap(task->stack, KSTACK_PAGES * PAGE_SIZE);
     if (task->name != NULL)
         kfree(task->name);
@@ -259,8 +260,8 @@ static const char *task_getenv(const task_params_t *info, const char *name)
 }
 
 /* Start a program. It shares its three streams with us: the position on a file
- * goes on from one program to the next. */
-size_t task_spawn(const char *program, const char **args, const char **envs, file_t **files)
+ * goes on from one program to the next. The flags are SPW_*. */
+size_t task_spawn(const char *program, const char **args, const char **envs, file_t **files, int flags)
 {
     const char *name = strrchr(program, '/');
     if (name == NULL)
@@ -275,6 +276,7 @@ size_t task_spawn(const char *program, const char **args, const char **envs, fil
         return 0;
 
     task_t *task = task_create(&__scheduler, __current, name, 0);
+    signal_setup(task, __current, flags);
     // task->proc = dlib_process(task->vfs, task->vm);
     for (int i = 0; i < 3; ++i)
         resx_put(task->fset, RESX_FILE, file_open(files[i]), (void *)file_close);
@@ -304,6 +306,7 @@ size_t task_spawn(const char *program, const char **args, const char **envs, fil
 size_t task_thread(const char *name, void *entry, void *params, size_t len, int flags)
 {
     task_t *task = task_create(&__scheduler, __current, name, flags);
+    signal_setup(task, __current, 0);
 
     // Save args
     task_params_t *info = kalloc(sizeof(task_params_t));
@@ -400,7 +403,8 @@ void task_ended(task_t *task)
             task_notify(sch, heir);
     }
 
-    task_raise(task->parent, SIGCHLD);
+    if (!task->is_thread)
+        task_raise(task->parent, SIGCHLD);
     task_notify(sch, task->parent);
     splock_unlock(&sch->lock);
 }
@@ -415,7 +419,8 @@ static bool task_wait_match(task_t *task, long pid, int flags)
 }
 
 /* Look for an ended child and release it. Returns its id, or zero when none is
- * ready with WAIT_NOHANG. The id can be -1 for any process. */
+ * ready with WAIT_NOHANG. The id can be -1 for any process. A signal stops the wait
+ * with EINTR. */
 long task_wait(long pid, struct exitinfo *info, int flags)
 {
     scheduler_t *sch = &__scheduler;
@@ -444,8 +449,16 @@ long task_wait(long pid, struct exitinfo *info, int flags)
 
         __current->waiting = true;
         splock_unlock(&sch->lock);
-        scheduler_switch(TS_BLOCKED);
+        bool pending = task_pause(true);
         splock_lock(&sch->lock);
+        bool notified = !__current->waiting;
+        __current->waiting = false;
+        scheduler_awake();
+        if (pending && !notified) {
+            splock_unlock(&sch->lock);
+            errno = EINTR;
+            return -1;
+        }
     }
 
     ll_remove(&sch->sch_zombie, &task->sch_node);
@@ -459,19 +472,4 @@ long task_wait(long pid, struct exitinfo *info, int flags)
     }
     task_free(task);
     return pid;
-}
-
-void task_raise(task_t *task, unsigned signum)
-{
-    scheduler_t *sch = &__scheduler;
-    assert(signum > 0 && signum < 31);
-    if (task == NULL)
-        return;
-
-    splock_lock(&task->lock);
-    task->raised |= 1 << signum;
-    if (task->status == TS_INTERRUPTIBLE)
-        scheduler_add(sch, task);
-
-    splock_unlock(&task->lock);
 }

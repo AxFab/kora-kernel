@@ -171,13 +171,12 @@ void irq_fault(const char *name, unsigned signum, bool usermode)
     }
 
     kprintf(KL_ERR, "Task.%d] Failure on CPU%d: %s\n", __current->pid, cpu_no(), name);
-    if (signum != 0) {
-        task_raise(__current, signum);
-        // TODO -- Deliver the signal. Until then, the faulty instruction would
-        // be executed again forever.
-        task_abort(signum, usermode);
-    }
-    scheduler_switch(TS_READY);
+    if (signum != 0 && usermode)
+        signal_fault(signum); // Returns if there is a handler to run
+    else if (signum != 0)
+        task_abort(signum, false);
+    else
+        scheduler_switch(TS_READY);
 }
 
 

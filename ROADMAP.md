@@ -15,18 +15,12 @@ writable filesystem**.
 These items must be resolved before the kernel can run any real userspace
 program reliably.
 
-### TASKS-1 — Signal delivery is not implemented
+### TASKS-1 — Stop and continue a process
 
-`task_raise()` only sets a bit in `task->raised`.  There is no code that
-actually delivers pending signals to a task before it returns to
-userspace, and `sigaction` / `sigreturn` syscalls are missing entirely
-from `__syscalls_info[]`.
-
-Impact: processes cannot be killed, `SIGCHLD` is set but never delivered,
-`waitpid` cannot work.
-
-Files: `src/tasks/threads.c`, `src/core/scall_task.c`,
-`include/kernel/syscalls.h`.
+The signals are delivered (`src/tasks/signals.c`), but a process can't be stopped:
+`SIGSTOP` is refused, `SIGTSTP`, `SIGTTIN`, `SIGTTOU` and `SIGCONT` do nothing by
+default. The shell needs them for `^Z`, `fg` and `bg`, with a `wait` which reports
+the stopped children. `SA_SIGINFO` and `alarm` are missing too.
 
 ---
 
@@ -422,7 +416,8 @@ File: `docs/Home.md`.
 
 ### v0.1 — "Can run krish"
 
-- [ ] Signal delivery (TASKS-1)
+- [x] Signal delivery
+- [ ] Stop and continue a process (TASKS-1)
 - [ ] Zombie reaping (TASKS-2)
 - [ ] `waitpid` (TASKS-6)
 - [x] Fix `valloc` bug (MEM-1)

@@ -32,7 +32,7 @@ SOURCES="${KORA_SOURCES:-$(dirname "$REPO_ROOT")}"
 DOCKER_IMAGE="axfab/kora-gcc:latest"
 CROSS="/i386-kora/bin/i386-kora-"
 OUT="build/app"
-COMMANDS="cat ls wc pwd sleep true false yes basename dirname cal"
+COMMANDS="cat ls wc pwd sleep true false yes basename dirname cal hd"
 SKIP=false
 RUN=true
 

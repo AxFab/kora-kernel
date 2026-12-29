@@ -38,6 +38,8 @@
 #define TCSETSW 0x5403 /* Once all the output has been read */
 #define TCSETSF 0x5404 /* And forget what hasn't been read of the input */
 #define TCFLSH 0x540B /* 0: forget the input, 1: the output, 2: both */
+#define TIOCGPGRP 0x540F
+#define TIOCSPGRP 0x5410 /* The group which receives the signals: Ctrl+C, size, end */
 #define TIOCGWINSZ 0x5413
 #define TIOCSWINSZ 0x5414
 #define TIOCGPTPEER 0x5441 /* Returns a new descriptor for the programs */
