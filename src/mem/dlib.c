@@ -169,6 +169,7 @@ dlib_t *dlib_create(const char *name, inode_t *ino)
     might_sleep();
     dlib_t *lib = kalloc(sizeof(dlib_t));
     mtx_init(&lib->mtx, mtx_plain);
+    splock_init(&lib->lock);
     lib->name = kstrdup(name);
     if (ino != NULL)
         lib->ino = vfs_open_inode(ino);
@@ -463,69 +464,93 @@ static dlsection_t *dlib_section_at(dlib_t *lib, size_t off)
     return NULL;
 }
 
-size_t dlib_fetch_page(dlib_t *lib, size_t off, bool blocking)
+/* Get a page already loaded, this can't sleep */
+static size_t dlib_loaded_page(dlib_t *lib, int idx)
 {
-    mtx_lock(&lib->mtx);
-    int idx = off / PAGE_SIZE;
-    if (lib->pages == NULL) {
-        if (!blocking) {
-            mtx_unlock(&lib->mtx);
-            return 0;
-        }
-        int size = ALIGN_UP(lib->length, PAGE_SIZE) / PAGE_SIZE;
-        lib->pages = kalloc(size * sizeof(size_t));
-    }
-    size_t pg = lib->pages[idx];
-    if (pg == 0 && blocking) {
-        dlsection_t *sec = dlib_section_at(lib, off);
-        assert(sec != NULL);
-        size_t foff = off + (sec->foff & ~(PAGE_SIZE-1)) - sec->offset;
-        void *ptr = kmap(PAGE_SIZE, NULL, 0, VM_RW | VMA_PHYS);
-        pg = mmu_read((size_t)ptr);
-        memset(ptr, 0, PAGE_SIZE);
-
-        long poff = sec->moff - idx * PAGE_SIZE;
-        long psiz = (sec->moff + sec->fsize) - idx * PAGE_SIZE;
-
-        long offs = MAX(0, poff);
-        long len = (psiz < PAGE_SIZE ? psiz : PAGE_SIZE) - offs;
-        // kprintf(-1, "Build section %s.%d  <%p, %p | %p, %p | %p, %p> (%05x, %05x)\n", lib->name, idx,
-        //     sec->offset, sec->length, sec->foff, sec->fsize, sec->moff, sec->msize, offs, len);
-        assert(offs + len <= PAGE_SIZE);
-        if (len > 0)
-            vfs_read(lib->ino, ADDR_OFF(ptr, offs), len, foff + offs, 0);
-        // vfs_read(lib->ino, ptr, PAGE_SIZE, foff, 0);
-        dlib_relloc_page(lib, ptr, off);
-        lib->pages[idx] = pg;
-        kunmap(ptr, PAGE_SIZE);
-    }
+    splock_lock(&lib->lock);
+    size_t pg = lib->pages != NULL ? lib->pages[idx] : 0;
     if (pg != 0)
         lib->page_rcu++;
+    splock_unlock(&lib->lock);
+    return pg;
+}
+
+/* The caller might hold the lock of its memory space, without `blocking` we
+ * can't wait for another task which is loading a page. */
+size_t dlib_fetch_page(dlib_t *lib, size_t off, bool blocking)
+{
+    int idx = off / PAGE_SIZE;
+    size_t pg = dlib_loaded_page(lib, idx);
+    if (pg != 0 || !blocking)
+        return pg;
+
+    mtx_lock(&lib->mtx);
+    pg = dlib_loaded_page(lib, idx); // Another task might have done it
+    if (pg != 0) {
+        mtx_unlock(&lib->mtx);
+        return pg;
+    }
+
+    dlsection_t *sec = dlib_section_at(lib, off);
+    assert(sec != NULL);
+    size_t foff = off + (sec->foff & ~(PAGE_SIZE-1)) - sec->offset;
+    void *ptr = kmap(PAGE_SIZE, NULL, 0, VM_RW | VMA_PHYS);
+    pg = mmu_read((size_t)ptr);
+    memset(ptr, 0, PAGE_SIZE);
+
+    long poff = sec->moff - idx * PAGE_SIZE;
+    long psiz = (sec->moff + sec->fsize) - idx * PAGE_SIZE;
+
+    long offs = MAX(0, poff);
+    long len = (psiz < PAGE_SIZE ? psiz : PAGE_SIZE) - offs;
+    // kprintf(-1, "Build section %s.%d  <%p, %p | %p, %p | %p, %p> (%05x, %05x)\n", lib->name, idx,
+    //     sec->offset, sec->length, sec->foff, sec->fsize, sec->moff, sec->msize, offs, len);
+    assert(offs + len <= PAGE_SIZE);
+    if (len > 0)
+        vfs_read(lib->ino, ADDR_OFF(ptr, offs), len, foff + offs, 0);
+    // vfs_read(lib->ino, ptr, PAGE_SIZE, foff, 0);
+    dlib_relloc_page(lib, ptr, off);
+    kunmap(ptr, PAGE_SIZE);
+
+    // The table disappears with the last page used, that might be just now
+    int size = ALIGN_UP(lib->length, PAGE_SIZE) / PAGE_SIZE;
+    size_t *table = kalloc(size * sizeof(size_t));
+    splock_lock(&lib->lock);
+    if (lib->pages == NULL) {
+        lib->pages = table;
+        table = NULL;
+    }
+    lib->pages[idx] = pg;
+    lib->page_rcu++;
+    splock_unlock(&lib->lock);
+    if (table != NULL)
+        kfree(table);
     mtx_unlock(&lib->mtx);
     return pg;
 }
 
 void dlib_release_page(dlib_t *lib, size_t off, size_t pg)
 {
-    mtx_lock(&lib->mtx);
-    lib->page_rcu--;
-    // int idx = off / PAGE_SIZE;
-    // 
-    if (lib->page_rcu == 0) {
-        int size = ALIGN_UP(lib->length, PAGE_SIZE) / PAGE_SIZE;
-        for (int i = 0; i < size; ++i) {
-            size_t page = lib->pages[i];
-            if (page != 0)
-#ifdef KORA_KRN
-                page_release(page);
-#else
-                page_release_kmap_stub(page);
-#endif
-        }
-        kfree(lib->pages);
+    size_t *pages = NULL;
+    splock_lock(&lib->lock);
+    if (--lib->page_rcu == 0) {
+        pages = lib->pages;
         lib->pages = NULL;
     }
-    mtx_unlock(&lib->mtx);
+    splock_unlock(&lib->lock);
+    if (pages == NULL)
+        return;
+
+    int size = ALIGN_UP(lib->length, PAGE_SIZE) / PAGE_SIZE;
+    for (int i = 0; i < size; ++i) {
+        if (pages[i] != 0)
+#ifdef KORA_KRN
+            page_release(pages[i]);
+#else
+            page_release_kmap_stub(pages[i]);
+#endif
+    }
+    kfree(pages);
 }
 
 char *dlib_name(dlib_t *lib, char *buf, int len)

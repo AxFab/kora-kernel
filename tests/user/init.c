@@ -812,6 +812,152 @@ static void test_mmap()
     munmap(pages, 3 * 4096);
 }
 
+/* The screen is given by a driver */
+static int screen_width = 0;
+static int screen_height = 0;
+static int screen_length = 0; // Bytes of the picture
+
+static int open_seat()
+{
+    int fd = open("/seat0", O_RDWR);
+    long size = fd < 0 ? -1 : fcntl(fd, SEAT_SIZE, 0);
+    if (size == -1)
+        return -1;
+    screen_width = size & 0xffff;
+    screen_height = size >> 16;
+    screen_length = screen_width * screen_height * 4;
+    return fd;
+}
+
+static unsigned *map_seat(int fd)
+{
+    return mmap_at(0, screen_length, PROT_READ | PROT_WRITE | MAP_SHARED, fd, 0);
+}
+
+static void test_screen()
+{
+    int fds[2];
+    pipe(fds);
+    report("fcntl: EBADF on a wrong file", failed(fcntl(99, SEAT_SIZE, 0), EBADF));
+    report("fcntl: ENOSYS on a pipe", failed(fcntl(fds[0], SEAT_SIZE, 0), ENOSYS));
+    report("fcntl: EFAULT on wrong parameters",
+           failed(syscall(SYS_FCNTL, fds[0], SEAT_SIZE, 0, 0, 0), EFAULT)
+           && failed(syscall(SYS_FCNTL, fds[0], SEAT_SIZE, 0xc0000000, 0, 0), EFAULT));
+    close_pipe(fds);
+
+    int fd = open_seat();
+    report("screen: open and read its size", fd >= 0 && screen_width >= 320 && screen_height >= 200);
+    if (fd < 0)
+        return;
+    report("screen: EINVAL on an unknown command", failed(fcntl(fd, 0x1234, 0), EINVAL));
+    report("screen: nothing to show before the picture is mapped", failed(seat_damage(fd, 0, 0), ENODEV));
+
+    unsigned *pixels = map_seat(fd);
+    report("screen: map the picture", (long)pixels != -1);
+    if ((long)pixels == -1)
+        return;
+    int last = screen_width * screen_height - 1;
+    int success = pixels[0] == 0 && pixels[last] == 0;
+    pixels[0] = 0x123456;
+    pixels[last] = 0x654321;
+    success = success && seat_damage(fd, 0, 0) == 0;
+    success = success && seat_damage(fd, 10 | (20 << 16), 30 | (40 << 16)) == 0;
+    success = success && seat_damage(fd, (screen_width - 1) | ((screen_height - 1) << 16), 0xffffffff) == 0;
+    report("screen: show a part of the picture", success);
+    report("screen: EINVAL out of the picture", failed(seat_damage(fd, screen_width, 0), EINVAL)
+           && failed(seat_damage(fd, screen_height << 16, 0), EINVAL));
+    report("screen: EFAULT on a wrong second parameter",
+           failed(syscall(SYS_FCNTL, fd, SEAT_DAMAGE, 0xbffffffc, 0, 0), EFAULT));
+
+    // The same file has the same picture, but not another client
+    int other = open("/seat0", O_RDWR);
+    unsigned *again = map_seat(fd);
+    unsigned *alone = map_seat(other);
+    success = again[0] == 0x123456 && alone[0] == 0;
+    alone[0] = 0xabcdef;
+    report("screen: each client has its own picture", success && pixels[0] == 0x123456);
+    close(other);
+    close(fd);
+    report("screen: use the picture after the file is closed", alone[0] == 0xabcdef && pixels[last] == 0x654321);
+    munmap(pixels, screen_length);
+    munmap(again, screen_length);
+    munmap(alone, screen_length);
+}
+
+static int no_event(int fd)
+{
+    struct event ev;
+    fcntl(fd, SEAT_TIMEOUT, 20);
+    return failed(read(fd, &ev, sizeof(ev)), ETIMEDOUT);
+}
+
+/* Read what the inputs might have sent */
+static void flush_events(int fd)
+{
+    while (!no_event(fd));
+}
+
+/* Another process uses the seat, then we get it back */
+static int borrow_seat(int fd, const char *mode)
+{
+    int in[2], out[2];
+    pipe(in);
+    long pid = start_child(in[0], out, "seat", mode);
+    int success = pid > 0;
+    int early = equals(mode, "early");
+    success = success && (early || answer(out));
+    success = success && fcntl(fd, SEAT_GIVE, pid) == 0;
+    if (early)
+        write(in[1], "g", 1);
+    success = success && answer(out) && seat_wait(fd, 0);
+    if (equals(mode, "pause")) {
+        write(in[1], "g", 1);
+        success = success && answer(out) && seat_wait(fd, 1);
+        success = success && fcntl(fd, SEAT_GIVE, pid) == 0 && seat_wait(fd, 0) && answer(out);
+        write(in[1], "g", 1);
+    }
+    success = success && seat_wait(fd, 1);
+    write(in[1], "g", 1);
+    success = wait(pid, 0, 0) == pid && success;
+    close_pipe(in);
+    close_pipe(out);
+    return success;
+}
+
+static void test_seat()
+{
+    struct event ev;
+    int fd = open("/seat0", O_RDWR);
+    report("seat: the first client owns the seat", seat_wait(fd, 1));
+    flush_events(fd);
+
+    xtime_t start = now();
+    fcntl(fd, SEAT_TIMEOUT, 50);
+    int success = failed(read(fd, &ev, sizeof(ev)), ETIMEDOUT) && now() - start >= 50 * MSEC;
+    report("seat: limit the time of a read", success && now() - start < 300 * MSEC);
+    report("seat: EINVAL on a small buffer", failed(read(fd, &ev, sizeof(ev) - 1), EINVAL)
+           && failed(read(fd, &ev, 0), EINVAL));
+    report("seat: EINVAL on a wrong time", failed(fcntl(fd, SEAT_TIMEOUT, -1), EINVAL));
+
+    int other = open("/seat0", O_RDWR);
+    success = no_event(other) && failed(fcntl(other, SEAT_LEAVE, 0), EPERM);
+    report("seat: the second client doesn't get the seat", success && failed(fcntl(other, SEAT_GIVE, 1), EPERM));
+    success = fcntl(fd, SEAT_LEAVE, 0) == 0 && seat_wait(fd, 0) && no_event(other);
+    report("seat: nobody gets a seat which wasn't given", success);
+    close(other);
+    close(fd);
+
+    fd = open("/seat0", O_RDWR);
+    seat_wait(fd, 1);
+    report("seat: ESRCH for a missing process", failed(fcntl(fd, SEAT_GIVE, 99999), ESRCH));
+    report("seat: EINVAL without any process", failed(fcntl(fd, SEAT_GIVE, 0), EINVAL));
+    report("seat: get it back at the end of a process", borrow_seat(fd, "end"));
+    report("seat: get it back after a crash", borrow_seat(fd, "crash"));
+    report("seat: give it before it's opened", borrow_seat(fd, "early"));
+    report("seat: a process pauses, then gets it again", borrow_seat(fd, "pause"));
+    close(fd);
+}
+
 /* Check the beginning of a file is still the one of a program */
 static int check_elf(int fd)
 {
@@ -1064,6 +1210,30 @@ static int leak_file_private()
     return leak_file(PROT_READ | PROT_WRITE);
 }
 
+static int leak_screen()
+{
+    int fd = open_seat();
+    if (fd < 0)
+        return -1;
+    volatile char *ptr = (char *)map_seat(fd);
+    if ((long)ptr == -1)
+        return -1;
+    for (int i = 0; i < screen_length; i += 4096)
+        ptr[i] = i;
+    int success = seat_damage(fd, 0, 0) == 0;
+    close(fd);
+    munmap((void *)ptr, screen_length);
+    return success ? 0 : -1;
+}
+
+static int leak_seat()
+{
+    int fd = open("/seat0", O_RDWR);
+    int success = seat_wait(fd, 1) && borrow_seat(fd, "pause") && borrow_seat(fd, "crash");
+    close(fd);
+    return success ? 0 : -1;
+}
+
 static int leak_open()
 {
     int fd = open(child_path, O_RDONLY);
@@ -1117,6 +1287,18 @@ static int leak_spawn_fault()
     return success ? 0 : -1;
 }
 
+/* The process is killed while the screen is still open and mapped */
+static int leak_screen_fault()
+{
+    int fds[2];
+    char ch = 0;
+    long pid = start_child(0, fds, "fault", "screen-end");
+    int success = pid > 0 && read_all(fds[0], &ch, 1) == 0 && ch == 'r';
+    success = success && wait(pid, 0, 0) == pid;
+    close_pipe(fds);
+    return success ? 0 : -1;
+}
+
 static int leak_spawn_invalid()
 {
     int streams[] = { 0, 1, 1 };
@@ -1150,6 +1332,11 @@ static void test_leaks()
     test_leak("map a file", leak_file_shared);
     test_leak("map a private file", leak_file_private);
     test_leak("open a file", leak_open);
+    if (screen_length != 0) {
+        test_leak("draw on the screen", leak_screen);
+        test_leak("give the seat", leak_seat);
+        test_leak("run a process which crashes with the screen", leak_screen_fault);
+    }
     test_leak("open a missing file", leak_open_missing);
     test_leak("run a process", leak_spawn);
     test_leak("run a missing program", leak_spawn_missing);
@@ -1201,6 +1388,11 @@ int main(int argc, char **argv)
     test_mmap();
     test_mmap_file();
     test_mprotect();
+    test_screen();
+    if (screen_length != 0)
+        test_seat();
+    if (screen_length != 0)
+        test_fault("screen-end", "fault: write after the end of the screen");
     test_fault("munmap", "fault: use unmapped memory");
     test_fault("read-only", "fault: write on a read-only page");
     test_fault("no-access", "fault: read a page without any access");

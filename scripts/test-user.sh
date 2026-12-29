@@ -7,8 +7,9 @@
 # The programs are packed on a ramdisk (tar), given as a multiboot module: when
 # the kernel finds 'bin/init' there, it starts it.
 #
-# The drivers are not given: QEMU puts the modules just after the kernel, and a
-# larger ramdisk would overlap the video memory (0xA0000).
+# Only the driver of the screen is given: QEMU puts the modules
+# just after the kernel, and a larger ramdisk would overlap the video memory
+# (0xA0000).
 #
 # Usage:
 #   scripts/test-user.sh [-s] [-v] [-t SECONDS]
@@ -53,6 +54,7 @@ mkdir -p "$OUT/bin"
 echo "==> Build"
 BUILD="set -e"
 if ! $SKIP; then
+    . scripts/stale.sh
     BUILD="$BUILD
         make -j4 target=i386-pc-kora CROSS=$CROSS NOCOV=y NODEPS=y"
 fi
@@ -72,7 +74,8 @@ fi
 # COPYFILE_DISABLE avoids the "._name" entries added by macOS
 export COPYFILE_DISABLE=1
 echo "This is not a program" >"$OUT/bin/invalid"
-(cd "$OUT" && tar cf user.tar bin)
+cp lib/vga.ko "$OUT/"
+(cd "$OUT" && tar cf user.tar vga.ko bin)
 
 # -- Run -----------------------------------------------------------------------
 echo "==> Run"
@@ -80,7 +83,7 @@ LOG="$OUT/serial.log"
 : >"$LOG"
 qemu-system-i386 -kernel bin/kora-i386.krn \
     -initrd "$OUT/user.tar" \
-    -serial "file:$LOG" -display none -no-reboot -net none -smp 2 -m 64 \
+    -serial "file:$LOG" -display none -vga std -no-reboot -net none -smp 2 -m 64 \
     >"$OUT/qemu.log" 2>&1 &
 QEMU=$!
 trap 'kill $QEMU 2>/dev/null || true' EXIT

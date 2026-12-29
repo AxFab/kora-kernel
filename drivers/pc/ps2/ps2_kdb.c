@@ -30,15 +30,18 @@
 #define KEY_ALTGR  0x64
 #define KEY_HOST  0x5b
 
-uint8_t kdb_status = 0;
+uint16_t kdb_status = 0;
 
 
-static void PS2_kbd_led(uint8_t status)
+static void PS2_kbd_led(uint16_t status)
 {
+    uint8_t leds = status & KMOD_SCROLL ? 1 : 0;
+    leds |= status & KMOD_NUM ? 2 : 0;
+    leds |= status & KMOD_CAPS ? 4 : 0;
     while (inb(0x64) & 0x2);
     outb(0x60, 0xed);
     while (inb(0x64) & 0x2);
-    outb(0x60, status & 7);
+    outb(0x60, leds);
 }
 
 void PS2_kbd_setup()
@@ -50,16 +53,54 @@ void PS2_kbd_setup()
 }
 
 
+/* The keys sent with the prefix 0xE0 have their own codes, same as Linux */
+static uint8_t PS2_kbd_extended(uint8_t code)
+{
+    switch (code) {
+    case 0x1C: return 0x60; // Enter of the num pad
+    case 0x1D: return KEY_CTRL_R;
+    case 0x35: return 0x62; // Slash of the num pad
+    case 0x38: return KEY_ALTGR;
+    case 0x47: return 0x66; // Home
+    case 0x48: return 0x67; // Up
+    case 0x49: return 0x68; // Page up
+    case 0x4B: return 0x69; // Left
+    case 0x4D: return 0x6A; // Right
+    case 0x4F: return 0x6B; // End
+    case 0x50: return 0x6C; // Down
+    case 0x51: return 0x6D; // Page down
+    case 0x52: return 0x6E; // Insert
+    case 0x53: return 0x6F; // Delete
+    case 0x5B: return KEY_HOST;
+    default: return 0; // Among others, the shifts added by the keyboard itself
+    }
+}
+
 void PS2_kbd_handler()
 {
-    evmsg_t msg;
-    char c = 0;
+    static bool extended = false;
+    uint8_t c = 0;
 
-    if (!(inb(0x64) & 0x01))
+    // The mouse uses the same port, its bytes are for the other handler
+    if ((inb(0x64) & 0x21) != 0x01)
         return;
 
     c = inb(0x60);
-    if (c > 0) {
+    if (c == 0xE0) {
+        extended = true;
+        return;
+    }
+    if (extended) {
+        extended = false;
+        uint8_t code = PS2_kbd_extended(c & 0x7F);
+        if (code == 0)
+            return;
+        c = code | (c & 0x80);
+    }
+    if (c == 0 || c >= 0xFA)
+        return; // Errors, and answers of the keyboard
+
+    if ((c & 0x80) == 0) {
         if (c == KEY_CAPS_LOCK) {
             kdb_status ^= KMOD_CAPS;
             PS2_kbd_led(kdb_status);
@@ -84,9 +125,7 @@ void PS2_kbd_handler()
         else if (c == KEY_HOST)
             kdb_status |= KMOD_HOST;
 
-        msg.param1 = (kdb_status << 16) | c;
-        msg.param2 = (kdb_status << 16) | c;
-        msg.message = GFX_EV_KEYDOWN;
+        seat_event(GFX_EV_KEYDOWN, (kdb_status << 16) | c, (kdb_status << 16) | c);
 
     } else {
         c &= 0x7F;
@@ -111,11 +150,6 @@ void PS2_kbd_handler()
         else if (c == KEY_HOST)
             kdb_status &= ~KMOD_HOST;
 
-        msg.param1 = (kdb_status << 16) | c;
-        msg.param2 = (kdb_status << 16) | c;
-        msg.message = GFX_EV_KEYUP;
+        seat_event(GFX_EV_KEYUP, (kdb_status << 16) | c, (kdb_status << 16) | c);
     }
-
-    msg.window = 0;
-    vfs_write(kdb_ino, (char *)&msg, sizeof(msg), 0, IO_ATOMIC | IO_NOBLOCK);
 }

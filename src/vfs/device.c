@@ -31,7 +31,7 @@ vfs_share_t *__vfs_share = NULL;
 inode_t *devfs_setup();
 
 void devfs_sweep();
-void devfs_register(inode_t *ino, const char *name);
+int devfs_register(inode_t *ino, const char *name);
 
 fs_anchor_t *vfs_init()
 {
@@ -128,8 +128,7 @@ int vfs_sweep(fs_anchor_t *fsanchor)
 
 int vfs_mkdev(/* fnode_t *parent, */inode_t *ino, const char *name)
 {
-    devfs_register(ino, name);
-    return 0;
+    return devfs_register(ino, name);
 }
 EXPORT_SYMBOL(vfs_mkdev, 0);
 

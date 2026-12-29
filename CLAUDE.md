@@ -125,6 +125,7 @@ make                   # Build the kernel (freestanding, requires cross-compiler
 make check             # Build and run all hosted unit tests (scripts/check.sh)
 make check TESTS="fs_ext2 net_ip0"  # Only some scenarios
 scripts/test-user.sh   # Run programs on the kernel, under QEMU (needs Docker)
+scripts/run-app.sh calc  # Run a graphical program of kora-utils alone, under QEMU (needs Docker and xorriso)
 scripts/test-disk.sh   # Check ata and ext2 on the kernel, under QEMU (needs Docker and e2fsprogs)
 make coverage          # Run tests and generate lcov coverage report
 
@@ -416,6 +417,39 @@ from `resx/tests/`, and the tar and ISO images are generated.
 call: add a line there for each new one.  The `leak:` tests repeat an action and compare the free pages,
 heap, kernel mappings, inode references and tasks, read with
 `sys_ginfo(SNFO_RESOURCES)`; nothing must remain.
+The driver `vga.ko` is on the ramdisk for the `screen:` tests.
+
+`scripts/run-app.sh` builds the kernel, `kora-libc`, `kora-lgfx` and a program
+of `kora-utils/src/ui` (repositories next to this one) into `build/app/`, and
+starts the program instead of `krish`.  The files are on a CD-ROM image as they
+are too large for a ramdisk given by QEMU.
+
+Rules met while running them:
+
+- Page fault handlers hold the lock of the memory space: `fetch(..., false)`
+  must never sleep (no `mtx_lock`), another task of the process would spin
+  forever.
+- The PIT is programmed at `HZ` by `pit_setup()`, `CLOCK_TICK` must follow it.
+
+### The seat (`src/core/seat.c`, `include/kernel/seat.h`)
+
+`/dev/seat0` is a screen, a keyboard and a mouse. It replaces `/dev/fb0`,
+`/dev/kbd` and `/dev/mouse`. Drivers call `seat_set_screen()`, `seat_event()`
+and `seat_motion()`.
+
+- Each `open` gives another client (see `ino_ops_t.open`), with its own picture
+  (`mmap`) and its own queue of events (`read`). The picture is in memory, not on
+  the screen: who has lost the seat can't draw on it, and its picture is shown
+  again as soon as it gets the seat back.
+- Owners are on a stack. The first client gets the seat, then only the owner can
+  give it (`SEAT_GIVE`, a pid) even to a process which has not opened it yet.
+- The previous owner gets it back when the last descriptor is closed (exit and
+  crash included), or on `SEAT_LEAVE`: this client only pauses, and waits for
+  someone to give it the seat again.
+- Both receive `GFX_EV_SEAT`: 1 for the new owner, 0 for the other.
+- `SEAT_DAMAGE` copies an area of the picture on the screen. It's done when the
+  call returns, so the picture can be used again.
+- No timer: `SEAT_TIMEOUT` limits the time of a `read` (`ETIMEDOUT`).
 
 `scripts/test-disk.sh` checks the ata and ext2 drivers on the kernel, with the
 module of `tests/disk/` and disk images created for the test.

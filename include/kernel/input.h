@@ -73,6 +73,7 @@ enum gfx_event {
     GFX_EV_TIMER,
     GFX_EV_RESIZE,
     GFX_EV_PAINT,
+    GFX_EV_SEAT, /* The seat is given to the program (1, modifiers) or to another (0) */
     GFX_EV_DELAY = 127,
 };
 

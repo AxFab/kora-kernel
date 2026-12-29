@@ -42,6 +42,7 @@ enum {
     SYS_SEEK = 17,
     SYS_READ = 18,
     SYS_WRITE = 19,
+    SYS_FCNTL = 21,
     SYS_PIPE = 22,
     SYS_FSTAT = 24,
     SYS_XTIME = 25,
@@ -81,7 +82,9 @@ struct exitinfo {
 #define O_WRONLY 1
 #define O_RDWR 2
 
+#define EPERM 1
 #define ENOENT 2
+#define ESRCH 3
 #define E2BIG 7
 #define ENOEXEC 8
 #define EBADF 9
@@ -93,6 +96,7 @@ struct exitinfo {
 #define ENODEV 19
 #define EINVAL 22
 #define EPIPE 32
+#define ENOSYS 38
 #define ENOTSUP 95
 #define ETIMEDOUT 110
 
@@ -108,6 +112,22 @@ struct exitinfo {
 #define MAP_POPULATE 0x4000
 #define MAP_STACK 0x8000
 #define MAP_HEAP 0x40000
+
+/* Same as on include/kernel/seat.h */
+#define SEAT_SIZE 0x8101
+#define SEAT_DAMAGE 0x8102
+#define SEAT_GIVE 0x8103
+#define SEAT_LEAVE 0x8104
+#define SEAT_TIMEOUT 0x8105
+
+/* Same as on include/kernel/input.h */
+#define GFX_EV_SEAT 11
+struct event {
+    unsigned short message;
+    unsigned short window;
+    unsigned param1;
+    unsigned param2;
+};
 
 /* Where two processes have a futex at the same address */
 #define FUTEX_PAGE ((void *)0x60000000)
@@ -195,6 +215,31 @@ static inline int close(int fd)
 static inline int open(const char *path, int flags)
 {
     return syscall(SYS_OPEN, (long)path, flags, 0, 0, 0);
+}
+
+/* The kernel takes the address of the parameters */
+static inline long fcntl(int fd, int cmd, long param)
+{
+    return syscall(SYS_FCNTL, fd, cmd, (long)&param, 0, 0);
+}
+
+/* Show a part of the picture drawn by this client of the seat */
+static inline long seat_damage(int fd, long position, long size)
+{
+    long params[] = { position, size };
+    return syscall(SYS_FCNTL, fd, SEAT_DAMAGE, (long)params, 0, 0);
+}
+
+/* Wait until the seat is given (1) or taken back (0), at most one second */
+static inline int seat_wait(int fd, unsigned given)
+{
+    struct event ev;
+    fcntl(fd, SEAT_TIMEOUT, 1000);
+    while (read(fd, &ev, sizeof(ev)) == sizeof(ev)) {
+        if (ev.message == GFX_EV_SEAT)
+            return ev.param1 == given;
+    }
+    return 0;
 }
 
 static inline int opendir(const char *path)

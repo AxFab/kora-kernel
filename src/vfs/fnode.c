@@ -391,6 +391,11 @@ inode_t *vfs_open(fs_anchor_t *fsanchor, const char *name, user_t *user, int mod
         }
     }
 
+    if (ino->ops != NULL && ino->ops->open != NULL) {
+        inode_t *file = ino->ops->open(ino);
+        vfs_close_inode(ino);
+        ino = file;
+    }
     return ino;
 }
 EXPORT_SYMBOL(vfs_open, 0);

@@ -373,7 +373,7 @@ static inode_t *devfs_dev(dfs_info_t *info, const char *name, int type, int show
 
 int devfs_register(inode_t *ino, const char *name)
 {
-    if (ino->type != FL_BLK && ino->type != FL_CHR)
+    if (ino->type != FL_BLK && ino->type != FL_CHR && ino->type != FL_FRM)
         return -1;
 
     // char tmp[12];
@@ -401,6 +401,10 @@ int devfs_register(inode_t *ino, const char *name)
     else
         kprintf(KL_MSG, "%s %s <\033[33m%s\033[0m>\n", ino->dev->devclass,
                 ino->dev->model ? ino->dev->model : "", name);
+
+    // Disks aren't given to the programs, unless the driver asks for it
+    if (ino->mode == 0 && ino->type != FL_BLK)
+        ino->mode = ino->dev->flags & FD_RDONLY ? 0444 : 0666;
 
     // kprintf(-1, "Device %s\n", vfs_inokey(ino, tmp));
     entry->dev = vfs_open_inode(ino);

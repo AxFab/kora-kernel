@@ -22,6 +22,7 @@
 #include <kernel/irq.h>
 #include <kernel/syscalls.h>
 #include <kernel/core.h>
+#include <kernel/errno.h>
 #include <kora/llist.h>
 #include <kernel/signum.h>
 
@@ -140,6 +141,8 @@ void irq_enter(int no)
     irq_disable();
     task_t *task = __current;
     int pstatus = no != 0 ? clock_state(CKS_IRQ) : 0;
+    // The task might be in the middle of a system call
+    int err = errno;
 
     irq_record_t *record;
     if (irqv[no].list.count_ == 0)
@@ -155,6 +158,7 @@ void irq_enter(int no)
     irq_zero();
     assert(__current == task);
     __current = task;
+    errno = err;
 }
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */

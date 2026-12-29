@@ -186,7 +186,7 @@ enum fnode_status
 
 
 struct ino_ops {
-    // inode_t *(*open)(inode_t *dir, const char *name, ftype_t type, void *acl, int flags);
+    inode_t *(*open)(inode_t *ino); /* Gives another inode for each open of a device */
     inode_t *(*lookup)(inode_t *dir, const char *name, void *acl);
     inode_t *(*create)(inode_t *dir, const char *name, void *acl, int mode);
     void (*close)(inode_t *ino);
@@ -390,11 +390,6 @@ inode_t *tar_mount(void *base, size_t length, const char *name);
 page_t block_fetch(inode_t *ino, xoff_t off, bool blocking);
 int block_release(inode_t *ino, xoff_t off, page_t pg, bool dirty);
 
-
-
-#define FB_RESIZE 0x8001
-#define FB_FLIP 0x8002
-#define FB_SIZE 0x8003
 
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */

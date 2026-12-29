@@ -57,7 +57,7 @@ syscall_info_t __syscalls_info[] = {
     [SYS_READ] = SCALL_ENTRY(read, ARG_FD, ARG_PTR, ARG_LEN, 0, 0, ARG_INT, 1),
     [SYS_WRITE] = SCALL_ENTRY(write, ARG_FD, ARG_PTR, ARG_LEN, 0, 0, ARG_INT, 1),
     // [SYS_ACCESS] = SCALL_ENTRY(access, ),
-    // [SYS_FCNTL] = SCALL_ENTRY(fcntl, ARG_FD, ARG_INT, ARG_PTR, 0, 0, ARG_INT, 3),
+    [SYS_FCNTL] = SCALL_ENTRY(ioctl, ARG_FD, ARG_LEN, ARG_PTR, 0, 0, ARG_INT, 3),
 
     [SYS_PIPE] = SCALL_ENTRY(pipe, ARG_PTR, ARG_FLG, 0, 0, 0, ARG_INT, 2),
     [SYS_FSTAT] = SCALL_ENTRY(fstat, ARG_STR, ARG_PTR, ARG_FLG, 0, 0, ARG_INT, 1),
@@ -207,7 +207,7 @@ long irq_syscall(unsigned no, long a1, long a2, long a3, long a4, long a5)
 
 #ifndef NDEBUG
     // Prepare strace log for debug
-    bool strace = no != SYS_READ && no != SYS_WRITE;
+    bool strace = no != SYS_READ && no != SYS_WRITE && no != SYS_XTIME;
     long args[] = { a1, a2, a3, a4, a5};
     if (strace)
         scall_enter(task, info, args);

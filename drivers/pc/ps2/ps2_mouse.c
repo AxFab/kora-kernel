@@ -73,18 +73,14 @@ static inline uint8_t PS2_mouse_read()
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
-int mseX = 0;
-int mseY = 0;
-
 //Mouse functions
 void PS2_mouse_handler()
 {
-    evmsg_t msg;
-    msg.window = 0;
-    msg.param2 = 0;
-
-    uint8_t status = inb(MOUSE_STATUS);
-    while (status & MOUSE_DATA_BIT && status & MOUSE_F_BIT) {
+    for (;;) {
+        // Without any new byte, the port gives the last one forever
+        uint8_t status = inb(MOUSE_STATUS);
+        if (!(status & MOUSE_DATA_BIT) || !(status & MOUSE_F_BIT))
+            return;
         uint8_t byte = inb(MOUSE_PORT);
         switch (mouse_cycle) {
         case 0:
@@ -108,39 +104,16 @@ void PS2_mouse_handler()
                 mouse_y = mouse_y - 0x100;
             if (mouse_byte[0] & 0x40 || mouse_byte[0] & 0x80)
                 mouse_x = mouse_y = 0; // Overflow
-            if (mouse_x != 0 || mouse_y != 0) {
-                mouse_y = -mouse_y;
-                mseX = MIN(1280, MAX(0, mseX + mouse_x / 2));
-                mseY = MIN(780, MAX(0, mseY + mouse_y / 2));
+            if (mouse_x != 0 || mouse_y != 0)
+                seat_motion(mouse_x / 2, -mouse_y / 2);
 
-                msg.param1 = mseX | (mseY << 16); //mouse_x;
-                msg.message = GFX_EV_MOUSEMOVE;
-                vfs_write(kdb_ino, (char *)&msg, sizeof(msg), 0, IO_ATOMIC | IO_NOBLOCK);
-
+            int diff = mouse_btn ^ (mouse_byte[0] & 7);
+            mouse_btn = mouse_byte[0] & 7;
+            for (int btn = 1; btn <= 4; btn <<= 1) {
+                if (diff & btn)
+                    seat_event(mouse_btn & btn ? GFX_EV_BTNDOWN : GFX_EV_BTNUP, btn, mouse_btn);
             }
-            if (mouse_btn != (mouse_byte[0] & 7)) {
-                int diff = mouse_btn ^ (mouse_byte[0] & 7);
-                mouse_btn = mouse_byte[0] & 7;
-
-                msg.param2 = mouse_btn;
-                if (diff & 1) {
-                    msg.param1 = 1;
-                    msg.message = mouse_btn & 1 ? GFX_EV_BTNDOWN : GFX_EV_BTNUP;
-                    vfs_write(kdb_ino, (char *)&msg, sizeof(msg), 0, IO_ATOMIC | IO_NOBLOCK);
-                }
-                if (diff & 2) {
-                    msg.param1 = 2;
-                    msg.message = mouse_btn & 2 ? GFX_EV_BTNDOWN : GFX_EV_BTNUP;
-                    vfs_write(kdb_ino, (char *)&msg, sizeof(msg), 0, IO_ATOMIC | IO_NOBLOCK);
-                }
-                if (diff & 4) {
-                    msg.param1 = 4;
-                    msg.message = mouse_btn & 4 ? GFX_EV_BTNDOWN : GFX_EV_BTNUP;
-                    vfs_write(kdb_ino, (char *)&msg, sizeof(msg), 0, IO_ATOMIC | IO_NOBLOCK);
-                }
-            }
-
-            return;
+            break;
         }
     }
 }

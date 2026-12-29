@@ -209,6 +209,9 @@ long sys_ioctl(int fd, int cmd, void **args)
         errno = EBADF;
         return -1;
     }
+    // Drivers read only the first parameter, given by value
+    if (vmsp_check(__current->vmsp, args, sizeof(void *), VM_RD) != 0)
+        return -1;
 
     int ret = vfs_ioctl(file->ino, cmd, args);
     return ret;

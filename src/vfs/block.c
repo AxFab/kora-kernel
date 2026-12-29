@@ -259,6 +259,10 @@ size_t block_fetch(inode_t *ino, xoff_t off, bool blocking)
         return 0;
     }
 
+    // Don't wait for a write, the caller might hold a lock
+    if (!blocking)
+        return page->phys;
+
     int ret = -1;
     for (int i = 0; ret != 0 && i < 3; ++i)
         ret = block_fill(ino, page);

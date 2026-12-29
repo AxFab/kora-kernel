@@ -145,7 +145,8 @@ struct dlib
     size_t base;
     size_t length;
     size_t text_off;
-    mtx_t mtx;
+    mtx_t mtx; // Only one task loads the pages
+    splock_t lock; // Protects `pages` and `page_rcu`
     llhead_t sections;
     llhead_t intern_symbols;
     llhead_t extern_symbols;

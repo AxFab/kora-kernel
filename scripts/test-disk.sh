@@ -56,6 +56,7 @@ mkdir -p "$OUT/mods"
 echo "==> Build"
 BUILD="set -e"
 if ! $SKIP; then
+    . scripts/stale.sh
     BUILD="$BUILD
         make -j4 target=i386-pc-kora CROSS=$CROSS NOCOV=y NODEPS=y"
 fi

@@ -39,6 +39,7 @@ void pci_setup();
 // void csl_setup();
 void serial_setup();
 void pic_setup();
+void pit_setup();
 
 void clock_handler(void *);
 int  irq_gsi(int isa_irq);
@@ -77,11 +78,8 @@ void cpu_setup(sys_info_t *sysinfo)
      * unmasking all IRQs, so we must mask after it, not inside apic_setup). */
     if (apic_ptr)
         pic_mask_off();
-    if (1) {
-        // If SMP setup HPET
-    } else {
-        // Setup PIT/RTC
-    }
+    // TODO -- Use the HPET if there is one
+    pit_setup();
 
     tss_setup(sysinfo);
     /* Use irq_gsi(0) rather than 0 directly: QEMU's MADT maps ISA IRQ 0
@@ -97,9 +95,6 @@ void arch_init()
     pci_setup();
     // csl_setup();
     serial_setup();
-
-    // Clock timer
-    // pit_init();
 }
 
 

@@ -23,13 +23,8 @@
 #include <kernel/stdc.h>
 #include <kernel/input.h>
 #include <kernel/arch.h>
-#include <kernel/vfs.h>
+#include <kernel/seat.h>
 #include <kernel/irq.h>
-
-extern inode_t *mouse_ino;
-extern inode_t *kdb_ino;
-
-void PS2_event(inode_t *ino, uint8_t type, int32_t param1, int32_t param2);
 
 void PS2_kbd_handler();
 void PS2_kbd_setup();

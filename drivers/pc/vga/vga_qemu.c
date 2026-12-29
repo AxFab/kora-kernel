@@ -20,6 +20,7 @@
 #include <kernel/stdc.h>
 #include <kernel/vfs.h>
 #include <kernel/memory.h>
+#include <kernel/seat.h>
 #include <kernel/bus/pci.h>
 
 #define VGA_PORT_CMD 0x1CE
@@ -41,13 +42,9 @@ struct device_id {
 
 typedef struct vga_info vga_info_t;
 struct vga_info {
-    struct PCI_device *pci;
-    void *pixels0;
-    void *pixels1;
-    size_t offset;
-    size_t width;
-    size_t height;
-    size_t pitch;
+    seat_screen_t screen;
+    uint32_t *pages[2];
+    int shown;
 };
 
 uint16_t screen_size[] = {
@@ -112,43 +109,27 @@ static void vga_change_offset(uint16_t offset)
     outw(VGA_PORT_DATA, offset);
 }
 
-page_t vga_fetch(inode_t *ino, xoff_t off, bool blocking)
+static void vga_copy(vga_info_t *info, uint32_t *page, const uint32_t *pixels, int x, int y, int w, int h)
 {
-    vga_info_t *info = ino->drv_data;
-    size_t base = info->pci->bar[0].base & ~(PAGE_SIZE - 1);
-
-    // framebuffer_t *fb = (framebuffer_t *)ino->info;
-    // return mmu_read(ADDR_OFF(fb->pixels, off));
-    return base + off;
-}
-
-void vga_flip(inode_t *ino, size_t newoffset)
-{
-    vga_info_t *info = ino->drv_data;
-    vga_change_offset(newoffset);
-    info->offset = newoffset;
-    if (info->offset == 0)
-        memcpy32(info->pixels1, info->pixels0, info->pitch * info->height);
-    else
-        memcpy32(info->pixels0, info->pixels1, info->pitch * info->height);
-}
-
-int vga_ioctl(inode_t *ino, int cmd, void **params)
-{
-    vga_info_t *info = ino->drv_data;
-    if (cmd == FB_FLIP) {
-        vga_flip(ino, (size_t)params[0]);
-        return 0;
+    size_t row = info->screen.width;
+    for (size_t off = y * row + x; h-- > 0; off += row) {
+        if (pixels != NULL)
+            memcpy32(&page[off], (void *)&pixels[off], w * 4);
+        else
+            memset32(&page[off], 0, w * 4);
     }
-    if (cmd == FB_SIZE)
-        return info->width | info->height << 16;
-    return -1;
 }
 
-ino_ops_t vga_ino_ops = {
-    .ioctl = vga_ioctl,
-    .fetch = vga_fetch,
-};
+/* Draw on the hidden page and show it, then do the same on the other one: both
+ * are always the same between two calls. */
+static void vga_paint(seat_screen_t *screen, const uint32_t *pixels, int x, int y, int w, int h)
+{
+    vga_info_t *info = itemof(screen, vga_info_t, screen);
+    vga_copy(info, info->pages[info->shown ^ 1], pixels, x, y, w, h);
+    info->shown ^= 1;
+    vga_change_offset(info->shown * screen->height);
+    vga_copy(info, info->pages[info->shown ^ 1], pixels, x, y, w, h);
+}
 
 void vga_start_qemu(struct PCI_device *pci, struct device_id *devinfo)
 {
@@ -184,22 +165,12 @@ void vga_start_qemu(struct PCI_device *pci, struct device_id *devinfo)
     vga_change_resol(screen_size[i * 2], screen_size[i * 2 + 1]);
 
 
-    inode_t *ino = vfs_inode(1, FL_FRM, NULL, &vga_ino_ops);
-    ino->dev->model = strdup(devinfo->name);
-    ino->dev->devclass = strdup("VGA Screen");
-
     vga_info_t *info = kalloc(sizeof(vga_info_t));
-    ino->drv_data = info;
-    info->pci = pci;
-    info->width = screen_size[i * 2];
-    info->height = screen_size[i * 2 + 1];
-    info->offset = 0;
-    info->pitch = ALIGN_UP(info->width * 4, 4);
-    info->pixels0 = (void*)pixels0;
-    info->pixels1 = (void*)(pixels0 + info->pitch * info->height);
-
-    vga_change_offset(info->pitch * info->height);
-    // vfs_fcntl(ino, FB_RESIZE, &screen_size[i * 2]);
-    vfs_mkdev(ino, "fb0");
-    vfs_close_inode(ino);
+    info->screen.width = screen_size[i * 2];
+    info->screen.height = screen_size[i * 2 + 1];
+    info->screen.paint = vga_paint;
+    info->pages[0] = (uint32_t *)pixels0;
+    info->pages[1] = &info->pages[0][info->screen.width * info->screen.height];
+    vga_change_offset(0);
+    seat_set_screen(&info->screen); // Paints the first page and the other one
 }

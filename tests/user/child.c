@@ -92,6 +92,12 @@ static void do_read(int total)
     answer(success && count == total);
 }
 
+/* Only the owner of the seat can give it */
+static int failed_give(int fd)
+{
+    return fcntl(fd, SEAT_GIVE, 1) == -1 && sys_errno == EPERM;
+}
+
 /* Use memory which has been unmapped or protected */
 static void do_memory_fault(const char *name, const char *program)
 {
@@ -112,6 +118,13 @@ static void do_memory_fault(const char *name, const char *program)
     } else if (equals(name, "end-of-file")) {
         pages = mmap_at(0, 64 * 4096, PROT_READ, open(program, O_RDONLY), 0);
         (void)pages[63 * 4096];
+    } else if (equals(name, "screen-end")) {
+        int fd = open("/seat0", O_RDWR);
+        long size = fcntl(fd, SEAT_SIZE, 0);
+        long length = (((size & 0xffff) * (size >> 16) * 4) + 4095) & ~4095;
+        pages = mmap_at(0, length + 4096, PROT_READ | PROT_WRITE | MAP_SHARED, fd, 0);
+        pages[length - 4096] = 1;
+        pages[length] = 1;
     }
 }
 
@@ -204,6 +217,32 @@ static int do_futex(const char *program, int shared)
     return sys_errno == ETIMEDOUT ? 0 : 3;
 }
 
+/* Use the seat given by our parent, which gets it back in different ways */
+static void do_seat(const char *mode)
+{
+    // With "early" the seat is given before it's opened
+    char ch;
+    if (equals(mode, "early"))
+        read(0, &ch, 1);
+    int fd = open("/seat0", O_RDWR);
+    if (!equals(mode, "early"))
+        answer(fd >= 0 && failed_give(fd));
+    long size = fcntl(fd, SEAT_SIZE, 0);
+    volatile int *pixels = mmap_at(0, (size & 0xffff) * (size >> 16) * 4, PROT_READ | PROT_WRITE | MAP_SHARED, fd, 0);
+    pixels[0] = 0x00ff00;
+    answer(seat_wait(fd, 1) && seat_damage(fd, 0, 0) == 0);
+    if (equals(mode, "pause")) {
+        read(0, &ch, 1);
+        answer(fcntl(fd, SEAT_LEAVE, 0) == 0 && seat_wait(fd, 0) && failed_give(fd));
+        // Still a client, its picture is kept
+        answer(seat_damage(fd, 0, 0) == 0 && seat_wait(fd, 1) && pixels[0] == 0x00ff00);
+        read(0, &ch, 1);
+        close(fd);
+        read(0, &ch, 1);
+    } else if (equals(mode, "crash"))
+        *(volatile int *)0x10 = 1;
+}
+
 static int number(const char *text)
 {
     int value = 0;
@@ -226,6 +265,8 @@ int main(int argc, char **argv)
         do_read(400000);
     else if (equals(mode, "fault"))
         do_fault(argv[2], argv[0]);
+    else if (equals(mode, "seat"))
+        do_seat(argv[2]);
     else if (equals(mode, "exit"))
         return number(argv[2]);
     else if (equals(mode, "sleep"))

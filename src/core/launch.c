@@ -22,6 +22,7 @@
 #include <kernel/memory.h>
 #include <kernel/vfs.h>
 #include <kernel/net.h>
+#include <kernel/seat.h>
 #include <kernel/core.h>
 #include <bits/atomic.h>
 
@@ -52,6 +53,7 @@ void kstart()
     module_init();
     vfs_init();
     scheduler_init();
+    seat_setup();
     net_setup();
     arch_init();
 
