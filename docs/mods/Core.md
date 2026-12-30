@@ -114,7 +114,7 @@ Syscall handlers live in:
 | File | Syscalls handled |
 |---|---|
 | `scall_io.c` | `read`, `write`, `seek` |
-| `scall_fs.c` | `open`, `close`, `opendir`, `readdir`, `pipe`, `mount`, `mkfs`, `fstat` |
+| `scall_fs.c` | `open`, `close`, `opendir`, `readdir`, `pipe`, `mount`, `umount`, `mkfs`, `fstat`, `fdstat`, `mkdir`, `rmdir`, `unlink`, `rename`, `link`, `symlink`, `chmod`, `truncate` |
 | `scall_mem.c` | `mmap`, `munmap`, `mprotect` |
 | `scall_sys.c` | `ginfo`, `sinfo`, `xtime` |
 | `scall_task.c` | `exit`, `spawn`, `thread`, `sleep`, `futex_wait/requeue/wake` |

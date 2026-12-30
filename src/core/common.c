@@ -86,8 +86,10 @@ void *kalloc(size_t size)
         stackdump(12);
     }
     assert(size <= PAGE_SIZE);
+    int err = errno; // The heap clears it
     void *ptr = malloc(size);
     memset(ptr, 0, size);
+    errno = err;
     return ptr;
 }
 
@@ -96,7 +98,9 @@ void kfree(void *ptr)
     assert(ptr != NULL);
     size_t size = 8; // TODO szofalloc(ptr);
     memset(ptr, 0, size);
+    int err = errno; // Even `mtx_unlock` might come here, with an error to return
     free(ptr);
+    errno = err;
 }
 
 #undef kstrdup

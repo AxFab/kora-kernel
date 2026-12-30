@@ -21,6 +21,8 @@ scripts/test-disk.sh            # Drivers ata, ext2 and vfat with disk images, o
 
 `make check` uses valgrind when it's available, so any memory leak is an error. The logs are on `build/check/`.
 
+`scripts/test-user.sh` creates two disks on `build/user/`, formatted and changed by the tests. They are also checked by `e2fsck` and `fsck.fat` when those are installed.
+
 The ext2 images are checked by `e2fsck`, which comes with e2fsprogs (`brew install e2fsprogs` on macOS). Without it, `fs_ext2img` is skipped. The FAT images need `fsck.fat`, `mkfs.fat` and `mcopy` (`brew install dosfstools mtools`); without them `fs_fatimg` is skipped.
 
 ## Run the kernel image

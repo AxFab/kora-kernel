@@ -63,7 +63,7 @@ RMDIR Kah/lower.txt
 ERROR ENOENT
 UNLINK Kah/none
 RMDIR Kah/none
-ERROR ENOSYS
+ERROR EPERM
 SYMLINK Kah Lnk
 ERROR EPERM
 LINK Kah/lower.txt Kah/other

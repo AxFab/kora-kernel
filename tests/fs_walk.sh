@@ -38,6 +38,41 @@ CD /
 ERROR EINVAL
 UMOUNT /mnt/ldk/Kah
 UMOUNT /mnt
+UMOUNT /
+
+# A device has one volume at most, which lives until its last file is closed
+ERROR EBUSY
+MOUNT /hdd ext2 /mnt/again
+FORMAT ext2 /hdd
+ERROR ON
+OPEN /mnt/ldk/Kah/Zig RDWR 0 @open
+UMOUNT /mnt/ldk
+ERROR EBUSY
+MOUNT /hdd ext2 /mnt/again
+FORMAT ext2 /hdd
+ERROR ON
+CLOSE @open
+MOUNT /hdd ext2 /mnt/again
+STAT /mnt/again/Kah/Zig REG 0644
+UMOUNT /mnt/again
+MOUNT /hdd ext2 /mnt/ldk
+
+# The names of a directory belong to it: it must be possible to write there
+MKDIR /mnt/ldk/Kah/Loc
+CREATE /mnt/ldk/Kah/Loc/Zig 0644
+CHMOD /mnt/ldk/Kah/Loc 0555
+ERROR EACCES
+CREATE /mnt/ldk/Kah/Loc/Sto 0644
+MKDIR /mnt/ldk/Kah/Loc/Sto
+SYMLINK Zig /mnt/ldk/Kah/Loc/Sto
+LINK /mnt/ldk/Kah/Zig /mnt/ldk/Kah/Loc/Sto
+UNLINK /mnt/ldk/Kah/Loc/Zig
+RENAME /mnt/ldk/Kah/Loc/Zig /mnt/ldk/Kah/Sto
+RENAME /mnt/ldk/Kah/Zig /mnt/ldk/Kah/Loc/Sto
+ERROR ON
+CHMOD /mnt/ldk/Kah/Loc 0755
+UNLINK /mnt/ldk/Kah/Loc/Zig
+RMDIR /mnt/ldk/Kah/Loc
 ERROR EBUSY
 RMDIR /mnt/ldk
 UNLINK /mnt/ldk

@@ -59,22 +59,13 @@ static int strings_free(const char **strings, int count, int ret)
     return ret;
 }
 
-long sys_fstat(const char *path, struct filemeta *meta, int flags)
+/* Give the properties of a file, its reference is released */
+static long stat_inode(inode_t *ino, struct filemeta *meta)
 {
-    char *name = strdup_from_user(path, SYS_PATH_MAX);
-    if (name == NULL)
-        return -1;
-
-    inode_t *ino = vfs_search_ino(__current->fsa, name, __current->user, true);
-    int err = errno;
-    kfree(name);
-    errno = err;
-    if (ino == NULL)
-        return -1;
-
     struct filemeta copy;
     memset(&copy, 0, sizeof(copy));
     copy.ino = ino->no;
+    copy.dev = ino->dev->no;
     copy.ftype = ino->type;
     copy.size = ino->length;
     copy.ctime = ino->ctime;
@@ -86,6 +77,158 @@ long sys_fstat(const char *path, struct filemeta *meta, int flags)
     return copy_to_user(meta, &copy, sizeof(copy));
 }
 
+long sys_fstat(const char *path, struct filemeta *meta, int flags)
+{
+    const char *name = strdup_from_user(path, SYS_PATH_MAX);
+    if (name == NULL)
+        return -1;
+
+    inode_t *ino = vfs_search_ino(__current->fsa, name, __current->user, flags & STAT_FOLLOW);
+    if (strings_free(&name, 1, ino != NULL ? 0 : -1) != 0)
+        return -1;
+    return stat_inode(ino, meta);
+}
+
+/* Same thing for a file, or a directory, which is already open */
+long sys_fdstat(int fd, struct filemeta *meta)
+{
+    file_t *file = file_use(__current->fset, fd);
+    if (file != NULL) {
+        inode_t *ino = vfs_open_inode(file->ino);
+        file_release(file);
+        return stat_inode(ino, meta);
+    }
+
+    diterator_t *dir = resx_open(__current->fset, RESX_DIR, fd, (void *)vfs_sharedir);
+    if (dir == NULL)
+        return -1;
+    inode_t *ino = vfs_inodeofdir(dir);
+    vfs_closedir(dir);
+    return stat_inode(ino, meta);
+}
+
+/* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
+
+/* Copy two paths of the application, both are needed */
+static int paths_from_user(const char **paths)
+{
+    if (paths[0] == NULL || paths[1] == NULL) {
+        errno = EFAULT;
+        return -1;
+    }
+    return strings_from_user(paths, 2);
+}
+
+long sys_mkdir(const char *path, int mode)
+{
+    const char *name = strdup_from_user(path, SYS_PATH_MAX);
+    if (name == NULL)
+        return -1;
+    int ret = vfs_mkdir(__current->fsa, name, __current->user, mode);
+    return strings_free(&name, 1, ret);
+}
+
+long sys_rmdir(const char *path)
+{
+    const char *name = strdup_from_user(path, SYS_PATH_MAX);
+    if (name == NULL)
+        return -1;
+    int ret = vfs_rmdir(__current->fsa, name, __current->user);
+    return strings_free(&name, 1, ret);
+}
+
+long sys_unlink(const char *path)
+{
+    const char *name = strdup_from_user(path, SYS_PATH_MAX);
+    if (name == NULL)
+        return -1;
+    int ret = vfs_unlink(__current->fsa, name, __current->user);
+    return strings_free(&name, 1, ret);
+}
+
+long sys_rename(const char *path, const char *dest)
+{
+    const char *args[] = { path, dest };
+    if (paths_from_user(args) != 0)
+        return -1;
+    int ret = vfs_rename(__current->fsa, args[0], args[1], __current->user);
+    return strings_free(args, 2, ret);
+}
+
+/* Give another name to a file */
+long sys_link(const char *path, const char *name)
+{
+    const char *args[] = { path, name };
+    if (paths_from_user(args) != 0)
+        return -1;
+    int ret = vfs_link(__current->fsa, args[1], __current->user, args[0]);
+    return strings_free(args, 2, ret);
+}
+
+/* The target is only a text, nothing has to be there */
+long sys_symlink(const char *target, const char *name)
+{
+    const char *args[] = { target, name };
+    if (paths_from_user(args) != 0)
+        return -1;
+    int ret = -1;
+    if (args[0][0] == '\0')
+        errno = ENOENT;
+    else
+        ret = vfs_symlink(__current->fsa, args[1], __current->user, args[0]);
+    return strings_free(args, 2, ret);
+}
+
+long sys_chmod(const char *path, int mode)
+{
+    const char *name = strdup_from_user(path, SYS_PATH_MAX);
+    if (name == NULL)
+        return -1;
+    int ret = vfs_chmod(__current->fsa, name, __current->user, mode & 07777);
+    return strings_free(&name, 1, ret);
+}
+
+static int truncate_inode(inode_t *ino, xoff_t length)
+{
+    if (ino->type == FL_DIR)
+        errno = EISDIR;
+    else if (ino->type != FL_REG)
+        errno = EINVAL;
+    else if (vfs_access(ino, __current->user, VM_WR) != 0)
+        errno = EACCES;
+    else if (ino->dev->flags & FD_RDONLY)
+        errno = EROFS;
+    else
+        return vfs_truncate(ino, length);
+    return -1;
+}
+
+/* The length has 64 bits, that's why it's given by address as for sys_seek() */
+long sys_truncate(const char *path, const xoff_t *plength)
+{
+    xoff_t length;
+    if (copy_from_user(&length, plength, sizeof(length)) != 0)
+        return -1;
+    if (length < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    const char *name = strdup_from_user(path, SYS_PATH_MAX);
+    if (name == NULL)
+        return -1;
+
+    int ret = -1;
+    inode_t *ino = vfs_search_ino(__current->fsa, name, __current->user, true);
+    if (ino != NULL) {
+        ret = truncate_inode(ino, length);
+        int err = errno;
+        vfs_close_inode(ino);
+        errno = err;
+    }
+    return strings_free(&name, 1, ret);
+}
+
+/* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
 // #define SYS_WINDOW  18
 
@@ -138,6 +281,20 @@ int sys_mount(const char *device, const char *dir, const char *fstype, const cha
 
     int ret = vfs_mount(__current->fsa, args[0], args[2], args[1], NULL, args[3] ? args[3] : "");
     return strings_free(args, 4, ret);
+}
+
+/* There is no option yet */
+long sys_umount(const char *path, int flags)
+{
+    if (flags != 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    const char *name = strdup_from_user(path, SYS_PATH_MAX);
+    if (name == NULL)
+        return -1;
+    int ret = vfs_umount(__current->fsa, name, __current->user, 0);
+    return strings_free(&name, 1, ret);
 }
 
 static int format_device(const char *device, const char *fstype, const char *options)

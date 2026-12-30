@@ -1005,6 +1005,412 @@ static void test_open()
     report("open: truncate a device", success);
 }
 
+// -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
+/* The files, on volumes that we format ourselves: /sda and /sdb are empty */
+
+#define DISK "/mnt/disk/"
+#define FAT "/mnt/fat/"
+
+static int same_text(const char *a, const char *b)
+{
+    while (*a && *a == *b) {
+        ++a;
+        ++b;
+    }
+    return *a == *b;
+}
+
+/* Write a new file */
+static int put_file(const char *path, const char *text)
+{
+    int len = 0;
+    while (text[len])
+        len++;
+    int fd = create(path, O_WRONLY | O_EXCL, 0644);
+    int success = fd >= 0 && write(fd, text, len) == len;
+    return close(fd) == 0 && success;
+}
+
+/* Does this file have this text, and nothing more? */
+static int file_is(const char *path, const char *text)
+{
+    char buf[64];
+    int len = 0;
+    while (text[len])
+        len++;
+    int fd = open(path, O_RDONLY);
+    int success = fd >= 0 && read(fd, buf, sizeof(buf)) == len;
+    for (int i = 0; i < len && success; ++i)
+        success = buf[i] == text[i];
+    close(fd);
+    return success;
+}
+
+static int missing(const char *path)
+{
+    struct filemeta meta;
+    return failed(lstat(path, &meta), ENOENT);
+}
+
+static int type_of(const char *path)
+{
+    struct filemeta meta;
+    return lstat(path, &meta) == 0 ? meta.ftype : -1;
+}
+
+static int same_file(const char *a, const char *b)
+{
+    struct filemeta one, two;
+    return lstat(a, &one) == 0 && lstat(b, &two) == 0 && one.ino == two.ino && one.dev == two.dev;
+}
+
+/* Count the entries of a directory, and those with this name */
+static int list_dir(const char *path, const char *name, int *found)
+{
+    static struct dirent entries[4];
+    int fd = opendir(path);
+    int total = 0;
+    long count;
+    *found = 0;
+    while (fd >= 0 && (count = syscall(SYS_READDIR, fd, (long)entries, sizeof(entries), 0, 0)) > 0) {
+        for (int i = 0; i < count; ++i) {
+            if (same_text(entries[i].d_name, ".") || same_text(entries[i].d_name, ".."))
+                continue;
+            total++;
+            *found += same_text(entries[i].d_name, name);
+        }
+    }
+    close(fd);
+    return fd < 0 ? -1 : total;
+}
+
+static void test_files_dir()
+{
+    int found;
+    int success = mkdir(DISK "Kah", 0755) == 0 && type_of(DISK "Kah") == FL_DIR;
+    success = success && mkdir(DISK "Kah/Sto", 0755) == 0;
+    success = success && list_dir(DISK "Kah", "Sto", &found) == 1 && found == 1;
+    report("mkdir: new directories", success);
+
+    success = put_file(DISK "Kah/file", "text") && failed(mkdir(DISK "Kah", 0755), EEXIST);
+    success = success && failed(mkdir(DISK "Kah/file", 0755), EEXIST);
+    success = success && failed(mkdir(DISK "none/Zig", 0755), ENOENT);
+    success = success && failed(mkdir(DISK "Kah/file/Zig", 0755), ENOTDIR);
+    success = success && failed(mkdir("", 0755), ENOENT) && failed(mkdir("/", 0755), EEXIST);
+    report("mkdir: errors", success);
+
+    static char name[300];
+    int len = put_text(name, 0, DISK "Kah/");
+    for (int i = 0; i < 270; ++i)
+        name[len + i] = 'n';
+    success = failed(mkdir(name, 0755), ENAMETOOLONG);
+    name[len + 255] = '\0';
+    success = success && mkdir(name, 0755) == 0 && rmdir(name) == 0;
+    report("mkdir: long names", success);
+
+    success = failed(rmdir(DISK "Kah"), ENOTEMPTY) && failed(rmdir(DISK "Kah/file"), ENOTDIR);
+    success = success && failed(rmdir(DISK "none"), ENOENT) && failed(rmdir("/"), EBUSY);
+    success = success && failed(rmdir("/mnt/disk"), EBUSY);
+    report("rmdir: errors", success);
+    success = rmdir(DISK "Kah/Sto") == 0 && missing(DISK "Kah/Sto");
+    success = success && list_dir(DISK "Kah", "Sto", &found) == 1 && found == 0;
+    report("rmdir: an empty directory", success && failed(rmdir(DISK "Kah/Sto"), ENOENT));
+
+    /* More than a block of names */
+    success = mkdir(DISK "many", 0755) == 0;
+    for (int n = 0; n < 2; ++n) {
+        len = put_text(name, 0, DISK "many/a-name-which-takes-some-place-00");
+        name[len] = '\0';
+        for (int i = 0; i < 80 && success; ++i) {
+            name[len - 2] = '0' + i / 10;
+            name[len - 1] = '0' + i % 10;
+            success = (n == 0 ? mkdir(name, 0755) : rmdir(name)) == 0;
+        }
+        success = success && list_dir(DISK "many", "", &found) == (n == 0 ? 80 : 0);
+    }
+    report("rmdir: a lot of directories", success && rmdir(DISK "many") == 0);
+}
+
+static void test_files_unlink()
+{
+    int found;
+    char buf[8];
+    struct filemeta meta;
+    int success = put_file(DISK "gone", "text") && unlink(DISK "gone") == 0;
+    success = success && missing(DISK "gone") && failed(open(DISK "gone", O_RDONLY), ENOENT);
+    list_dir(DISK, "gone", &found);
+    report("unlink: a file", success && found == 0 && failed(unlink(DISK "gone"), ENOENT));
+
+    success = failed(unlink(DISK "Kah"), EPERM) && failed(unlink("/mnt/disk"), EBUSY);
+    success = success && failed(unlink(DISK "Kah/file/Zig"), ENOTDIR);
+    report("unlink: errors", success && file_is(DISK "Kah/file", "text"));
+
+    /* Its data stay there for those who use it, the name is free */
+    success = put_file(DISK "used", "before");
+    int fd = open(DISK "used", O_RDWR);
+    success = success && fd >= 0 && unlink(DISK "used") == 0 && put_file(DISK "used", "new");
+    success = success && read(fd, buf, 8) == 6 && buf[0] == 'b';
+    success = success && write(fd, "more", 4) == 4 && fdstat(fd, &meta) == 0 && meta.size == 10;
+    success = success && close(fd) == 0 && file_is(DISK "used", "new") && unlink(DISK "used") == 0;
+    report("unlink: a file which is open", success);
+}
+
+static void test_files_rename()
+{
+    struct filemeta before, after;
+    int success = put_file(DISK "one", "one") && stat(DISK "one", &before) == 0;
+    success = success && rename(DISK "one", DISK "Kah/two") == 0 && missing(DISK "one");
+    success = success && stat(DISK "Kah/two", &after) == 0 && before.ino == after.ino;
+    report("rename: to another directory", success && file_is(DISK "Kah/two", "one"));
+
+    success = put_file(DISK "old", "old") && rename(DISK "Kah/two", DISK "old") == 0;
+    success = success && missing(DISK "Kah/two") && file_is(DISK "old", "one");
+    success = success && rename(DISK "old", DISK "old") == 0 && file_is(DISK "old", "one");
+    report("rename: replace a file", success);
+
+    success = mkdir(DISK "dir", 0755) == 0 && mkdir(DISK "dir/in", 0755) == 0;
+    success = success && put_file(DISK "dir/in/file", "deep");
+    success = success && failed(rename(DISK "dir", DISK "dir/in/dir"), EINVAL);
+    success = success && failed(rename(DISK "dir", DISK "dir/in"), EINVAL);
+    success = success && failed(rename(DISK "dir", DISK "old"), ENOTDIR);
+    success = success && failed(rename(DISK "old", DISK "dir"), EISDIR);
+    success = success && failed(rename(DISK "dir", DISK "Kah"), ENOTEMPTY);
+    success = success && failed(rename(DISK "none", DISK "other"), ENOENT);
+    success = success && failed(rename(DISK "old", DISK "none/old"), ENOENT);
+    success = success && failed(rename("/mnt/disk", "/mnt/other"), EBUSY);
+    report("rename: errors", success && file_is(DISK "old", "one"));
+
+    success = mkdir(DISK "empty", 0755) == 0 && rename(DISK "dir", DISK "empty") == 0;
+    success = success && file_is(DISK "empty/in/file", "deep") && missing(DISK "dir");
+    success = success && rename(DISK "empty/in", DISK "Kah/in") == 0;
+    success = success && file_is(DISK "Kah/in/../in/file", "deep") && rmdir(DISK "empty") == 0;
+    report("rename: directories", success);
+    success = unlink(DISK "Kah/in/file") == 0 && rmdir(DISK "Kah/in") == 0 && unlink(DISK "old") == 0;
+    report("rename: remove what was moved", success);
+}
+
+static void test_files_link()
+{
+    struct filemeta meta;
+    int success = put_file(DISK "one", "shared") && link(DISK "one", DISK "Kah/two") == 0;
+    success = success && same_file(DISK "one", DISK "Kah/two") && truncate(DISK "Kah/two", 5) == 0;
+    success = success && file_is(DISK "one", "share") && unlink(DISK "one") == 0;
+    report("link: two names for a file", success && file_is(DISK "Kah/two", "share"));
+
+    success = failed(link(DISK "Kah", DISK "other"), EPERM);
+    success = success && failed(link(DISK "Kah/two", DISK "Kah/file"), EEXIST);
+    success = success && failed(link(DISK "none", DISK "other"), ENOENT);
+    success = success && failed(link(child_path, DISK "other"), EXDEV);
+    success = success && failed(link(DISK "Kah/two", "/other"), EPERM);
+    report("link: errors", success && missing(DISK "other"));
+
+    success = symlink("Kah/two", DISK "sym") == 0 && type_of(DISK "sym") == FL_LNK;
+    success = success && stat(DISK "sym", &meta) == 0 && meta.ftype == FL_REG && meta.size == 5;
+    success = success && file_is(DISK "sym", "share") && symlink(DISK "Kah", DISK "to-dir") == 0;
+    success = success && file_is(DISK "to-dir/two", "share");
+    report("symlink: follow it, or not", success);
+
+    success = failed(symlink("Kah", DISK "sym"), EEXIST) && failed(symlink("", DISK "sym2"), ENOENT);
+    success = success && failed(symlink("Kah", DISK "none/sym"), ENOENT);
+    success = success && symlink("none", DISK "broken") == 0 && failed(stat(DISK "broken", &meta), ENOENT);
+    success = success && symlink("loop", DISK "loop") == 0 && failed(stat(DISK "loop", &meta), ELOOP);
+    success = success && lstat(DISK "loop", &meta) == 0 && failed(rmdir(DISK "to-dir"), ENOTDIR);
+    report("symlink: errors", success);
+
+    /* The link is removed or moved, never its target */
+    success = unlink(DISK "sym") == 0 && unlink(DISK "to-dir") == 0 && unlink(DISK "loop") == 0;
+    success = success && rename(DISK "broken", DISK "moved") == 0 && type_of(DISK "moved") == FL_LNK;
+    success = success && unlink(DISK "moved") == 0 && file_is(DISK "Kah/two", "share");
+    report("symlink: remove it", success && unlink(DISK "Kah/two") == 0);
+}
+
+static void test_files_chmod()
+{
+    char ch;
+    const char *file = DISK "Kah/file";
+    int success = access(file, R_OK | W_OK) == 0 && failed(access(file, X_OK), EACCES);
+    success = success && chmod(file, 0444) == 0 && failed(access(file, W_OK), EACCES);
+    success = success && failed(open(file, O_WRONLY), EACCES) && failed(truncate(file, 1), EACCES);
+    success = success && file_is(file, "text") && chmod(file, 0200) == 0;
+    success = success && failed(open(file, O_RDONLY), EACCES);
+    success = success && chmod(file, 0755) == 0 && access(file, R_OK | W_OK | X_OK) == 0;
+    report("chmod: a file", success && chmod(file, 0644) == 0);
+
+    /* The access is checked when the file is open */
+    int fd = open(file, O_RDONLY);
+    success = chmod(file, 0) == 0 && read(fd, &ch, 1) == 1 && ch == 't' && close(fd) == 0;
+    success = success && failed(open(file, O_RDONLY), EACCES) && chmod(file, 0644) == 0;
+    report("chmod: a file which is open", success);
+
+    /* The names belong to the directory */
+    success = chmod(DISK "Kah", 0555) == 0 && file_is(file, "text");
+    success = success && failed(create(DISK "Kah/new", O_WRONLY, 0644), EACCES);
+    success = success && failed(mkdir(DISK "Kah/new", 0755), EACCES);
+    success = success && failed(symlink("file", DISK "Kah/new"), EACCES);
+    success = success && failed(link(file, DISK "Kah/new"), EACCES);
+    success = success && failed(unlink(file), EACCES) && failed(rename(file, DISK "file"), EACCES);
+    report("chmod: a directory which can't be changed", success);
+    success = chmod(DISK "Kah", 0644) == 0 && failed(open(file, O_RDONLY), EACCES);
+    success = success && failed(chdir(DISK "Kah"), EACCES);
+    report("chmod: a directory which can't be crossed", success && chmod(DISK "Kah", 0755) == 0);
+    report("chmod: a missing file", failed(chmod(DISK "none", 0644), ENOENT));
+}
+
+static void test_files_truncate()
+{
+    char buf[16];
+    const char *file = DISK "size";
+    struct filemeta meta;
+    int success = put_file(file, "0123456789") && truncate(file, 4) == 0 && file_is(file, "0123");
+    success = success && truncate(file, 4) == 0 && truncate(file, 9) == 0;
+    int fd = open(file, O_RDWR);
+    success = success && read(fd, buf, 16) == 9 && buf[3] == '3';
+    for (int i = 4; i < 9 && success; ++i)
+        success = buf[i] == '\0'; // Not the previous text
+    report("truncate: shorter, then longer", success);
+
+    /* Several pages, with a hole */
+    success = truncate(file, 1000000) == 0 && fdstat(fd, &meta) == 0 && meta.size == 1000000;
+    success = success && seek(fd, 999998, 0) == 0 && write(fd, "end", 3) == 3;
+    success = success && fdstat(fd, &meta) == 0 && meta.size == 1000001;
+    success = success && seek(fd, 500000, 0) == 0 && read(fd, buf, 16) == 16;
+    for (int i = 0; i < 16 && success; ++i)
+        success = buf[i] == '\0';
+    success = success && truncate(file, 0) == 0 && stat(file, &meta) == 0 && meta.size == 0;
+    success = success && seek(fd, 0, 0) == 0 && read(fd, buf, 16) == 0;
+    report("truncate: a large file", success);
+    close(fd);
+
+    success = failed(truncate(file, -1), EINVAL) && failed(truncate(DISK "Kah", 0), EISDIR);
+    success = success && failed(truncate("/null", 0), EINVAL) && failed(truncate(DISK "none", 0), ENOENT);
+    success = success && failed(truncate(file, 1ll << 60), EFBIG);
+    report("truncate: errors", success && file_is(file, "") && unlink(file) == 0);
+}
+
+static void test_files_stat()
+{
+    int fds[2];
+    char ch;
+    struct filemeta meta, other;
+    int fd = open(DISK "Kah/file", O_RDONLY);
+    int success = fdstat(fd, &meta) == 0 && meta.ftype == FL_REG && meta.size == 4;
+    success = success && stat(DISK "Kah/file", &other) == 0;
+    success = success && meta.ino == other.ino && meta.dev == other.dev && meta.mtime == other.mtime;
+    success = success && read(fd, &ch, 1) == 1 && ch == 't' && close(fd) == 0;
+    report("fdstat: a file", success && failed(fdstat(fd, &meta), EBADF));
+
+    fd = opendir(DISK "Kah");
+    success = fdstat(fd, &meta) == 0 && meta.ftype == FL_DIR && close(fd) == 0;
+    success = success && stat(DISK "Kah", &other) == 0 && meta.ino == other.ino;
+    success = success && failed(fdstat(fd, &meta), EBADF);
+    report("fdstat: a directory", success);
+
+    fd = open("/null", O_RDONLY);
+    success = fdstat(fd, &meta) == 0 && meta.ftype == FL_CHR && close(fd) == 0;
+    success = success && pipe(fds) == 0 && fdstat(fds[0], &meta) == 0 && meta.ftype == FL_PIPE;
+    close(fds[0]);
+    close(fds[1]);
+    success = success && failed(fdstat(-1, &meta), EBADF) && failed(fdstat(5000, &meta), EBADF);
+    report("fdstat: devices, pipes and wrong descriptors", success);
+}
+
+static void test_files_umount()
+{
+    struct filemeta meta;
+    int success = failed(umount(DISK "Kah"), EINVAL) && failed(umount(DISK "none"), ENOENT);
+    success = success && failed(umount("/"), EINVAL) && failed(umount("/mnt"), EINVAL);
+    success = success && failed(syscall(SYS_UMOUNT, (long)"/mnt/disk", 1, 0, 0, 0), EINVAL);
+    report("umount: errors", success);
+
+    success = chdir(DISK "Kah") == 0 && failed(umount("/mnt/disk"), EBUSY);
+    success = success && file_is("file", "text") && chdir("/") == 0;
+    report("umount: not with the working directory", success);
+
+    success = failed(mount("/sda", "/mnt/other", "ext2"), EBUSY) && failed(mkfs("/sda", "ext2"), EBUSY);
+    report("umount: the disk is in use", success && missing("/mnt/other"));
+
+    /* The volume lives until its last file is closed */
+    int fd = create(DISK "last", O_RDWR, 0644);
+    success = fd >= 0 && umount("/mnt/disk") == 0 && missing("/mnt/disk") && missing(DISK "last");
+    success = success && write(fd, "still", 5) == 5 && fdstat(fd, &meta) == 0 && meta.size == 5;
+    success = success && failed(mount("/sda", "/mnt/disk", "ext2"), EBUSY);
+    success = success && failed(mkfs("/sda", "ext2"), EBUSY) && close(fd) == 0;
+    success = success && mount("/sda", "/mnt/disk", "ext2") == 0;
+    report("umount: with an open file", success);
+    success = file_is(DISK "Kah/file", "text") && file_is(DISK "last", "still");
+    report("umount: the files are on the disk", success && unlink(DISK "last") == 0);
+}
+
+/* This one has no link, and its own rules for the names */
+static void test_files_fat()
+{
+    struct filemeta meta;
+    int success = mkfs("/sdb", "vfat") == 0 && mount("/sdb", "/mnt/fat", "vfat") == 0;
+    report("fat: format and mount", success);
+    success = mkdir(FAT "Kah", 0755) == 0 && put_file(FAT "Kah/a long name.txt", "0123456789");
+    success = success && rename(FAT "Kah/a long name.txt", FAT "other.txt") == 0;
+    success = success && truncate(FAT "other.txt", 3) == 0 && file_is(FAT "other.txt", "012");
+    success = success && failed(rename(FAT "other.txt", DISK "other.txt"), EXDEV);
+    success = success && failed(rmdir(FAT "other.txt"), ENOTDIR) && failed(unlink(FAT "Kah"), EPERM);
+    report("fat: change the files", success);
+    success = failed(link(FAT "other.txt", FAT "link"), EPERM);
+    success = success && failed(symlink("other.txt", FAT "link"), EPERM);
+    report("fat: no link", success && missing(FAT "link"));
+    success = chmod(FAT "other.txt", 0555) == 0 && failed(open(FAT "other.txt", O_WRONLY), EACCES);
+    report("fat: chmod", success && chmod(FAT "other.txt", 0755) == 0);
+    success = umount("/mnt/fat") == 0 && mount("/sdb", "/mnt/fat", "vfat") == 0;
+    success = success && file_is(FAT "other.txt", "012") && stat(FAT "other.txt", &meta) == 0 && meta.size == 3;
+    success = success && unlink(FAT "other.txt") == 0 && rmdir(FAT "Kah") == 0;
+    report("fat: umount", success && umount("/mnt/fat") == 0);
+}
+
+/* The files of the kernel, and those which can only be read */
+static void test_files_fixed()
+{
+    char dir[64];
+    int len = 0;
+    for (int i = 0; child_path[i]; ++i) {
+        dir[i] = child_path[i];
+        if (dir[i] == '/')
+            len = i + 1;
+    }
+    dir[put_text(dir, len, "new")] = '\0';
+    int success = failed(mkdir(dir, 0755), EROFS) && failed(symlink("child", dir), EROFS);
+    success = success && failed(link(child_path, dir), EROFS) && failed(rename(child_path, dir), EROFS);
+    success = success && failed(unlink(child_path), EROFS) && failed(chmod(child_path, 0), EROFS);
+    success = success && failed(create(dir, O_WRONLY, 0644), EROFS);
+    long ret = truncate(child_path, 0);
+    success = success && ret == -1 && (sys_errno == EROFS || sys_errno == EACCES);
+    dir[len - 1] = '\0';
+    success = success && failed(rmdir(dir), EROFS);
+    report("files: a read-only volume", success && access(child_path, R_OK) == 0);
+
+    success = failed(mkdir("/new", 0755), EPERM) && failed(symlink("null", "/new"), EPERM);
+    success = success && failed(unlink("/null"), EPERM) && failed(rmdir("/disk"), EPERM);
+    success = success && failed(rename("/null", "/new"), EPERM) && failed(chmod("/null", 0), EPERM);
+    report("files: the devices", success && access("/null", R_OK | W_OK) == 0);
+}
+
+static void test_files()
+{
+    int success = mkfs("/sda", "ext2") == 0 && mount("/sda", "/mnt/disk", "ext2") == 0;
+    report("files: format and mount", success);
+    test_files_fixed();
+    if (!success)
+        return;
+    test_files_dir();
+    test_files_unlink();
+    test_files_rename();
+    test_files_link();
+    test_files_chmod();
+    test_files_truncate();
+    test_files_stat();
+    test_files_umount();
+    test_files_fat();
+    /* It keeps `Kah/file`, for the tests below */
+    report("files: umount", umount("/mnt/disk") == 0);
+}
+
 /* All the ways to give a wrong pointer to the kernel */
 static void test_pointers()
 {
@@ -1013,7 +1419,8 @@ static void test_pointers()
         int no;
         int nargs;
         char args[6]; /* W: write there, R: read there, S: string, 0: zero,
-                       * F: a file, D: a directory, P: a valid pointer, L: a length */
+                       * F: a file, D: a directory, N: a name, P: a valid pointer,
+                       * L: a length */
     } calls[] = {
         { "sleep", SYS_SLEEP, 1, "R0" },
         { "sleep (remain)", SYS_SLEEP, 2, "PW" },
@@ -1039,7 +1446,22 @@ static void test_pointers()
         { "write", SYS_WRITE, 3, "FRL" },
         { "pipe", SYS_PIPE, 2, "W0" },
         { "fstat", SYS_FSTAT, 3, "SP0" },
-        { "fstat (result)", SYS_FSTAT, 3, "PW0" },
+        { "fstat (result)", SYS_FSTAT, 3, "NW0" },
+        { "fdstat", SYS_FDSTAT, 2, "FW" },
+        { "fdstat (directory)", SYS_FDSTAT, 2, "DW" },
+        { "mkdir", SYS_MKDIR, 2, "S0" },
+        { "rmdir", SYS_RMDIR, 1, "S" },
+        { "unlink", SYS_UNLINK, 1, "S" },
+        { "rename", SYS_RENAME, 2, "SP" },
+        { "rename (destination)", SYS_RENAME, 2, "PS" },
+        { "link", SYS_LINK, 2, "SP" },
+        { "link (name)", SYS_LINK, 2, "PS" },
+        { "symlink", SYS_SYMLINK, 2, "SP" },
+        { "symlink (name)", SYS_SYMLINK, 2, "PS" },
+        { "chmod", SYS_CHMOD, 2, "S0" },
+        { "truncate", SYS_TRUNCATE, 2, "SP" },
+        { "truncate (length)", SYS_TRUNCATE, 2, "PR" },
+        { "umount", SYS_UMOUNT, 2, "S0" },
         { "xtime", SYS_XTIME, 2, "0W" },
         { "wait", SYS_WAIT, 3, "0W0" },
         { "sigaction", SYS_SIGACTION, 3, ":R0" },
@@ -1095,6 +1517,7 @@ static void test_pointers()
                     break;
                 case 'P': args[k] = (long)zeros; break;
                 case 'F': args[k] = fd; break;
+                case 'N': args[k] = (long)child_path; break;
                 case 'D': args[k] = dir; break;
                 case 'L': args[k] = 600; break;
                 default: args[k] = calls[i].args[k] - '0'; break;
@@ -2015,6 +2438,63 @@ static int leak_open_missing()
     return open("/mnt/not/here", O_RDONLY) < 0 ? 0 : -1;
 }
 
+/* Everything is removed at the end */
+static int leak_files()
+{
+    struct filemeta meta;
+    int success = mkdir(DISK "leak", 0755) == 0 && put_file(DISK "leak/one", "text");
+    success = success && link(DISK "leak/one", DISK "leak/two") == 0;
+    success = success && symlink("one", DISK "leak/three") == 0;
+    success = success && rename(DISK "leak/two", DISK "leak/four") == 0;
+    success = success && chmod(DISK "leak/four", 0600) == 0;
+    success = success && truncate(DISK "leak/three", 2) == 0;
+    int fd = open(DISK "leak/three", O_RDONLY);
+    success = success && fdstat(fd, &meta) == 0 && meta.size == 2;
+    int dir = opendir(DISK "leak");
+    success = success && fdstat(dir, &meta) == 0 && meta.ftype == FL_DIR;
+    success = success && unlink(DISK "leak/one") == 0;
+    success = success && unlink(DISK "leak/three") == 0;
+    success = success && unlink(DISK "leak/four") == 0;
+    success = success && rmdir(DISK "leak") == 0;
+    close(dir);
+    close(fd);
+    return success ? 0 : -1;
+}
+
+static int leak_files_errors()
+{
+    struct filemeta meta;
+    int success = failed(mkdir(DISK "Kah", 0755), EEXIST);
+    success = success && failed(rmdir(DISK "Kah"), ENOTEMPTY);
+    success = success && failed(unlink(DISK "Kah"), EPERM);
+    success = success && failed(rename(DISK "Kah", DISK "Kah/in"), EINVAL);
+    success = success && failed(link(DISK "Kah", DISK "other"), EPERM);
+    success = success && failed(symlink("Kah", DISK "Kah"), EEXIST);
+    success = success && failed(chmod(DISK "none", 0755), ENOENT);
+    success = success && failed(truncate(DISK "Kah", 0), EISDIR);
+    success = success && failed(umount(DISK "Kah"), EINVAL);
+    success = success && failed(mount("/sda", "/mnt/other", "ext2"), EBUSY);
+    success = success && failed(mkfs("/sda", "ext2"), EBUSY);
+    success = success && failed(fdstat(77, &meta), EBADF);
+    success = success && failed(fdstat(1, (void *)8), EFAULT);
+    success = success && failed(stat(DISK "Kah", (void *)8), EFAULT);
+    return success ? 0 : -1;
+}
+
+/* The umount forgets the names, there are never the same ones */
+static int leak_files_threads()
+{
+    int success = mount("/sda", "/mnt/disk", "ext2") == 0 && run_child("files", "25") == 0;
+    return umount("/mnt/disk") == 0 && success ? 0 : -1;
+}
+
+static int leak_mount()
+{
+    int success = mount("/sda", "/mnt/disk", "ext2") == 0;
+    success = success && put_file(DISK "file", "text") && unlink(DISK "file") == 0;
+    return umount("/mnt/disk") == 0 && success ? 0 : -1;
+}
+
 static int leak_sleep()
 {
     sleep_us(MSEC);
@@ -2198,6 +2678,16 @@ static void test_leaks()
         test_leak("run a process which crashes with the screen", leak_screen_fault);
     }
     test_leak("open a missing file", leak_open_missing);
+    if (mount("/sda", "/mnt/disk", "ext2") == 0) {
+        test_leak("create and remove files", leak_files);
+        test_leak("fail on files", leak_files_errors);
+        report("files: several threads change the same ones", run_child("files", "150") == 0);
+        report("umount: after all of them", umount("/mnt/disk") == 0);
+        test_leak("mount and umount", leak_mount);
+        loops = 4;
+        test_leak("several threads change the same files", leak_files_threads);
+        loops = 20;
+    }
     test_leak("run a process", leak_spawn);
     test_leak("run a missing program", leak_spawn_missing);
     test_leak("use a terminal", leak_pty);
@@ -2361,6 +2851,7 @@ int main(int argc, char **argv)
     test_fault("divide", "fault: divide by zero");
     test_fault("privilege", "fault: use a privileged instruction");
     test_open();
+    test_files();
     test_pointers();
     report("map: open a pipe to look at the memory", pipe(probe) == 0);
     test_munmap();

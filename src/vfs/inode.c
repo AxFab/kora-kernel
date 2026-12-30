@@ -119,7 +119,10 @@ static inode_t *vfs_open_change(fs_anchor_t *fsanchor, const char *name, user_t 
     if (node == NULL)
         return NULL;
     inode_t *ino = vfs_inodeof(node);
-    inode_t *dir = ino == NULL ? NULL : node->parent == NULL ? vfs_open_inode(ino) : vfs_inodeof(node->parent);
+    fnode_t *parent = vfs_parentof(node);
+    inode_t *dir = ino == NULL ? NULL : parent == NULL ? vfs_open_inode(ino) : vfs_inodeof(parent);
+    if (parent != NULL)
+        vfs_close_fnode(parent);
     vfs_close_fnode(node);
     if (dir != NULL && dir->dev != ino->dev) {
         vfs_close_inode(dir);

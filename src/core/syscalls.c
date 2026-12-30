@@ -61,6 +61,15 @@ syscall_info_t __syscalls_info[] = {
 
     [SYS_PIPE] = SCALL_ENTRY(pipe, ARG_PTR, ARG_FLG, 0, 0, 0, ARG_INT, 2),
     [SYS_FSTAT] = SCALL_ENTRY(fstat, ARG_STR, ARG_PTR, ARG_FLG, 0, 0, ARG_INT, 1),
+    [SYS_FDSTAT] = SCALL_ENTRY(fdstat, ARG_FD, ARG_PTR, 0, 0, 0, ARG_INT, 1),
+    [SYS_MKDIR] = SCALL_ENTRY(mkdir, ARG_STR, ARG_FLG, 0, 0, 0, ARG_INT, 2),
+    [SYS_RMDIR] = SCALL_ENTRY(rmdir, ARG_STR, 0, 0, 0, 0, ARG_INT, 1),
+    [SYS_UNLINK] = SCALL_ENTRY(unlink, ARG_STR, 0, 0, 0, 0, ARG_INT, 1),
+    [SYS_RENAME] = SCALL_ENTRY(rename, ARG_STR, ARG_STR, 0, 0, 0, ARG_INT, 2),
+    [SYS_LINK] = SCALL_ENTRY(link, ARG_STR, ARG_STR, 0, 0, 0, ARG_INT, 2),
+    [SYS_SYMLINK] = SCALL_ENTRY(symlink, ARG_STR, ARG_STR, 0, 0, 0, ARG_INT, 2),
+    [SYS_CHMOD] = SCALL_ENTRY(chmod, ARG_STR, ARG_FLG, 0, 0, 0, ARG_INT, 2),
+    [SYS_TRUNCATE] = SCALL_ENTRY(truncate, ARG_STR, ARG_PTR, 0, 0, 0, ARG_INT, 2),
 
     // SYS_SIGRETURN changes the registers, see x86_syscall()
     [SYS_KILL] = SCALL_ENTRY(kill, ARG_INT, ARG_INT, ARG_FLG, 0, 0, ARG_INT, 3),
@@ -70,6 +79,7 @@ syscall_info_t __syscalls_info[] = {
     [SYS_XTIME] = SCALL_ENTRY(xtime, ARG_INT, ARG_PTR, 0, 0, 0, ARG_INT, 1),
 
     [SYS_MOUNT] = SCALL_ENTRY(mount, ARG_STR, ARG_STR, ARG_STR, ARG_STR, ARG_INT, ARG_INT, 5),
+    [SYS_UMOUNT] = SCALL_ENTRY(umount, ARG_STR, ARG_FLG, 0, 0, 0, ARG_INT, 2),
     [SYS_MKFS] = SCALL_ENTRY(mkfs, ARG_STR, ARG_STR, ARG_STR, ARG_INT, 0, ARG_INT, 4),
 };
 

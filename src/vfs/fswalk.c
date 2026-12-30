@@ -124,7 +124,7 @@ static int vfs_follow(fs_anchor_t *fsanchor, path_t *path, inode_t *ino, int *li
         path->node = vfs_open_fnode(fsanchor->root);
         splock_unlock(&fsanchor->lock);
     } else
-        path->node = vfs_open_fnode(node->parent);
+        path->node = vfs_parentof(node);
     vfs_close_fnode(node);
     return 0;
 }
@@ -172,7 +172,7 @@ static int vfs_walk(fs_anchor_t *fsanchor, path_t *path, user_t *user, int *link
         if (strcmp(el->name, "..") != 0)
             path->node = vfs_fsnode_from(node, el->name);
         else if (node != fsanchor->root && node->parent != NULL)
-            path->node = vfs_open_fnode(node->parent);
+            path->node = vfs_parentof(node);
         else
             path->node = vfs_open_fnode(node); // The root is its own parent
         kfree(el);
@@ -188,6 +188,10 @@ static int vfs_walk(fs_anchor_t *fsanchor, path_t *path, user_t *user, int *link
 fnode_t *vfs_search(fs_anchor_t *fsanchor, const char *pathname, user_t *user, bool resolve, bool follow)
 {
     assert(can_sleep());
+    if (pathname[0] == '\0') {
+        errno = ENOENT; // Not the working directory, that's `.`
+        return NULL;
+    }
     path_t *path = vfs_breakup_path(fsanchor, pathname);
     if (path == NULL)
         return NULL;

@@ -46,6 +46,9 @@ struct filemeta {
     uint64_t btime;
 };
 
+/* Option of sys_fstat(), without it a symbolic link is not followed */
+#define STAT_FOLLOW 1
+
 /* What the kernel is using, to look for leaks */
 struct resources {
     unsigned pages_total; // Physical memory, in pages
@@ -146,6 +149,17 @@ enum syscall_no {
     SYS_SIGACTION, // 30
     SYS_SIGPROCMASK,
     SYS_SIGRETURN, // 32, see x86_syscall()
+
+    SYS_MKDIR,
+    SYS_RMDIR,
+    SYS_UNLINK,
+    SYS_RENAME,
+    SYS_LINK,
+    SYS_SYMLINK,
+    SYS_CHMOD,
+    SYS_TRUNCATE, // 40
+    SYS_UMOUNT,
+    SYS_FDSTAT, // 42
 };
 
 // #define SPW_SHUTDOWN 0xcafe
@@ -197,6 +211,15 @@ long sys_access(const char *path, int flags);
 // long sys_fcntl(int fd, int cmd, void **args);
 long sys_ioctl(int fd, int cmd, void **args);
 long sys_fstat(const char *path, struct filemeta *meta, int flags);
+long sys_fdstat(int fd, struct filemeta *meta);
+long sys_mkdir(const char *path, int mode);
+long sys_rmdir(const char *path);
+long sys_unlink(const char *path);
+long sys_rename(const char *path, const char *dest);
+long sys_link(const char *path, const char *name);
+long sys_symlink(const char *target, const char *name);
+long sys_chmod(const char *path, int mode);
+long sys_truncate(const char *path, const xoff_t *plength);
 
 // #define SYS_WINDOW  18
 // #define SYS_PIPE  19
@@ -206,6 +229,7 @@ long sys_pipe(int *fds, int flags);
 int sys_xtime(int name, xtime_t *ptime);
 
 int sys_mount(const char *device, const char *dir, const char *fstype, const char *options, int flags);
+long sys_umount(const char *path, int flags);
 int sys_mkfs(const char *device, const char *fstype, const char *options, int flags);
 
 

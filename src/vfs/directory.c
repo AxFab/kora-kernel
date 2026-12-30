@@ -147,6 +147,12 @@ diterator_t *vfs_sharedir(diterator_t *it)
     return it;
 }
 
+/* Give a reference on the directory itself */
+inode_t *vfs_inodeofdir(diterator_t *it)
+{
+    return vfs_open_inode(it->dir);
+}
+
 int vfs_closedir(diterator_t *it)
 {
     if (it == NULL || it->ctx == NULL || it->dir == NULL) {

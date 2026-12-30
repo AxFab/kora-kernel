@@ -7,9 +7,11 @@
 # The programs are packed on a ramdisk (tar), given as a multiboot module: when
 # the kernel finds 'bin/init' there, it starts it.
 #
-# Only the driver of the screen is given: QEMU puts the modules
-# just after the kernel, and a larger ramdisk would overlap the video memory
-# (0xA0000).
+# QEMU puts the modules just after the kernel, and a larger ramdisk would overlap
+# the video memory (0xA0000). That's why there are only the drivers we need, without
+# their debug symbols.
+#
+# The tests format and use two disks, those are files of build/user/.
 #
 # Usage:
 #   scripts/test-user.sh [-s] [-v] [-c CPUS] [-t SECONDS]
@@ -18,7 +20,7 @@
 #   -s          Skip the build of the kernel
 #   -v          Show all the log of the kernel
 #   -c CPUS     Number of processors, from 1 to 4 (default: 2)
-#   -t SECONDS  Stop QEMU after this delay (default: 300)
+#   -t SECONDS  Stop QEMU after this delay (default: 450)
 #
 # The leak tests print a line '[LEAK]' with what the kernel didn't release.
 #
@@ -32,7 +34,7 @@ CROSS="/i386-kora/bin/i386-kora-"
 OUT="build/user"
 SKIP=false
 VERBOSE=false
-DELAY=300
+DELAY=450
 CPUS=2
 
 while getopts "svc:t:h" opt; do
@@ -63,9 +65,12 @@ if ! $SKIP; then
 fi
 BUILD="$BUILD
     for file in tests/user/*.c; do
-        ${CROSS}gcc -std=gnu99 -O1 -Wall -ffreestanding -fPIC -fvisibility=hidden \\
-            -nostdlib -shared -Wl,-Bsymbolic -Wl,-e,_start \\
+        ${CROSS}gcc -std=gnu99 -Os -Wall -ffreestanding -fPIC -fvisibility=hidden -fno-asynchronous-unwind-tables \\
+            -nostdlib -shared -Wl,-Bsymbolic -Wl,-e,_start -Wl,-s \\
             -o $OUT/bin/\$(basename \$file .c) \$file
+    done
+    for mod in vga ata ext2 vfat; do
+        ${CROSS}strip -g -o $OUT/\$mod.ko lib/\$mod.ko
     done"
 if ! docker run --rm -v "$REPO_ROOT:/src" -w /src "$DOCKER_IMAGE" \
         bash -c "$BUILD" >"$OUT/build.log" 2>&1; then
@@ -77,8 +82,16 @@ fi
 # COPYFILE_DISABLE avoids the "._name" entries added by macOS
 export COPYFILE_DISABLE=1
 echo "This is not a program" >"$OUT/bin/invalid"
-cp lib/vga.ko "$OUT/"
-(cd "$OUT" && tar cf user.tar vga.ko bin)
+(cd "$OUT" && tar -b 1 -cf user.tar vga.ko ata.ko ext2.ko vfat.ko bin)
+if [ "$(wc -c <"$OUT/user.tar")" -gt 266240 ]; then
+    echo "The ramdisk is too large, it would overlap the video memory" >&2
+    exit 1
+fi
+
+# -- Disks ---------------------------------------------------------------------
+for disk in sda sdb; do
+    dd if=/dev/zero of="$OUT/$disk.img" bs=1048576 count=0 seek=64 2>/dev/null
+done
 
 # -- Run -----------------------------------------------------------------------
 echo "==> Run"
@@ -86,6 +99,8 @@ LOG="$OUT/serial.log"
 : >"$LOG"
 qemu-system-i386 -kernel bin/kora-i386.krn \
     -initrd "$OUT/user.tar" \
+    -drive "file=$OUT/sda.img,format=raw,if=ide,index=0" \
+    -drive "file=$OUT/sdb.img,format=raw,if=ide,index=1" \
     -serial "file:$LOG" -display none -vga std -no-reboot -net none -smp "$CPUS" -m 64 \
     >"$OUT/qemu.log" 2>&1 &
 QEMU=$!
@@ -103,6 +118,21 @@ if $VERBOSE; then
     cat "$LOG"
 fi
 grep -a -o '\[ OK \].*\|\[FAIL\].*\|\[LEAK\].*\|Assertion failed.*' "$LOG" || true
+
+# What the programs have written must be right for another system too. The volumes
+# are unmounted at the end of the tests.
+kill $QEMU 2>/dev/null || true
+wait $QEMU 2>/dev/null || true
+if grep -aq '\[DONE\]' "$LOG"; then
+    if command -v e2fsck >/dev/null && ! e2fsck -fn "$OUT/sda.img" >"$OUT/e2fsck.log" 2>&1; then
+        echo "[FAIL] e2fsck found errors on the volume, see $OUT/e2fsck.log"
+        exit 1
+    fi
+    if command -v fsck.fat >/dev/null && ! fsck.fat -nv "$OUT/sdb.img" >"$OUT/fsck.log" 2>&1; then
+        echo "[FAIL] fsck.fat found errors on the volume, see $OUT/fsck.log"
+        exit 1
+    fi
+fi
 
 # The tests count how many threads really run at once
 FOUND="$(grep -a -o '\[CPUS\] [0-9]' "$LOG" | tail -n 1 | cut -c 8- || true)"

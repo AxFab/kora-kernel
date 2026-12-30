@@ -151,6 +151,7 @@ struct vfs_share
     atomic_int rcu;
     llhead_t dev_list;
     llhead_t mnt_list;
+    mtx_t mount_lock; // Held to mount or format a device
     atomic_int dev_no;
     hmap_t fs_hmap;
     fs_anchor_t *fsanchor;
@@ -278,6 +279,7 @@ int vfs_chdir(fs_anchor_t *fsanchor, const char *path, user_t *user, bool root);
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-
 // VOLUME SYSCALLS
 int vfs_format(const char *name, inode_t *dev, const char *options);
+bool vfs_is_volume(inode_t *dev);
 int vfs_mount(fs_anchor_t *fsanchor, const char *dev, const char *fstype, const char *path, user_t *user, const char *options);
 int vfs_umount(fs_anchor_t *fsanchor, const char *path, user_t *user, int flags);
 
@@ -287,6 +289,7 @@ int vfs_umount(fs_anchor_t *fsanchor, const char *path, user_t *user, int flags)
 diterator_t *vfs_opendir(fs_anchor_t *fsanchor, const char *name, user_t *user);
 inode_t *vfs_readdir(diterator_t *it, char *buf, int len);
 diterator_t *vfs_sharedir(diterator_t *it);
+inode_t *vfs_inodeofdir(diterator_t *it);
 int vfs_closedir(diterator_t *it);
 
 
@@ -362,6 +365,7 @@ int vfs_readsymlink(inode_t *ino, char *buf, int len);
 
 void vfs_resolve(fnode_t *node, inode_t *ino);
 inode_t *vfs_inodeof(fnode_t *node);
+fnode_t *vfs_parentof(fnode_t *node);
 
 fnode_t *vfs_search(fs_anchor_t *fsanchor, const char *pathname, user_t *user, bool resolve, bool follow);
 inode_t *vfs_search_ino(fs_anchor_t *fsanchor, const char *pathname, user_t *user, bool follow);

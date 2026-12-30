@@ -149,12 +149,12 @@ File: `drivers/fs/ext2/ext2.c`.
 
 ---
 
-### VFS-11 — No system call to change a directory
+### VFS-11 — The programs can't know everything about a file
 
-There is no `mkdir`, `rmdir`, `unlink`, `link`, `symlink`, `rename`, `chmod`,
-`truncate` or `umount` for the programs, though the VFS has most of them.
+`struct filemeta` has neither the access rights nor the number of links, and there
+is no system call to read a symbolic link, or to truncate a file by descriptor.
 
-Files: `src/core/scall_fs.c`, `src/core/syscalls.c`.
+Files: `src/core/scall_fs.c`, `include/kernel/syscalls.h`.
 
 ---
 

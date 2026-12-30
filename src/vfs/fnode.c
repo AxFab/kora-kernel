@@ -205,17 +205,38 @@ void vfs_resolve(fnode_t *node, inode_t *ino)
     kprintf(KL_FSA, "Resolve fnode `%s/%s` to `%s`\n", vfs_inokey(node->parent->ino, tmp1), node->name, vfs_inokey(ino, tmp2));
 }
 
-/* Open the directory of a node, to change what it contains */
-static inode_t *vfs_open_parent(fnode_t *node)
+/* Take a reference on the parent, that one changes if the file is renamed */
+fnode_t *vfs_parentof(fnode_t *node)
 {
-    if (node->parent == NULL) {
+    splock_lock(&__vfs_share->fnode_lock);
+    fnode_t *parent = node->parent != NULL ? vfs_open_fnode(node->parent) : NULL;
+    splock_unlock(&__vfs_share->fnode_lock);
+    return parent;
+}
+
+/* Open the directory of a node, to change what it contains */
+static inode_t *vfs_open_parent(fnode_t *node, user_t *user)
+{
+    fnode_t *parent = vfs_parentof(node);
+    if (parent == NULL) {
         errno = EBUSY; // The root
         return NULL;
     }
-    inode_t *dir = vfs_inodeof(node->parent);
+    inode_t *dir = vfs_inodeof(parent);
+    vfs_close_fnode(parent);
+    if (dir != NULL && dir->type != FL_DIR) {
+        vfs_close_inode(dir);
+        errno = ENOTDIR; // It has just been replaced
+        return NULL;
+    }
     if (dir != NULL && dir->dev->flags & FD_RDONLY) {
         vfs_close_inode(dir);
         errno = EROFS;
+        return NULL;
+    }
+    if (dir != NULL && vfs_access(dir, user, VM_WR | VM_EX) != 0) {
+        vfs_close_inode(dir);
+        errno = EACCES;
         return NULL;
     }
     return dir;
@@ -263,7 +284,7 @@ int vfs_mkdir(fs_anchor_t *fsanchor, const char *name, user_t *user, int mode)
     if (node->mode == FN_OK)
         errno = EEXIST;
     else
-        dir = vfs_open_parent(node);
+        dir = vfs_open_parent(node, user);
 
     if (dir != NULL && dir->ops->mkdir == NULL)
         errno = EPERM;
@@ -297,10 +318,10 @@ int vfs_rmdir(fs_anchor_t *fsanchor, const char *name, user_t *user)
     else if (node->is_mount || node->mnt.count_ > 0)
         errno = EBUSY;
     else
-        dir = vfs_open_parent(node);
+        dir = vfs_open_parent(node, user);
 
     if (dir != NULL && dir->ops->rmdir == NULL)
-        errno = ENOSYS;
+        errno = EPERM;
     else if (dir != NULL) {
         errno = 0;
         ret = dir->ops->rmdir(dir, node->name);
@@ -321,7 +342,7 @@ static int vfs_create(fnode_t *node, void *user, int mode)
     if (node->mode == FN_OK)
         errno = EEXIST;
     else
-        dir = vfs_open_parent(node);
+        dir = vfs_open_parent(node, user);
 
     if (dir != NULL && dir->ops->create == NULL)
         errno = ENOSYS;
@@ -455,10 +476,10 @@ int vfs_unlink(fs_anchor_t *fsanchor, const char *name, user_t *user)
     else if (node->is_mount)
         errno = EBUSY;
     else
-        dir = vfs_open_parent(node);
+        dir = vfs_open_parent(node, user);
 
     if (dir != NULL && dir->ops->unlink == NULL)
-        errno = ENOSYS;
+        errno = EPERM;
     else if (dir != NULL) {
         errno = 0;
         ret = dir->ops->unlink(dir, node->name);
@@ -494,7 +515,7 @@ int vfs_link(fs_anchor_t *fsanchor, const char *name, user_t *user, const char *
     else if (node->mode == FN_OK)
         errno = EEXIST;
     else
-        dir = vfs_open_parent(node);
+        dir = vfs_open_parent(node, user);
 
     if (dir != NULL && dir->ops->link == NULL)
         errno = EPERM;
@@ -529,10 +550,10 @@ int vfs_symlink(fs_anchor_t *fsanchor, const char *name, user_t *user, const cha
     if (node->mode == FN_OK)
         errno = EEXIST;
     else
-        dir = vfs_open_parent(node);
+        dir = vfs_open_parent(node, user);
 
     if (dir != NULL && dir->ops->symlink == NULL)
-        errno = ENOSYS;
+        errno = EPERM;
     else if (dir != NULL) {
         errno = 0;
         assert(can_sleep());
@@ -574,7 +595,15 @@ static void vfs_swap_fnode(fnode_t *n1, fnode_t *n2)
     kfree(name);
 }
 
-int vfs_rename(fs_anchor_t *fsanchor, const char *src, const char *dest, user_t *user)
+/* Is it still this file, on this directory? Once the node is locked, that can't
+ * change anymore. */
+static bool vfs_is_unchanged(fnode_t *node, inode_t *dir, inode_t *ino)
+{
+    return !node->is_mount && node->parent->ino == dir && (node->mode == FN_OK ? node->ino : NULL) == ino;
+}
+
+/* Returns 1 if another task has changed one of the files in the meantime */
+static int vfs_try_rename(fs_anchor_t *fsanchor, const char *src, const char *dest, user_t *user)
 {
     int ret = -1;
     errno = 0;
@@ -607,21 +636,15 @@ int vfs_rename(fs_anchor_t *fsanchor, const char *src, const char *dest, user_t 
         goto end;
     }
 
-    // A directory can't be moved into itself
-    if (ino->type == FL_DIR && vfs_fnode_bellow(fsrc, fdst) == 0) {
-        errno = EINVAL;
-        goto end;
-    }
-
-    dir_s = vfs_open_parent(fsrc);
-    dir_d = dir_s != NULL ? vfs_open_parent(fdst) : NULL;
+    dir_s = vfs_open_parent(fsrc, user);
+    dir_d = dir_s != NULL ? vfs_open_parent(fdst, user) : NULL;
     if (dir_d == NULL)
         goto end;
-    if (dir_s->dev != dir_d->dev || ino->dev != dir_s->dev) {
-        errno = EXDEV;
-        goto end;
-    } else if (dir_d->ops->rename == NULL) {
+    if (dir_d->ops->rename == NULL) {
         errno = EPERM;
+        goto end;
+    } else if (dir_s->dev != dir_d->dev || ino->dev != dir_s->dev) {
+        errno = EXDEV;
         goto end;
     }
 
@@ -629,11 +652,13 @@ int vfs_rename(fs_anchor_t *fsanchor, const char *src, const char *dest, user_t 
     mtx_lock(&fdst->mtx);
     mtx_lock(&fsrc->mtx);
     assert(can_sleep());
-    errno = ENOENT;
-    if (fsrc->mode == FN_OK) {
-        errno = 0;
+    errno = 0;
+    if (!vfs_is_unchanged(fsrc, dir_s, ino) || !vfs_is_unchanged(fdst, dir_d, prev))
+        ret = 1;
+    else if (ino->type == FL_DIR && vfs_fnode_bellow(fsrc, fdst) == 0)
+        errno = EINVAL; // A directory can't be moved into itself
+    else
         ret = dir_d->ops->rename(dir_s, fsrc->name, dir_d, fdst->name);
-    }
     if (ret == 0) {
         if (fdst->mode == FN_OK)
             vfs_clear_fsnode(fdst, FN_NOENTRY);
@@ -651,8 +676,19 @@ end:;
     vfs_close_inode(dir_d);
     vfs_close_inode(dir_s);
     vfs_close_fnode(fdst);
-    errno = err;
-    return vfs_done(fsrc, NULL, ret);
+    vfs_close_fnode(fsrc);
+    errno = ret >= 0 ? 0 : err;
+    assert(ret >= 0 || errno != 0);
+    return ret;
+}
+
+int vfs_rename(fs_anchor_t *fsanchor, const char *src, const char *dest, user_t *user)
+{
+    int ret;
+    do {
+        ret = vfs_try_rename(fsanchor, src, dest, user);
+    } while (ret > 0);
+    return ret;
 }
 EXPORT_SYMBOL(vfs_rename, 0);
 
@@ -705,6 +741,11 @@ int vfs_mount(fs_anchor_t *fsanchor, const char *dev, const char *fstype, const 
     if (node == NULL)
         return -1;
 
+    if (vfs_lookup(node) == 0) {
+        errno = EEXIST; // Before we change anything on the device
+        return vfs_done(node, NULL, -1);
+    }
+
     splock_lock(&__vfs_share->lock);
     fsreg_t *fs = hmp_get(&__vfs_share->fs_hmap, fstype, strlen(fstype));
     splock_unlock(&__vfs_share->lock);
@@ -721,7 +762,16 @@ int vfs_mount(fs_anchor_t *fsanchor, const char *dev, const char *fstype, const 
             return vfs_done(node, NULL, -1);
         }
     }
-    inode_t *ino = fs->mount(dev_ino, options);
+    // Two volumes on the same device would overwrite each other
+    inode_t *ino = NULL;
+    mtx_lock(&__vfs_share->mount_lock);
+    if (dev_ino != NULL && vfs_is_volume(dev_ino))
+        vfs_scavenge(0); // It might be used by names we have kept
+    if (dev_ino != NULL && vfs_is_volume(dev_ino))
+        errno = EBUSY;
+    else
+        ino = fs->mount(dev_ino, options);
+    mtx_unlock(&__vfs_share->mount_lock);
     int err = errno;
     vfs_close_inode(dev_ino);
     if (ino == NULL) {
@@ -763,6 +813,7 @@ int vfs_umount_at(fnode_t *node, user_t *user, int flags)
     splock_unlock(&__vfs_share->lock);
     node->is_mount = false;
     vfs_clear_fsnode(node, FN_EMPTY);
+    vfs_scavenge_below(node); // Another task might have looked for a file
     mtx_unlock(&node->mtx);
     vfs_close_fnode(node);
     errno = 0;

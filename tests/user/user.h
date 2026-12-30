@@ -55,6 +55,16 @@ enum {
     SYS_SIGACTION = 30,
     SYS_SIGPROCMASK = 31,
     SYS_SIGRETURN = 32,
+    SYS_MKDIR = 33,
+    SYS_RMDIR = 34,
+    SYS_UNLINK = 35,
+    SYS_RENAME = 36,
+    SYS_LINK = 37,
+    SYS_SYMLINK = 38,
+    SYS_CHMOD = 39,
+    SYS_TRUNCATE = 40,
+    SYS_UMOUNT = 41,
+    SYS_FDSTAT = 42,
 };
 
 typedef long long xtime_t;
@@ -63,6 +73,7 @@ typedef long long xtime_t;
 #define XTIME_MONOTONIC 3
 
 /* Same as on include/kernel/syscalls.h */
+#define SNFO_PWD 4
 #define SNFO_RESOURCES 5
 #define SNFO_PID 6
 struct resources {
@@ -79,6 +90,36 @@ struct exitinfo {
     int code;
     int signum;
 };
+
+struct filemeta {
+    int ino;
+    int dev;
+    int block;
+    int ftype;
+    long long size;
+    long long rsize;
+    unsigned long long ctime;
+    unsigned long long mtime;
+    unsigned long long atime;
+    unsigned long long btime;
+};
+
+struct dirent {
+    int d_ino;
+    int d_off;
+    unsigned short d_reclen;
+    unsigned char d_type;
+    char d_name[256];
+};
+
+#define STAT_FOLLOW 1
+
+/* Same as on include/kernel/vfs.h */
+#define FL_REG 1
+#define FL_PIPE 3
+#define FL_CHR 4
+#define FL_LNK 7
+#define FL_DIR 9
 
 #define WAIT_NOHANG 1
 
@@ -123,7 +164,13 @@ struct sigact {
 #define O_RDONLY 0
 #define O_WRONLY 1
 #define O_RDWR 2
+#define O_CREAT 0100
+#define O_EXCL 0200
 #define O_TRUNC 01000
+#define O_APPEND 02000
+#define X_OK 1
+#define W_OK 2
+#define R_OK 4
 
 #define EPERM 1
 #define ENOENT 2
@@ -139,11 +186,21 @@ struct sigact {
 #define EACCES 13
 #define EFAULT 14
 #define ENOTBLK 15
+#define EBUSY 16
+#define EEXIST 17
+#define EXDEV 18
 #define ENODEV 19
+#define ENOTDIR 20
+#define EISDIR 21
 #define EINVAL 22
 #define EMFILE 24
+#define EFBIG 27
+#define EROFS 30
 #define EPIPE 32
+#define ENAMETOOLONG 36
 #define ENOSYS 38
+#define ENOTEMPTY 39
+#define ELOOP 40
 #define ENOTSUP 95
 #define ETIMEDOUT 110
 
@@ -348,6 +405,100 @@ static inline int close(int fd)
 static inline int open(const char *path, int flags)
 {
     return syscall(SYS_OPEN, (long)path, flags, 0, 0, 0);
+}
+
+/* Same thing, but the file might not exist yet */
+static inline int create(const char *path, int flags, int mode)
+{
+    return syscall(SYS_OPEN, (long)path, flags | O_CREAT, mode, 0, 0);
+}
+
+static inline long seek(int fd, long long offset, int whence)
+{
+    return syscall(SYS_SEEK, fd, (long)&offset, whence, 0, 0);
+}
+
+static inline long access(const char *path, int mode)
+{
+    return syscall(SYS_ACCESS, (long)path, mode, 0, 0, 0);
+}
+
+static inline long chdir(const char *path)
+{
+    int len = 0;
+    while (path[len])
+        len++;
+    return syscall(SYS_SINFO, SNFO_PWD, (long)path, len + 1, 0, 0);
+}
+
+static inline long stat(const char *path, struct filemeta *meta)
+{
+    return syscall(SYS_FSTAT, (long)path, (long)meta, STAT_FOLLOW, 0, 0);
+}
+
+static inline long lstat(const char *path, struct filemeta *meta)
+{
+    return syscall(SYS_FSTAT, (long)path, (long)meta, 0, 0, 0);
+}
+
+static inline long fdstat(int fd, struct filemeta *meta)
+{
+    return syscall(SYS_FDSTAT, fd, (long)meta, 0, 0, 0);
+}
+
+static inline long mkdir(const char *path, int mode)
+{
+    return syscall(SYS_MKDIR, (long)path, mode, 0, 0, 0);
+}
+
+static inline long rmdir(const char *path)
+{
+    return syscall(SYS_RMDIR, (long)path, 0, 0, 0, 0);
+}
+
+static inline long unlink(const char *path)
+{
+    return syscall(SYS_UNLINK, (long)path, 0, 0, 0, 0);
+}
+
+static inline long rename(const char *path, const char *dest)
+{
+    return syscall(SYS_RENAME, (long)path, (long)dest, 0, 0, 0);
+}
+
+static inline long link(const char *path, const char *name)
+{
+    return syscall(SYS_LINK, (long)path, (long)name, 0, 0, 0);
+}
+
+static inline long symlink(const char *target, const char *name)
+{
+    return syscall(SYS_SYMLINK, (long)target, (long)name, 0, 0, 0);
+}
+
+static inline long chmod(const char *path, int mode)
+{
+    return syscall(SYS_CHMOD, (long)path, mode, 0, 0, 0);
+}
+
+static inline long truncate(const char *path, long long length)
+{
+    return syscall(SYS_TRUNCATE, (long)path, (long)&length, 0, 0, 0);
+}
+
+static inline long mkfs(const char *device, const char *fstype)
+{
+    return syscall(SYS_MKFS, (long)device, (long)fstype, 0, 0, 0);
+}
+
+static inline long mount(const char *device, const char *dir, const char *fstype)
+{
+    return syscall(SYS_MOUNT, (long)device, (long)dir, (long)fstype, 0, 0);
+}
+
+static inline long umount(const char *path)
+{
+    return syscall(SYS_UMOUNT, (long)path, 0, 0, 0, 0);
 }
 
 /* The kernel takes the address of the parameters */

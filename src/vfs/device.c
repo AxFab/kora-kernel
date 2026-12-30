@@ -41,6 +41,7 @@ fs_anchor_t *vfs_init()
     __vfs_share = kalloc(sizeof(vfs_share_t));
     atomic_inc(&__vfs_share->rcu);
     hmp_init(&__vfs_share->fs_hmap, 16);
+    mtx_init(&__vfs_share->mount_lock, mtx_plain);
 
     inode_t *ino = devfs_setup();
 
@@ -124,6 +125,7 @@ int vfs_sweep(fs_anchor_t *fsanchor)
     if (__vfs_share->fs_hmap.count != 0)
         return -1;
     hmp_destroy(&__vfs_share->fs_hmap);
+    mtx_destroy(&__vfs_share->mount_lock);
     assert(__vfs_share->rcu == 0);
     kfree(__vfs_share);
     __vfs_share = NULL;
@@ -169,6 +171,18 @@ void vfs_rmfs(const char *name)
 EXPORT_SYMBOL(vfs_rmfs, 0);
 
 
+/* Is there a file system using this device? Even after the umount, that's the case
+ * until its last file is closed. The caller must hold `mount_lock`. */
+bool vfs_is_volume(inode_t *dev)
+{
+    splock_lock(&__vfs_share->lock);
+    device_t *vol = ll_first(&__vfs_share->dev_list, device_t, node);
+    while (vol != NULL && vol->underlying != dev)
+        vol = ll_next(&vol->node, device_t, node);
+    splock_unlock(&__vfs_share->lock);
+    return vol != NULL;
+}
+
 int vfs_format(const char *name, inode_t *dev, const char *options)
 {
     splock_lock(&__vfs_share->lock);
@@ -178,7 +192,14 @@ int vfs_format(const char *name, inode_t *dev, const char *options)
         errno = ENOSYS;
         return -1;
     }
-    return fs->format(dev, options);
+    int ret = -1;
+    mtx_lock(&__vfs_share->mount_lock);
+    if (vfs_is_volume(dev))
+        errno = EBUSY;
+    else
+        ret = fs->format(dev, options);
+    mtx_unlock(&__vfs_share->mount_lock);
+    return ret;
 }
 EXPORT_SYMBOL(vfs_format, 0);
 

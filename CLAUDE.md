@@ -307,6 +307,16 @@ counted (RCU).  Lifecycle: `vfs_inode()` (create/get) → `vfs_open_inode()`
 File types (`ftype_t`): `FL_REG`, `FL_BLK`, `FL_PIPE`, `FL_CHR`,
 `FL_NET`, `FL_SOCK`, `FL_LNK`, `FL_FRM` (framebuffer), `FL_DIR`.
 
+Rules when several tasks use the same names:
+- `node->parent` changes with a rename: take it with `vfs_parentof()`, or keep the
+  mutex of the node locked.
+- What was true during `vfs_search()` might not be once the node is locked, a
+  directory can even become a file.  `vfs_rename()` starts again in that case.
+- A device has one volume at most (`vfs_is_volume()`), `vfs_mount()` and
+  `vfs_format()` give `EBUSY`.  After the umount, the volume lives until its last
+  file is closed.
+- `kalloc()` and `kfree()` keep `errno`, as `mtx_unlock()` may call them.
+
 Driver interface: `ino_ops_t` (filesystem operations) + `fl_ops_t`
 (open/close/read/write for special files).  Filesystem drivers register
 via `vfs_addfs()`.  Devices are registered via `vfs_mkdev()`.
@@ -450,6 +460,11 @@ call: add a line there for each new one.  The `leak:` tests repeat an action and
 heap, kernel mappings, inode references and tasks, read with
 `sys_ginfo(SNFO_RESOURCES)`; nothing must remain.
 The driver `vga.ko` is on the ramdisk for the `screen:` tests.
+`ata.ko`, `ext2.ko` and `vfat.ko` are there too: the tests on files format `/sda`
+(ext2) and `/sdb` (FAT), two images that the script creates and checks at the end
+with `e2fsck` and `fsck.fat`.  The mode `files` of `tests/user/child.c` changes the
+same few files from several threads, run it after a change of `src/vfs/fnode.c`.
+The ramdisk can't be larger than 260 KB, the script checks it.
 Run it with `-c 1`, `-c 2` and `-c 4` after a change of the scheduler, the memory
 or a lock: it also checks that the tasks use all those processors.
 

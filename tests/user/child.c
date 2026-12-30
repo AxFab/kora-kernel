@@ -638,6 +638,137 @@ static int do_race(const char *mode, const char *program)
     return race_error;
 }
 
+/* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
+
+#define STRESS_DIR "/mnt/disk/stress"
+#define STRESS_THREADS 4
+
+static int stress_count;
+static volatile int stress_error;
+
+static int add_name(char *path, int len, const char *name)
+{
+    path[len++] = '/';
+    while (*name)
+        path[len++] = *name++;
+    path[len] = '\0';
+    return len;
+}
+
+/* There are few names, so that the threads often use the same ones */
+static void stress_path(char *path, unsigned *seed)
+{
+    char name[] = "a";
+    int len = add_name(path, 0, "mnt/disk/stress");
+    *seed = *seed * 1103515245 + 12345;
+    unsigned value = *seed >> 16;
+    for (int i = value % 3; i >= 0; --i) {
+        value /= 3;
+        name[0] = 'a' + value % 3;
+        len = add_name(path, len, name);
+    }
+}
+
+/* The tasks may remove what the others are using, but nothing else can fail */
+static void stress_thread(long id)
+{
+    char path[64], other[64];
+    struct filemeta meta;
+    unsigned seed = (getpid() * 100 + id) * 7919;
+    for (int i = 0; i < stress_count; ++i) {
+        stress_path(path, &seed);
+        stress_path(other, &seed);
+        seed = seed * 1103515245 + 12345;
+        long ret = 0;
+        switch ((seed >> 16) % 10) {
+        case 0:
+        case 1:
+            ret = mkdir(path, 0755);
+            break;
+        case 2:
+            ret = rmdir(path);
+            break;
+        case 3:
+            ret = unlink(path);
+            break;
+        case 4:
+        case 5:
+            ret = rename(path, other);
+            break;
+        case 6:
+            ret = link(path, other);
+            break;
+        case 7:
+            ret = symlink("../a/b", path);
+            break;
+        case 8:
+            ret = truncate(path, (seed >> 20) % 3000);
+            break;
+        case 9:
+            ret = create(path, O_RDWR, 0644);
+            if (ret >= 0) {
+                int fd = ret;
+                ret = write(fd, path, 64) == 64 ? fdstat(fd, &meta) : -1;
+                close(fd);
+            }
+            break;
+        }
+        /* This error might come from another thread, but none of them must have those */
+        int error = sys_errno;
+        if (ret == -1 && (error == EIO || error == EBADF || error == EFAULT || error == ENOSYS || error == EACCES))
+            stress_error = error + 1000;
+    }
+    exit(0);
+}
+
+/* Remove a directory and all of its content, returns the number of files or -1 */
+static int remove_all(char *path, int len)
+{
+    static struct dirent entries[8];
+    int total = 0;
+    for (;;) {
+        /* Always start again, as the names we have read are removed */
+        int fd = opendir(path);
+        long count = syscall(SYS_READDIR, fd, (long)entries, sizeof(entries), 0, 0);
+        close(fd);
+        const char *name = 0;
+        for (int i = 0; i < count && name == 0; ++i) {
+            if (!equals(entries[i].d_name, ".") && !equals(entries[i].d_name, ".."))
+                name = entries[i].d_name;
+        }
+        if (count < 0)
+            return -1;
+        if (name == 0)
+            return rmdir(path) == 0 ? total : -1;
+
+        struct filemeta meta;
+        int end = add_name(path, len, name);
+        if (lstat(path, &meta) != 0)
+            return -1;
+        int ret = meta.ftype == FL_DIR ? remove_all(path, end) : unlink(path);
+        if (ret < 0)
+            return -1;
+        total += 1 + ret;
+        path[len] = '\0';
+    }
+}
+
+static int do_files(int count)
+{
+    stress_count = count;
+    static char path[4096] = STRESS_DIR;
+    long pids[STRESS_THREADS];
+    if (mkdir(path, 0755) != 0)
+        return 1;
+    for (int i = 0; i < STRESS_THREADS; ++i)
+        pids[i] = thread(stress_thread, i + 1);
+    for (int i = 0; i < STRESS_THREADS; ++i)
+        wait(pids[i], 0, 0);
+    if (stress_error != 0)
+        return stress_error;
+    return remove_all(path, sizeof(STRESS_DIR) - 1) < 0 ? 2 : 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *mode = argc > 1 ? argv[1] : "";
@@ -679,6 +810,8 @@ int main(int argc, char **argv)
         return do_signal(argv[2], argv[0]);
     else if (equals(mode, "race"))
         return do_race(argv[2], argv[0]);
+    else if (equals(mode, "files"))
+        return do_files(number(argv[2]));
     else if (equals(mode, "full"))
         return do_full(argv[0]);
     else if (equals(mode, "futex"))
