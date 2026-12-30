@@ -172,9 +172,5 @@ void vbox_setup()
     }
 }
 
-void vbox_teardown()
-{
-}
-
-
-EXPORT_MODULE(vbox, vbox_setup, vbox_teardown);
+// The virtual machine keeps the addresses we gave to it
+EXPORT_MODULE(vbox, vbox_setup, NULL);

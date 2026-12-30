@@ -410,6 +410,8 @@ TS_RUNNING → TS_ABORTED`.
 
 ### `src/core` — Kernel glue
 
+- **`power.c`** — stops the computer (`power_start()`, `sys_power`)
+- **`driver.c`** — loads and removes the drivers (`sys_insmod`, `sys_rmmod`)
 - **`launch.c`** — `kstart()` / `kready()` entry points, `kloader()`
   kernel thread, `module_init()` (exports kernel symbols to dlib),
   `ksys()` / `kcpu()` accessors.
@@ -422,7 +424,9 @@ TS_RUNNING → TS_ABORTED`.
   `sys_*` handler.  A new system call needs an entry there, with the type of
   its arguments in the same order as the handler.
 - **`scall_fs.c`** — `sys_open`, `sys_close`, `sys_opendir`,
-  `sys_readdir`, `sys_pipe`, `sys_mount`, `sys_mkfs`, `sys_fstat`
+  `sys_readdir`, `sys_pipe`, `sys_mount`, `sys_mkfs`, `sys_fstat`, and the changes of
+  names and files. `struct filemeta` is shared with the libc: `mode` and `links` are
+  only written with `STAT_FULL`, a new field needs a new flag
 - **`scall_io.c`** — `sys_read`, `sys_write`, `sys_seek`
 - **`scall_mem.c`** — `sys_mmap`, `sys_munmap`, `sys_mprotect`
 - **`scall_sys.c`** — `sys_ginfo`, `sys_sinfo`, `sys_xtime`
@@ -464,7 +468,8 @@ The driver `vga.ko` is on the ramdisk for the `screen:` tests.
 (ext2) and `/sdb` (FAT), two images that the script creates and checks at the end
 with `e2fsck` and `fsck.fat`.  The mode `files` of `tests/user/child.c` changes the
 same few files from several threads, run it after a change of `src/vfs/fnode.c`.
-The ramdisk can't be larger than 260 KB, the script checks it.
+QEMU puts the ramdisk right after the kernel (`-initrd`): both together must stay
+under the video memory (0xA0000), so 255 KB for the ramdisk. Strip the drivers.
 Run it with `-c 1`, `-c 2` and `-c 4` after a change of the scheduler, the memory
 or a lock: it also checks that the tasks use all those processors.
 
@@ -486,6 +491,15 @@ Rules met while running them:
   must never sleep (no `mtx_lock`), another task of the process would spin
   forever.
 - The PIT is programmed at `HZ` by `pit_setup()`, `CLOCK_TICK` must follow it.
+
+### Stopping the computer (`src/core/power.c`, `arch/i386/power.c`)
+
+`sys_power()` or the power button (ACPI) start a kernel task: `SIGTERM` to every
+process, `SIGKILL` after a delay, then `vfs_shutdown()` writes and unmounts all the
+volumes, and `cpu_power()` turns off or restarts. No program can start meanwhile
+(`EAGAIN`). `test-user.sh` ends this way and checks that both volumes are clean.
+A new way to stop must use `power_start()`, never `cpu_power()` alone.
+Closing the window of QEMU still leaves the volumes "not clean".
 
 ### The seat (`src/core/seat.c`, `include/kernel/seat.h`)
 
@@ -663,6 +677,26 @@ The `.ksymbols` ELF section holds pointers to all `kapi_t` records;
 `module_init()` walks it at boot and registers them in the kernel's
 `dlib` symbol table.
 
+### Removing a driver (`src/core/driver.c`)
+
+`driver_unload()` gives `EBUSY` while something can still call the driver: another
+driver linked to its symbols, or an inode, a volume, an open file, a mapping, an
+interrupt handler or a task whose functions are in its memory. It compares
+addresses with the range of the driver, names aren't used. The reason is written in
+the log. `RMMOD_TEST` only checks. Rules for a driver:
+
+- `teardown` undoes everything `setup` did (`vfs_rmfs()`, `vfs_rmdev()`,
+  `irq_unregister()`, `pci_release()`, its tasks and its memory).
+- If it can't, `teardown` is `NULL` with a comment which says why, and the driver
+  stays (`ENOTSUP`): vga, vbox, ip4 and e1000 now.
+- A new kind of callback kept by the kernel (timer, socket...) must be added to the
+  checks of `driver_unload()`.
+
+`setup()` and `teardown()` run with `driver_lock` held: they can't load a driver.
+Without the debug (`NDEBUG`), a driver has a random address: each new area of 4 MB
+keeps its page table (1 MB at most for all of them), so the `leak:` tests on drivers
+report one page then.
+
 ---
 
 ## Memory layout (i386)
@@ -702,7 +736,9 @@ The `.ksymbols` ELF section holds pointers to all `kapi_t` records;
 - **Interrupt handlers**: They must write on a pipe with `IO_NOBLOCK`.  The
   message is lost if the interrupted task was using the same pipe.
 - **Multi-user / ACL**: `user_t` exists but is always `NULL` in practice;
-  no permission checks.
+  no permission checks. Any program can stop the computer or remove a driver.
+- **Power**: ACPI only (tested under QEMU). Without it, the kernel unmounts the
+  volumes, then waits.
 - **Swap**: Not implemented.
 - **VMA merging**: Adjacent VMAs are not merged after unmap/protect.
 - **`vmsp_clone()`**: Only works on the host tests, `mmu_set()` is a stub on

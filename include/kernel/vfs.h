@@ -140,6 +140,7 @@ struct device {
 
     atomic_int rcu;
     size_t block;
+    const ino_ops_t *ops; /* Of its first inode, they tell which driver it belongs to */
     inode_t *underlying;
     llnode_t node;
     mtx_t dual_lock;
@@ -280,6 +281,7 @@ int vfs_chdir(fs_anchor_t *fsanchor, const char *path, user_t *user, bool root);
 // VOLUME SYSCALLS
 int vfs_format(const char *name, inode_t *dev, const char *options);
 bool vfs_is_volume(inode_t *dev);
+int vfs_shutdown(void);
 int vfs_mount(fs_anchor_t *fsanchor, const char *dev, const char *fstype, const char *path, user_t *user, const char *options);
 int vfs_umount(fs_anchor_t *fsanchor, const char *path, user_t *user, int flags);
 
@@ -300,6 +302,7 @@ int vfs_mkdev(inode_t *ino, const char *name);
 void vfs_rmdev(const char *name);
 void vfs_addfs(const char *name, fsmount_t mount, fsformat_t format);
 void vfs_rmfs(const char *name);
+int vfs_code_users(size_t start, size_t length);
 char *vfs_inokey(inode_t *ino, char *buf);
 inode_t *vfs_inode(unsigned no, ftype_t type, device_t *dev, const ino_ops_t *ops);
 

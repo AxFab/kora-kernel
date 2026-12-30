@@ -27,6 +27,7 @@
 #include <kernel/signum.h>
 
 extern sys_info_t sysinfo;
+int irq_gsi(int isa_irq);
 
 void irq_zero()
 {
@@ -112,8 +113,7 @@ typedef struct irq_record irq_record_t;
 
 struct irq_vector {
     llhead_t list;
-    splock_t lock;
-    // TODO -- Lock !? what if it doesn't return !
+    splock_t lock; // Held while the handlers run, but not for the clock
 } irqv[IRQ_COUNT];
 
 struct irq_record {
@@ -137,6 +137,8 @@ void irq_register(int no, irq_handler_t func, void *data)
     splock_unlock(&irqv[no].lock);
 }
 
+/* Once this returns, the handler isn't running and will never be called again. It's
+ * not for the clock, whose handler can switch to another task. */
 void irq_unregister(int no, irq_handler_t func, void *data)
 {
     if (no < 0 || no >= IRQ_COUNT)
@@ -146,11 +148,26 @@ void irq_unregister(int no, irq_handler_t func, void *data)
     for ll_each(&irqv[no].list, record, irq_record_t, node) {
         if (record->func == func && record->data == data) {
             ll_remove(&irqv[no].list, &record->node);
-            kfree(record);
             break;
         }
     }
     splock_unlock(&irqv[no].lock);
+    if (record != NULL)
+        kfree(record);
+}
+
+/* Is there a handler between those addresses? */
+bool irq_code_used(size_t start, size_t length)
+{
+    bool found = false;
+    irq_record_t *record;
+    for (int no = 0; no < IRQ_COUNT; ++no) {
+        splock_lock(&irqv[no].lock);
+        for ll_each(&irqv[no].list, record, irq_record_t, node)
+            found = found || (size_t)record->func - start < length;
+        splock_unlock(&irqv[no].lock);
+    }
+    return found;
 }
 
 
@@ -170,8 +187,13 @@ void irq_enter(int no)
     // else if (no != 0)
     //     kprintf(KL_IRQ, "Received IRQ%d, on CPU%d: %d handler(s).\n", no, cpu_no(), irqv[no].list.count_);
 
+    bool is_clock = no == irq_gsi(0);
+    if (!is_clock)
+        splock_lock(&irqv[no].lock);
     for ll_each(&irqv[no].list, record, irq_record_t, node)
         record->func(record->data);
+    if (!is_clock)
+        splock_unlock(&irqv[no].lock);
 
     if (no != 0)
         clock_state(pstatus);

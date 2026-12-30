@@ -114,7 +114,8 @@ Syscall handlers live in:
 | File | Syscalls handled |
 |---|---|
 | `scall_io.c` | `read`, `write`, `seek` |
-| `scall_fs.c` | `open`, `close`, `opendir`, `readdir`, `pipe`, `mount`, `umount`, `mkfs`, `fstat`, `fdstat`, `mkdir`, `rmdir`, `unlink`, `rename`, `link`, `symlink`, `chmod`, `truncate` |
+| `scall_fs.c` | `open`, `close`, `opendir`, `readdir`, `pipe`, `mount`, `umount`, `mkfs`, `fstat`, `fdstat`, `mkdir`, `rmdir`, `unlink`, `rename`, `link`, `symlink`, `chmod`, `truncate`, `ftruncate`, `readlink`, `utimes` |
+| `power.c`, `driver.c` | `power`; `insmod`, `rmmod` |
 | `scall_mem.c` | `mmap`, `munmap`, `mprotect` |
 | `scall_sys.c` | `ginfo`, `sinfo`, `xtime` |
 | `scall_task.c` | `exit`, `spawn`, `thread`, `sleep`, `futex_wait/requeue/wake` |
@@ -139,6 +140,9 @@ EXPORT_MODULE(mydrv, my_setup, my_teardown);
 
 This creates a `kmodule_t kmodule_mydrv` symbol.  The loader scans for
 symbols whose names start with `kmodule_` and calls `setup()`.
+
+`teardown` is called to remove the driver, once nothing uses it anymore. Use `NULL`
+if the driver can't undo its setup: it's then never removed.
 
 ### Exporting kernel symbols to modules
 
@@ -171,6 +175,3 @@ cpu_info_t *kcpu();   // current CPU's info (mode, ticks, irq_semaphore)
   module panics it brings down the loader (TODO: isolate per-module).
 - Module dependency ordering (checking that required symbols are loaded
   before `setup()`) is not implemented.
-- `sys_opendir` is in the `SYS_*` enum and has a `sys_opendir()`
-  function in `scall_fs.c` but is missing from `__syscalls_info[]`.
-- `sys_mprotect` is listed in the enum but has no `__syscalls_info[]` entry.

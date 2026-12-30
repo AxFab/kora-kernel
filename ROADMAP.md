@@ -149,15 +149,6 @@ File: `drivers/fs/ext2/ext2.c`.
 
 ---
 
-### VFS-11 — The programs can't know everything about a file
-
-`struct filemeta` has neither the access rights nor the number of links, and there
-is no system call to read a symbolic link, or to truncate a file by descriptor.
-
-Files: `src/core/scall_fs.c`, `include/kernel/syscalls.h`.
-
----
-
 ### VFS-9 — Partition scheme integration is hard-coded
 
 From `docs/VirtualFileSystem.md`: *"MBR and GPT are supported but only

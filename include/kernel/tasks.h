@@ -119,6 +119,7 @@ struct task {
     bool waiting; /* Blocked by task_wait() */
     bool wakeup; /* Someone tried to wake up the task before it stops */
     size_t ustack; /* User stack */
+    size_t entry; /* Function of a task of the kernel, zero for a program */
 
     sigtable_t *signals; /* Shared with the threads, NULL for the kernel */
     uint32_t raised; /* Signals for this thread */
@@ -207,6 +208,7 @@ int fpu_pull(const void *ptr);
 task_t *task_search(size_t pid);
 task_t *task_next(size_t pid);
 size_t task_start(const char *name, void *func, void *arg);
+bool task_code_used(size_t start, size_t length);
 /* Signals: the scheduler must be locked for the first two */
 void task_raise(task_t *task, unsigned signum);
 void task_raise_thread(task_t *task, unsigned signum);
@@ -218,6 +220,7 @@ unsigned signal_next(sigact_t *action, uint32_t *mask);
 void signal_return(uint32_t mask);
 int signal_action(unsigned signum, const sigact_t *action, sigact_t *previous);
 size_t signal_group(task_t *task);
+int task_raise_all(unsigned signum);
 bool task_pause(bool intr);
 void task_stop(int code);
 /* Root and working directory of the current task */

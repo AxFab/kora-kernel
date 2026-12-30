@@ -341,9 +341,17 @@ struct PCI_device *pci_search(pci_matcher match, int *data)
     return NULL;
 }
 
+/* The driver doesn't use this device anymore, another one can find it */
+void pci_release(struct PCI_device *dev)
+{
+    splock_lock(&pci_lock);
+    dev->busy = 0;
+    splock_unlock(&pci_lock);
+}
 
 EXPORT_SYMBOL(pci_config_read8, 0);
 EXPORT_SYMBOL(pci_config_read16, 0);
 EXPORT_SYMBOL(pci_config_read32, 0);
 EXPORT_SYMBOL(pci_config_write32, 0);
 EXPORT_SYMBOL(pci_search, 0);
+EXPORT_SYMBOL(pci_release, 0);

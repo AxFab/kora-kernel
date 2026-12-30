@@ -105,7 +105,8 @@ static task_t *task_create(scheduler_t *sch, task_t *parent, const char *name, i
         task->vmsp = vmsp_create();
         task->net = NULL; // sch->net;
     } else {
-        task->fsa = flags & KEEP_FS ? vfs_open_vfs(parent->fsa) : vfs_clone_vfs(parent->fsa);
+        if (parent->fsa != NULL) // The first tasks of the kernel have none
+            task->fsa = flags & KEEP_FS ? vfs_open_vfs(parent->fsa) : vfs_clone_vfs(parent->fsa);
         task->fset = flags & KEEP_FSET ? stream_open_set(parent->fset) : stream_create_set();
         task->vmsp = flags & KEEP_VM ? vmsp_open(parent->vmsp) : vmsp_create();
         task->net = parent->net;
@@ -345,12 +346,25 @@ size_t task_start(const char *name, void *func, void *arg)
     scheduler_t *sch = &__scheduler;
     task_t *parent = __current;
     task_t *task = task_create(sch, parent, name, 0);
+    task->entry = (size_t)func;
 
     cpu_prepare(&task->jmpbuf, task->stack, func, arg);
     scheduler_add(sch, task);
     return task->pid;
 }
 EXPORT_SYMBOL(task_start, 0);
+
+/* Is there a task of the kernel whose function is between those addresses? */
+bool task_code_used(size_t start, size_t length)
+{
+    scheduler_t *sch = &__scheduler;
+    splock_lock(&sch->lock);
+    task_t *task = bbtree_first(&sch->task_tree, task_t, node);
+    while (task != NULL && (task->ended || task->entry - start >= length))
+        task = bbtree_next(&task->node, task_t, node);
+    splock_unlock(&sch->lock);
+    return task != NULL;
+}
 
 /* End the current task. It releases its own resources, then remains as a zombie
  * until someone calls task_wait(). */

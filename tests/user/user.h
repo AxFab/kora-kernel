@@ -65,6 +65,12 @@ enum {
     SYS_TRUNCATE = 40,
     SYS_UMOUNT = 41,
     SYS_FDSTAT = 42,
+    SYS_READLINK = 43,
+    SYS_FTRUNCATE = 44,
+    SYS_UTIMES = 45,
+    SYS_POWER = 46,
+    SYS_INSMOD = 47,
+    SYS_RMMOD = 48,
 };
 
 typedef long long xtime_t;
@@ -102,6 +108,8 @@ struct filemeta {
     unsigned long long mtime;
     unsigned long long atime;
     unsigned long long btime;
+    int mode; /* Only with STAT_FULL */
+    int links;
 };
 
 struct dirent {
@@ -113,13 +121,21 @@ struct dirent {
 };
 
 #define STAT_FOLLOW 1
+#define STAT_FULL 2
+
+#define RMMOD_TEST 1
+#define SPW_SHUTDOWN 0xcafe
+#define SPW_REBOOT 0xbeca
 
 /* Same as on include/kernel/vfs.h */
 #define FL_REG 1
+#define FL_BLK 2
 #define FL_PIPE 3
 #define FL_CHR 4
 #define FL_LNK 7
 #define FL_DIR 9
+#define FT_MODIFIED 2
+#define FT_ACCESSED 4
 
 #define WAIT_NOHANG 1
 
@@ -203,6 +219,7 @@ struct sigact {
 #define ELOOP 40
 #define ENOTSUP 95
 #define ETIMEDOUT 110
+#define EALREADY 114
 
 /* Same as on include/kernel/mman.h */
 #define PROT_NONE 0
@@ -433,17 +450,17 @@ static inline long chdir(const char *path)
 
 static inline long stat(const char *path, struct filemeta *meta)
 {
-    return syscall(SYS_FSTAT, (long)path, (long)meta, STAT_FOLLOW, 0, 0);
+    return syscall(SYS_FSTAT, (long)path, (long)meta, STAT_FOLLOW | STAT_FULL, 0, 0);
 }
 
 static inline long lstat(const char *path, struct filemeta *meta)
 {
-    return syscall(SYS_FSTAT, (long)path, (long)meta, 0, 0, 0);
+    return syscall(SYS_FSTAT, (long)path, (long)meta, STAT_FULL, 0, 0);
 }
 
 static inline long fdstat(int fd, struct filemeta *meta)
 {
-    return syscall(SYS_FDSTAT, fd, (long)meta, 0, 0, 0);
+    return syscall(SYS_FDSTAT, fd, (long)meta, STAT_FULL, 0, 0);
 }
 
 static inline long mkdir(const char *path, int mode)
@@ -484,6 +501,37 @@ static inline long chmod(const char *path, int mode)
 static inline long truncate(const char *path, long long length)
 {
     return syscall(SYS_TRUNCATE, (long)path, (long)&length, 0, 0, 0);
+}
+
+static inline long ftruncate(int fd, long long length)
+{
+    return syscall(SYS_FTRUNCATE, fd, (long)&length, 0, 0, 0);
+}
+
+static inline long readlink(const char *path, char *buf, long len)
+{
+    return syscall(SYS_READLINK, (long)path, (long)buf, len, 0, 0);
+}
+
+static inline long utimes(const char *path, const xtime_t *time, int flags)
+{
+    return syscall(SYS_UTIMES, (long)path, (long)time, flags, 0, 0);
+}
+
+/* The programs have `delay` milliseconds to end by themselves */
+static inline long power(int type, long delay)
+{
+    return syscall(SYS_POWER, type, delay, 0, 0, 0);
+}
+
+static inline long insmod(const char *path)
+{
+    return syscall(SYS_INSMOD, (long)path, 0, 0, 0, 0);
+}
+
+static inline long rmmod(const char *name, int flags)
+{
+    return syscall(SYS_RMMOD, (long)name, flags, 0, 0, 0);
 }
 
 static inline long mkfs(const char *device, const char *fstype)

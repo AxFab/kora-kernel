@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 # scripts/test-libc.sh
 #
-# Run spec/signal.c of kora-libc on the kernel, under QEMU: the behaviour of the
-# functions of C89 which need the signals and the processes.
+# Run two programs of kora-libc on the kernel, under QEMU:
+#   spec/signal.c   functions of C89 which need the signals and the processes
+#   spec/files.c    changes on files, on a disk (a file of build/libc/)
 #
-# The kernel, kora-libc, kora-krish (for system()) and the program are built
+# The kernel, kora-libc, kora-krish (for system()) and the programs are built
 # inside the axfab/kora-gcc Docker image, from the repositories next to this one.
-# Everything is on a CD-ROM, where the kernel starts '/terminal': the name given
-# to the program.
+# Each program is on its own CD-ROM, where the kernel starts '/terminal': the name
+# given to the program.
 #
 # Usage:
 #   scripts/test-libc.sh [-s] [-v] [-t SECONDS]
@@ -15,9 +16,9 @@
 # Options:
 #   -s          Skip the build of the kernel
 #   -v          Show all the log of the kernel
-#   -t SECONDS  Stop QEMU after this delay (default: 60)
+#   -t SECONDS  Stop QEMU after this delay (default: 60 for each program)
 #
-# The result is 0 when all the tests succeed. The log is on build/libc/serial.log
+# The result is 0 when all the tests succeed. The logs are on build/libc/*.log
 # ------------------------------------------------------------------------------
 set -euo pipefail
 
@@ -56,7 +57,7 @@ done
 
 cd "$REPO_ROOT"
 rm -rf "$OUT"
-mkdir -p "$OUT"/{libc,krish,sys/lib,cd}
+mkdir -p "$OUT"/{libc,krish,sys/lib,signal,files}
 
 # -- Build ---------------------------------------------------------------------
 echo "==> Build"
@@ -74,7 +75,11 @@ BUILD="$BUILD
     CC='${CROSS}gcc -B/src/$OUT/sys/lib'
     cd /src/$OUT/krish
     make -j4 -f /kora-krish/Makefile \$ARGS CC=\"\$CC\" sysdir=\$SYS krish
-    \$CC -std=c89 -Wall -fno-builtin -isystem \$SYS/include -L\$SYS/lib -o ../cd/terminal /kora-libc/spec/signal.c"
+    \$CC -std=c89 -Wall -fno-builtin -isystem \$SYS/include -L\$SYS/lib -o ../signal/terminal /kora-libc/spec/signal.c
+    \$CC -std=c99 -Wall -fno-builtin -isystem \$SYS/include -L\$SYS/lib -o ../files/terminal /kora-libc/spec/files.c
+    for mod in ata isofs vga ext2; do
+        ${CROSS}strip -g -o ../\$mod.ko /src/lib/\$mod.ko
+    done"
 if ! docker run --rm -v "$REPO_ROOT:/src" -v "$SOURCES/kora-libc:/kora-libc:ro" \
         -v "$SOURCES/kora-krish:/kora-krish:ro" -w /src "$DOCKER_IMAGE" \
         bash -c "$BUILD" >"$OUT/build.log" 2>&1; then
@@ -85,41 +90,70 @@ fi
 # -- Images --------------------------------------------------------------------
 # COPYFILE_DISABLE avoids the "._name" entries added by macOS
 export COPYFILE_DISABLE=1
-tar cf "$OUT/drivers.tar" -C lib ata.ko isofs.ko vga.ko
-cp "$OUT/krish/bin/krish" "$OUT/sys/lib/libc.so" "$OUT/cd/"
-$MKISO -quiet -R -o "$OUT/libc.iso" "$OUT/cd" >"$OUT/iso.log" 2>&1 || { cat "$OUT/iso.log" >&2; exit 1; }
+tar --format=ustar -cf "$OUT/drivers.tar" -C "$OUT" ata.ko isofs.ko vga.ko ext2.ko
+for name in signal files; do
+    cp "$OUT/krish/bin/krish" "$OUT/sys/lib/libc.so" "$OUT/$name/"
+    $MKISO -quiet -R -o "$OUT/$name.iso" "$OUT/$name" >"$OUT/iso.log" 2>&1 || { cat "$OUT/iso.log" >&2; exit 1; }
+done
+dd if=/dev/zero of="$OUT/disk.img" bs=1048576 count=0 seek=32 2>/dev/null
 
 # -- Run -----------------------------------------------------------------------
-echo "==> Run"
-LOG="$OUT/serial.log"
-: >"$LOG"
-qemu-system-i386 -kernel bin/kora-i386.krn -initrd "$OUT/drivers.tar" \
-    -cdrom "$OUT/libc.iso" -serial "file:$LOG" -display none -vga std \
-    -no-reboot -net none -smp 2 -m 64 >"$OUT/qemu.log" 2>&1 &
-QEMU=$!
-trap 'kill $QEMU 2>/dev/null || true' EXIT
+QEMU=
+trap 'if [ -n "$QEMU" ]; then kill $QEMU 2>/dev/null || true; fi' EXIT
 
-END=$((SECONDS + DELAY))
-while [ $SECONDS -lt $END ] && kill -0 $QEMU 2>/dev/null; do
-    grep -aq '\[DONE\]\|Assertion failed' "$LOG" && break
+# Wait until QEMU has ended, or for a text on the log
+wait_qemu() {
+    local end=$((SECONDS + $1))
+    while [ $SECONDS -lt $end ] && kill -0 $QEMU 2>/dev/null; do
+        [ -n "$2" ] && grep -aq "$2" "$LOG" && break
+        sleep 0.5
+    done
+}
+
+FAILED=false
+for name in signal files; do
+    echo "==> Run $name"
+    LOG="$OUT/$name.log"
+    : >"$LOG"
+    qemu-system-i386 -kernel bin/kora-i386.krn -initrd "$OUT/drivers.tar" \
+        -cdrom "$OUT/$name.iso" -drive "file=$OUT/disk.img,format=raw,if=ide,index=0" \
+        -serial "file:$LOG" -display none -vga std \
+        -no-reboot -net none -smp 2 -m 64 >"$OUT/qemu.log" 2>&1 &
+    QEMU=$!
+    wait_qemu "$DELAY" '\[DONE\]\|Assertion failed'
+    # This one turns off the computer
+    [ $name = files ] && wait_qemu 15 ''
+    STOPPED=true
+    kill -0 $QEMU 2>/dev/null && STOPPED=false
     sleep 0.5
+    kill $QEMU 2>/dev/null || true
+    wait $QEMU 2>/dev/null || true
+    QEMU=
+
+    if $VERBOSE; then
+        cat "$LOG"
+    fi
+    grep -a -o '\[ OK \] libc.*\|\[FAIL\] libc.*\|Assertion failed.*' "$LOG" || true
+    if ! grep -aq '\[DONE\]' "$LOG"; then
+        echo "==> The kernel didn't finish the tests, last lines of $LOG:" >&2
+        tail -n 15 "$LOG" >&2
+        cat "$OUT/qemu.log" >&2
+        FAILED=true
+    elif ! grep -aq '\[DONE\] success' "$LOG"; then
+        echo "==> Some tests failed, see $LOG" >&2
+        FAILED=true
+    elif [ $name = files ]; then
+        # The state of the volume, 1 when it's clean
+        STATE="$(od -An -tu1 -j1082 -N1 "$OUT/disk.img" | tr -d ' ')"
+        if ! $STOPPED || [ "$STATE" != 1 ]; then
+            echo "[FAIL] The computer isn't off, or its volume isn't clean ($STATE)" >&2
+            FAILED=true
+        elif command -v e2fsck >/dev/null && ! e2fsck -fn "$OUT/disk.img" >"$OUT/e2fsck.log" 2>&1; then
+            echo "[FAIL] e2fsck found errors on the volume, see $OUT/e2fsck.log" >&2
+            FAILED=true
+        fi
+    fi
 done
-sleep 0.5
 
-# -- Results -------------------------------------------------------------------
-if $VERBOSE; then
-    cat "$LOG"
-fi
-grep -a -o '\[ OK \] libc.*\|\[FAIL\] libc.*\|Assertion failed.*' "$LOG" || true
-
-if grep -aq '\[DONE\] success' "$LOG"; then
-    echo "==> Success"
-    exit 0
-elif grep -aq '\[DONE\]' "$LOG"; then
-    echo "==> Some tests failed, see $LOG" >&2
-else
-    echo "==> The kernel didn't finish the tests, last lines of $LOG:" >&2
-    tail -n 15 "$LOG" >&2
-    cat "$OUT/qemu.log" >&2
-fi
-exit 1
+$FAILED && exit 1
+echo "==> Success"

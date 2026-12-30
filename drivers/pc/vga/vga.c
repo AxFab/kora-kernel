@@ -83,10 +83,5 @@ void vga_setup()
     }
 }
 
-void vga_teardown()
-{
-
-}
-
-
-EXPORT_MODULE(vga, vga_setup, vga_teardown);
+// The screen is always used by the seat
+EXPORT_MODULE(vga, vga_setup, NULL);

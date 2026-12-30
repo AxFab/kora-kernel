@@ -42,6 +42,8 @@ struct kapi {
     int flags;
 };
 
+/* The teardown releases what the setup has registered: devices, file systems and
+ * interruptions. With NULL, the driver can't be removed. See driver_unload(). */
 #define EXPORT_MODULE(n,s,t) \
     kmodule_t kmodule_##n = { \
         .name = #n, \
@@ -69,6 +71,10 @@ struct kapi {
 #define kernel_export_symbol(x) module_symbol(#x,(void*)(x));
 
 void module_symbol(const char *name, void *ptr);
+
+struct inode;
+int driver_load(const char *name, struct inode *ino);
+int driver_unload(const char *name, bool test);
 
 
 #endif /* _KERNEL_MODS_H */

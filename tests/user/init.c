@@ -1364,6 +1364,110 @@ static void test_files_fat()
     report("fat: umount", success && umount("/mnt/fat") == 0);
 }
 
+/* What the C library needs too */
+static void test_files_more()
+{
+    char buf[16];
+    struct filemeta meta;
+    int success = symlink("Kah/file", DISK "way") == 0 && readlink(DISK "way", buf, 16) == 8;
+    success = success && buf[0] == 'K' && buf[7] == 'e' && readlink(DISK "way", buf, 3) == 3;
+    report("readlink", success && lstat(DISK "way", &meta) == 0 && meta.ftype == FL_LNK);
+    success = failed(readlink(DISK "Kah", buf, 16), EINVAL) && failed(readlink(DISK "none", buf, 16), ENOENT);
+    success = success && failed(readlink(DISK "way", (char *)8, 16), EFAULT);
+    success = success && failed(readlink(DISK "way", buf, 0), EINVAL);
+    report("readlink: errors", success && unlink(DISK "way") == 0);
+
+    int fd = create(DISK "cut", O_RDWR, 0644);
+    success = write(fd, "0123456789", 10) == 10 && ftruncate(fd, 4) == 0 && file_is(DISK "cut", "0123");
+    success = success && ftruncate(fd, 6) == 0 && fdstat(fd, &meta) == 0 && meta.size == 6;
+    success = success && failed(ftruncate(fd, -1), EINVAL);
+    /* The rights were checked by open() */
+    success = success && chmod(DISK "cut", 0444) == 0 && ftruncate(fd, 2) == 0 && file_is(DISK "cut", "01");
+    close(fd);
+    report("ftruncate", success);
+    fd = open(DISK "cut", O_RDONLY);
+    success = fd >= 0 && failed(ftruncate(fd, 0), EINVAL) && close(fd) == 0;
+    report("ftruncate: errors", success && failed(ftruncate(fd, 0), EBADF) && failed(ftruncate(1, 0), EINVAL));
+
+    success = stat(DISK "cut", &meta) == 0 && meta.mode == 0444 && meta.links == 1;
+    success = success && link(DISK "cut", DISK "cut2") == 0 && stat(DISK "cut", &meta) == 0 && meta.links == 2;
+    /* The first programs don't have those two fields */
+    meta.mode = meta.links = -7;
+    success = success && syscall(SYS_FSTAT, (long)DISK "cut", (long)&meta, STAT_FOLLOW, 0, 0) == 0;
+    success = success && meta.mode == -7 && meta.links == -7 && meta.size == 2;
+    report("stat: rights and links", success && unlink(DISK "cut2") == 0);
+
+    xtime_t time = 1000000000ll * 1000000;
+    success = failed(utimes(DISK "cut", &time, FT_MODIFIED), EACCES) == 0;
+    success = success && stat(DISK "cut", &meta) == 0 && meta.mtime == (unsigned long long)time;
+    success = success && meta.atime != meta.mtime && utimes(DISK "cut", &time, FT_ACCESSED) == 0;
+    success = success && stat(DISK "cut", &meta) == 0 && meta.atime == (unsigned long long)time;
+    success = success && utimes(DISK "cut", 0, FT_MODIFIED) == 0 && stat(DISK "cut", &meta) == 0;
+    success = success && meta.mtime > (unsigned long long)time;
+    report("utimes", success);
+    success = failed(utimes(DISK "cut", &time, 0), EINVAL) && failed(utimes(DISK "cut", &time, 1), EINVAL);
+    success = success && failed(utimes(DISK "none", &time, FT_MODIFIED), ENOENT);
+    success = success && failed(utimes(DISK "cut", (void *)8, FT_MODIFIED), EFAULT);
+    report("utimes: errors", success && unlink(DISK "cut") == 0);
+}
+
+/* Remove some drivers and load them again. /sda is a volume, nothing is mounted. */
+static char driver_path[64];
+
+static const char *driver(const char *name)
+{
+    int len = 0, slash = 0, slashes = 0;
+    for (; child_path[len] && len < 48; ++len) { /* `bin/child` is on the ramdisk */
+        driver_path[len] = child_path[len];
+        if (child_path[len] == '/')
+            slashes = slash, slash = len + 1;
+    }
+    len = slashes;
+    while (*name)
+        driver_path[len++] = *name++;
+    driver_path[len] = '\0';
+    return driver_path;
+}
+
+static void test_drivers()
+{
+    struct filemeta meta;
+    int success = failed(rmmod("none", 0), ENOENT) && failed(rmmod("ext2", 8), EINVAL);
+    success = success && failed(rmmod((char *)8, 0), EFAULT) && failed(insmod(driver("none.ko")), ENOENT);
+    success = success && failed(insmod(child_path), ENOEXEC) && failed(insmod(invalid_path), ENOEXEC);
+    report("driver: errors", success && failed(insmod(driver("ext2.ko")), EEXIST));
+    success = failed(rmmod("vga", RMMOD_TEST), ENOTSUP) && failed(rmmod("vga.ko", 0), ENOTSUP);
+    report("driver: this one can't be removed", success);
+
+    success = mount("/sda", "/mnt/disk", "ext2") == 0 && failed(rmmod("ext2", 0), EBUSY);
+    success = success && failed(rmmod("ext2", RMMOD_TEST), EBUSY) && failed(rmmod("ata.ko", 0), EBUSY);
+    int fd = open(DISK "Kah/file", O_RDONLY);
+    char *map = mmap_at(0, 4096, MAP_PRIVATE | PROT_READ, fd, 0);
+    success = success && fd >= 0 && umount("/mnt/disk") == 0 && failed(rmmod("ext2.ko", 0), EBUSY);
+    success = success && close(fd) == 0 && failed(rmmod("ext2.ko", 0), EBUSY) && map[0] == 't';
+    munmap(map, 4096);
+    report("driver: used by a volume, a file, a mapping", success);
+
+    success = rmmod("ext2.ko", RMMOD_TEST) == 0 && rmmod("ext2", RMMOD_TEST) == 0 && rmmod("ext2", 0) == 0;
+    success = success && failed(rmmod("ext2", 0), ENOENT) && failed(mount("/sda", "/mnt/disk", "ext2"), ENOSYS);
+    success = success && failed(mkfs("/sda", "ext2"), ENOSYS);
+    report("driver: remove a file system", success);
+    success = insmod(driver("ext2.ko")) == 0 && mount("/sda", "/mnt/disk", "ext2") == 0;
+    success = success && file_is(DISK "Kah/file", "text") && umount("/mnt/disk") == 0;
+    report("driver: load it again", success);
+
+    /* The disks are on the root, someone could have opened them */
+    fd = open("/sda", O_RDONLY);
+    success = (fd < 0 || failed(rmmod("ata", 0), EBUSY) || failed(rmmod("ide_ata", 0), EBUSY));
+    if (fd >= 0)
+        close(fd);
+    success = success && rmmod("ide_ata", 0) == 0 && missing("/sda") && missing("/sdb");
+    report("driver: remove the disks", success);
+    success = insmod(driver("ata.ko")) == 0 && lstat("/sda", &meta) == 0 && meta.ftype == FL_BLK;
+    success = success && mount("/sda", "/mnt/disk", "ext2") == 0 && file_is(DISK "Kah/file", "text");
+    report("driver: find the disks again", success && umount("/mnt/disk") == 0);
+}
+
 /* The files of the kernel, and those which can only be read */
 static void test_files_fixed()
 {
@@ -1405,10 +1509,12 @@ static void test_files()
     test_files_chmod();
     test_files_truncate();
     test_files_stat();
+    test_files_more();
     test_files_umount();
     test_files_fat();
     /* It keeps `Kah/file`, for the tests below */
     report("files: umount", umount("/mnt/disk") == 0);
+    test_drivers();
 }
 
 /* All the ways to give a wrong pointer to the kernel */
@@ -2488,6 +2594,18 @@ static int leak_files_threads()
     return umount("/mnt/disk") == 0 && success ? 0 : -1;
 }
 
+static int leak_driver()
+{
+    int success = rmmod("vfat", 0) == 0 && insmod(driver("vfat.ko")) == 0 && failed(insmod(driver("vfat.ko")), EEXIST);
+    success = success && failed(rmmod("vga", 0), ENOTSUP) && failed(insmod(invalid_path), ENOEXEC);
+    return success && failed(insmod(child_path), ENOEXEC) ? 0 : -1;
+}
+
+static int leak_driver_disks()
+{
+    return rmmod("ata.ko", 0) == 0 && insmod(driver("ata.ko")) == 0 ? 0 : -1;
+}
+
 static int leak_mount()
 {
     int success = mount("/sda", "/mnt/disk", "ext2") == 0;
@@ -2684,6 +2802,8 @@ static void test_leaks()
         report("files: several threads change the same ones", run_child("files", "150") == 0);
         report("umount: after all of them", umount("/mnt/disk") == 0);
         test_leak("mount and umount", leak_mount);
+        test_leak("remove and load a driver", leak_driver);
+        test_leak("remove and load the disks", leak_driver_disks);
         loops = 4;
         test_leak("several threads change the same files", leak_files_threads);
         loops = 20;
@@ -2822,6 +2942,26 @@ static void test_processors()
     report("cpu: all of them see a new mapping", success);
 }
 
+/* Stop the computer while programs use both volumes. The script looks if it's really
+ * off and at what remains on the disks. */
+static void test_shutdown()
+{
+    struct filemeta meta;
+    int success = mkfs("/sdb", "vfat") == 0 && mount("/sdb", "/mnt/fat", "vfat") == 0;
+    success = success && mount("/sda", "/mnt/disk", "ext2") == 0 && mkdir(DISK "stop", 0755) == 0;
+    success = success && start_quiet("stop", "polite") > 0 && start_quiet("stop", "stubborn") > 0;
+    xtime_t limit = now() + 3000 * MSEC;
+    while (success && (stat(DISK "stop/ready1", &meta) != 0 || stat(DISK "stop/ready2", &meta) != 0) && now() < limit)
+        sleep_us(10 * MSEC);
+    success = success && now() < limit && chdir(FAT) == 0;
+    success = success && failed(power(1, 0), EINVAL) && failed(power(SPW_SHUTDOWN, -1), EINVAL);
+    signal(SIGTERM, SIG_IGN, 0, 0);
+    success = success && power(SPW_SHUTDOWN, 1500) == 0 && failed(power(SPW_REBOOT, 0), EALREADY);
+    const char *args[] = { "exit", "0", 0 };
+    int streams[] = { 0, 1, 1 };
+    report("shutdown: starts, and no process can start", success && failed(spawn(child_path, args, streams), EAGAIN));
+}
+
 int main(int argc, char **argv)
 {
     /* The other programs are in the same directory */
@@ -2890,6 +3030,9 @@ int main(int argc, char **argv)
     test_leaks();
     test_unmapped();
 
+    test_shutdown();
+
     print(failures == 0 ? "[DONE] success" : "[DONE] failure");
-    return failures;
+    for (;;)
+        sleep_us(1000 * MSEC); /* Until the end of the computer */
 }

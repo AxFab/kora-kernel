@@ -769,6 +769,34 @@ static int do_files(int count)
     return remove_all(path, sizeof(STRESS_DIR) - 1) < 0 ? 2 : 0;
 }
 
+/* For the shutdown: a program which ends by itself, and another one which doesn't
+ * want to. Both use the volume. */
+static void stop_handler(int signum)
+{
+    (void)signum;
+    int fd = create("/mnt/disk/stop/ended", O_WRONLY, 0644);
+    exit(write(fd, "ended", 5) == 5 ? 0 : 1);
+}
+
+static void do_stop(int polite)
+{
+    if (polite)
+        signal(SIGTERM, stop_handler, 0, 0);
+    else
+        signal(SIGTERM, SIG_IGN, 0, 0);
+    chdir("/mnt/disk/stop");
+    int fd = create(polite ? "polite" : "stubborn", O_RDWR, 0644);
+    write(fd, "0123456789", 10);
+    char *map = mmap_at(0, 4096, MAP_SHARED | PROT_READ | PROT_WRITE, fd, 0);
+    map[0] = 'X';
+    int fat = create("/mnt/fat/open.txt", O_RDWR, 0644);
+    write(fat, "text", 4);
+    write(1, "[STOP] ready", 12);
+    close(create(polite ? "ready1" : "ready2", O_RDWR, 0644));
+    for (;;)
+        sleep_us(1000 * MSEC);
+}
+
 int main(int argc, char **argv)
 {
     const char *mode = argc > 1 ? argv[1] : "";
@@ -810,6 +838,8 @@ int main(int argc, char **argv)
         return do_signal(argv[2], argv[0]);
     else if (equals(mode, "race"))
         return do_race(argv[2], argv[0]);
+    else if (equals(mode, "stop"))
+        do_stop(argv[2][0] == 'p');
     else if (equals(mode, "files"))
         return do_files(number(argv[2]));
     else if (equals(mode, "full"))

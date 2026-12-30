@@ -19,6 +19,7 @@
  */
 #include <kernel/core.h>
 #include <kernel/memory.h>
+#include "power.h"
 
 #define APIC_ID  (0x20 / 4) // Local APIC ID
 #define APIC_VERS  (0x30 / 4) // Local APIC Version
@@ -366,9 +367,62 @@ static int acpi_checksum(acpi_head_t *header)
     return sum;
 }
 
+/* The tables can be anywhere, their length is on their header */
+static acpi_head_t *acpi_map(size_t phys)
+{
+    size_t offset = phys % PAGE_SIZE;
+    if (phys < PAGE_SIZE)
+        return NULL;
+    size_t length = sizeof(acpi_head_t);
+    for (;;) {
+        size_t size = ALIGN_UP(offset + length, PAGE_SIZE);
+        char *map = kmap(size, NULL, phys - offset, VM_RD | VMA_PHYS | VM_UNCACHABLE);
+        acpi_head_t *head = (acpi_head_t *)(map + offset);
+        if (length == head->length && acpi_checksum(head) == 0)
+            return head;
+        bool retry = length == sizeof(acpi_head_t) && head->length > length && head->length < _Mib_;
+        length = head->length;
+        kunmap(map, size);
+        if (!retry)
+            break;
+    }
+    kprintf(-1, "Invalid ACPI table at %p.\n", phys);
+    return NULL;
+}
+
 static void acpi_fadt_setup(sys_info_t *sysinfo, acpi_fadt_t *fadt)
 {
     kprintf(-1, "FADT Table at %p\n", fadt);
+    if (fadt->header.length < offsetof(acpi_fadt_t, flags) + sizeof(uint32_t))
+        return;
+
+    power_info_t info;
+    memset(&info, 0, sizeof(info));
+    info.event[0] = fadt->pm1a_event_block;
+    info.event[1] = fadt->pm1b_event_block;
+    info.event_length = fadt->pm1_event_length;
+    info.control[0] = fadt->pm1a_ctrl_block;
+    info.control[1] = fadt->pm1b_ctrl_block;
+    info.gpe[0] = fadt->gpe0_block;
+    info.gpe[1] = fadt->gpe1_block;
+    info.gpe_length[0] = fadt->gpe0_length;
+    info.gpe_length[1] = fadt->gpe1_length;
+    info.irq = fadt->sci_irq;
+    info.smi_command = fadt->smi_command_port;
+    info.acpi_enable = fadt->acpi_enable;
+    // The first versions of the ACPI don't have this register
+    if (fadt->header.length > offsetof(acpi_fadt_t, reset_command) && fadt->flags & (1 << 10)
+        && fadt->reset_register.address_space == 1) {
+        info.reset_port = fadt->reset_register.base;
+        info.reset_value = fadt->reset_command;
+    }
+
+    acpi_head_t *dsdt = acpi_map(fadt->dsdt);
+    power_setup(&info, dsdt, dsdt != NULL ? dsdt->length : 0);
+    if (dsdt != NULL) {
+        size_t offset = (size_t)dsdt % PAGE_SIZE;
+        kunmap((char *)dsdt - offset, ALIGN_UP(offset + dsdt->length, PAGE_SIZE));
+    }
 }
 
 
@@ -430,29 +484,6 @@ static acpi_rsdp_t *acpi_search(size_t start, size_t end)
         if (sum == 0)
             return (acpi_rsdp_t *)ptr;
     }
-    return NULL;
-}
-
-/* The tables can be anywhere, their length is on their header */
-static acpi_head_t *acpi_map(size_t phys)
-{
-    size_t offset = phys % PAGE_SIZE;
-    if (phys < PAGE_SIZE)
-        return NULL;
-    size_t length = sizeof(acpi_head_t);
-    for (;;) {
-        size_t size = ALIGN_UP(offset + length, PAGE_SIZE);
-        char *map = kmap(size, NULL, phys - offset, VM_RD | VMA_PHYS | VM_UNCACHABLE);
-        acpi_head_t *head = (acpi_head_t *)(map + offset);
-        if (length == head->length && acpi_checksum(head) == 0)
-            return head;
-        bool retry = length == sizeof(acpi_head_t) && head->length > length && head->length < _Mib_;
-        length = head->length;
-        kunmap(map, size);
-        if (!retry)
-            break;
-    }
-    kprintf(-1, "Invalid ACPI table at %p.\n", phys);
     return NULL;
 }
 

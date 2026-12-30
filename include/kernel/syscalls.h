@@ -44,10 +44,15 @@ struct filemeta {
     uint64_t mtime;
     uint64_t atime;
     uint64_t btime;
+
+    // Only given with STAT_FULL, the first programs have a smaller structure
+    int mode;  // Rights
+    int links; // Number of names
 };
 
-/* Option of sys_fstat(), without it a symbolic link is not followed */
-#define STAT_FOLLOW 1
+/* Options of sys_fstat() and sys_fdstat() */
+#define STAT_FOLLOW 1 // Without it a symbolic link is not followed
+#define STAT_FULL 2   // The structure of the application has all the fields
 
 /* What the kernel is using, to look for leaks */
 struct resources {
@@ -160,13 +165,24 @@ enum syscall_no {
     SYS_TRUNCATE, // 40
     SYS_UMOUNT,
     SYS_FDSTAT, // 42
+    SYS_READLINK,
+    SYS_FTRUNCATE,
+    SYS_UTIMES, // 45
+
+    SYS_POWER,
+    SYS_INSMOD,
+    SYS_RMMOD, // 48
 };
 
-// #define SPW_SHUTDOWN 0xcafe
-// #define SPW_REBOOT 0xbeca
+/* What to do with sys_power() */
+#define SPW_SHUTDOWN 0xcafe
+#define SPW_REBOOT 0xbeca
 // #define SPW_SLEEP 0xbabe
 // #define SPW_HIBERNATE 0xbeaf
 // #define SPW_SESSION 0xdead
+
+/* Option of sys_rmmod(), only tell if the driver could be removed now */
+#define RMMOD_TEST 1
 
 
 /* The longest path or name an application can give, with its last zero */
@@ -211,7 +227,7 @@ long sys_access(const char *path, int flags);
 // long sys_fcntl(int fd, int cmd, void **args);
 long sys_ioctl(int fd, int cmd, void **args);
 long sys_fstat(const char *path, struct filemeta *meta, int flags);
-long sys_fdstat(int fd, struct filemeta *meta);
+long sys_fdstat(int fd, struct filemeta *meta, int flags);
 long sys_mkdir(const char *path, int mode);
 long sys_rmdir(const char *path);
 long sys_unlink(const char *path);
@@ -220,6 +236,9 @@ long sys_link(const char *path, const char *name);
 long sys_symlink(const char *target, const char *name);
 long sys_chmod(const char *path, int mode);
 long sys_truncate(const char *path, const xoff_t *plength);
+long sys_ftruncate(int fd, const xoff_t *plength);
+long sys_readlink(const char *path, char *buf, size_t len);
+long sys_utimes(const char *path, const xtime_t *ptime, int flags);
 
 // #define SYS_WINDOW  18
 // #define SYS_PIPE  19
@@ -231,6 +250,12 @@ int sys_xtime(int name, xtime_t *ptime);
 int sys_mount(const char *device, const char *dir, const char *fstype, const char *options, int flags);
 long sys_umount(const char *path, int flags);
 int sys_mkfs(const char *device, const char *fstype, const char *options, int flags);
+
+/* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
+// Computer
+long sys_power(unsigned type, long delay);
+long sys_insmod(const char *path);
+long sys_rmmod(const char *name, int flags);
 
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */

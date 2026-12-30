@@ -72,7 +72,7 @@ fi
 # COPYFILE_DISABLE avoids the "._name" entries added by macOS
 export COPYFILE_DISABLE=1
 cp lib/e1000.ko lib/ip4.ko "$OUT/mods/"
-(cd "$OUT/mods" && tar cf ../net.tar e1000.ko ip4.ko netkrn.ko)
+(cd "$OUT/mods" && tar --format=ustar -cf ../net.tar e1000.ko ip4.ko netkrn.ko)
 mkdir -p "$OUT/tftp"
 awk 'BEGIN { for (i = 0; i < 10000; ++i) printf "0123456789" }' >"$OUT/tftp/data.txt"
 

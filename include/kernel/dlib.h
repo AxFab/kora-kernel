@@ -158,6 +158,8 @@ struct dlib
     inode_t *ino;
     size_t *pages;
     char *rpath;
+    struct kmodule *module; // Only for a driver, see src/core/driver.c
+    bool stopped; // The driver had to be removed, but something still uses it
 };
 
 struct dlproc

@@ -571,6 +571,8 @@ int do_start(void *ctx, size_t *params)
     dlib_add_symbol(proc, lib, "mtx_lock", (no++ * 0x40));
     dlib_add_symbol(proc, lib, "mtx_unlock", (no++ * 0x40));
     dlib_add_symbol(proc, lib, "sleep_timer", (no++ * 0x40));
+    dlib_add_symbol(proc, lib, "irq_unregister", (no++ * 0x40));
+    dlib_add_symbol(proc, lib, "pci_release", (no++ * 0x40));
     return 0;
 }
 

@@ -196,6 +196,25 @@ bool task_raise_group(size_t group, unsigned signum)
     return found;
 }
 
+/* Send a signal to all the processes, or only count them with zero. Returns how
+ * many of their tasks haven't ended yet. */
+int task_raise_all(unsigned signum)
+{
+    int count = 0;
+    scheduler_t *sch = &__scheduler;
+    splock_lock(&sch->lock);
+    task_t *task = bbtree_first(&sch->task_tree, task_t, node);
+    for (; task != NULL; task = bbtree_next(&task->node, task_t, node)) {
+        if (task->signals == NULL || task->ended)
+            continue;
+        count++;
+        if (signum != 0 && !task->is_thread)
+            task_raise(task, signum);
+    }
+    splock_unlock(&sch->lock);
+    return count;
+}
+
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
 /* End the process of the current task, all its threads must do the same */

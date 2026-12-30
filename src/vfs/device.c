@@ -33,6 +33,7 @@ inode_t *devfs_setup();
 void devfs_sweep();
 int devfs_register(inode_t *ino, const char *name);
 void devfs_unregister(const char *name);
+int devfs_code_nodes(size_t start, size_t length);
 
 fs_anchor_t *vfs_init()
 {
@@ -92,16 +93,10 @@ void vfs_close_vfs(fs_anchor_t *fsanchor)
     kfree(fsanchor);
 }
 
-int vfs_sweep(fs_anchor_t *fsanchor)
+static void vfs_umount_all(void)
 {
     char tmp[16];
-    vfs_close_vfs(fsanchor);
-    if (__vfs_share->rcu != 0)
-        return -1;
-
-    kprintf(-1, "Destroy all VFS data\n");
-
-    // Unmount all
+    // The last one first, it might be on a directory of the others
     for (;;) {
         fnode_t *node = ll_last(&__vfs_share->mnt_list, fnode_t, nlru);
         if (node == NULL)
@@ -109,6 +104,38 @@ int vfs_sweep(fs_anchor_t *fsanchor)
         kprintf(KL_FSA, "Force unmount of '%s/%s'\n", vfs_inokey(node->parent->ino, tmp), node->name);
         vfs_umount_at(node, NULL, VFS_FORCE);
     }
+}
+
+/* Unmount everything before to turn off the computer, there must be no process
+ * anymore. Returns the number of volumes which are still used: their driver can't
+ * tell on the disk that they are clean. */
+int vfs_shutdown(void)
+{
+    vfs_umount_all();
+    vfs_scavenge(0);
+
+    int count = 0;
+    splock_lock(&__vfs_share->lock);
+    device_t *vol = ll_first(&__vfs_share->dev_list, device_t, node);
+    for (; vol != NULL; vol = ll_next(&vol->node, device_t, node)) {
+        if (vol->underlying == NULL)
+            continue;
+        kprintf(KL_ERR, "The volume %s is still used\n", vol->devname ? vol->devname : "-");
+        count++;
+    }
+    splock_unlock(&__vfs_share->lock);
+    return count;
+}
+
+int vfs_sweep(fs_anchor_t *fsanchor)
+{
+    vfs_close_vfs(fsanchor);
+    if (__vfs_share->rcu != 0)
+        return -1;
+
+    kprintf(-1, "Destroy all VFS data\n");
+
+    vfs_umount_all();
 
     // TODO -- Remove all devices
 
@@ -170,6 +197,28 @@ void vfs_rmfs(const char *name)
 }
 EXPORT_SYMBOL(vfs_rmfs, 0);
 
+/* How many references are held on the files of a driver, whose code and data are at
+ * those addresses? The names of its devices on `/dev` don't count. */
+int vfs_code_users(size_t start, size_t length)
+{
+    int count = 0;
+    vfs_scavenge(0); // The names we have kept
+    splock_lock(&__vfs_share->lock);
+    device_t *dev = ll_first(&__vfs_share->dev_list, device_t, node);
+    for (; dev != NULL; dev = ll_next(&dev->node, device_t, node)) {
+        if ((size_t)dev->ops - start >= length)
+            continue;
+        int refs = 0;
+        splock_lock(&dev->lock);
+        inode_t *ino = bbtree_first(&dev->btree, inode_t, bnode);
+        for (; ino != NULL; ino = bbtree_next(&ino->bnode, inode_t, bnode))
+            refs += ino->rcu;
+        splock_unlock(&dev->lock);
+        count += MAX(1, refs); // Without any inode, the driver is closing the last one
+    }
+    splock_unlock(&__vfs_share->lock);
+    return count - devfs_code_nodes(start, length);
+}
 
 /* Is there a file system using this device? Even after the umount, that's the case
  * until its last file is closed. The caller must hold `mount_lock`. */
@@ -185,16 +234,14 @@ bool vfs_is_volume(inode_t *dev)
 
 int vfs_format(const char *name, inode_t *dev, const char *options)
 {
+    int ret = -1;
+    mtx_lock(&__vfs_share->mount_lock); // The driver can't be removed until the end
     splock_lock(&__vfs_share->lock);
     fsreg_t *fs = hmp_get(&__vfs_share->fs_hmap, name, strlen(name));
     splock_unlock(&__vfs_share->lock);
-    if (fs == NULL || fs->format == NULL) {
+    if (fs == NULL || fs->format == NULL)
         errno = ENOSYS;
-        return -1;
-    }
-    int ret = -1;
-    mtx_lock(&__vfs_share->mount_lock);
-    if (vfs_is_volume(dev))
+    else if (vfs_is_volume(dev))
         errno = EBUSY;
     else
         ret = fs->format(dev, options);

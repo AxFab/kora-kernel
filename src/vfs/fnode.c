@@ -746,14 +746,6 @@ int vfs_mount(fs_anchor_t *fsanchor, const char *dev, const char *fstype, const 
         return vfs_done(node, NULL, -1);
     }
 
-    splock_lock(&__vfs_share->lock);
-    fsreg_t *fs = hmp_get(&__vfs_share->fs_hmap, fstype, strlen(fstype));
-    splock_unlock(&__vfs_share->lock);
-    if (fs == NULL || fs->mount == NULL) {
-        errno = ENOSYS;
-        return vfs_done(node, NULL, -1);
-    }
-
     inode_t *dev_ino = NULL;
     if (dev != NULL) {
         dev_ino = vfs_search_ino(fsanchor, dev, user, true);
@@ -764,10 +756,15 @@ int vfs_mount(fs_anchor_t *fsanchor, const char *dev, const char *fstype, const 
     }
     // Two volumes on the same device would overwrite each other
     inode_t *ino = NULL;
-    mtx_lock(&__vfs_share->mount_lock);
+    mtx_lock(&__vfs_share->mount_lock); // The driver can't be removed until the end
+    splock_lock(&__vfs_share->lock);
+    fsreg_t *fs = hmp_get(&__vfs_share->fs_hmap, fstype, strlen(fstype));
+    splock_unlock(&__vfs_share->lock);
     if (dev_ino != NULL && vfs_is_volume(dev_ino))
         vfs_scavenge(0); // It might be used by names we have kept
-    if (dev_ino != NULL && vfs_is_volume(dev_ino))
+    if (fs == NULL || fs->mount == NULL)
+        errno = ENOSYS;
+    else if (dev_ino != NULL && vfs_is_volume(dev_ino))
         errno = EBUSY;
     else
         ino = fs->mount(dev_ino, options);

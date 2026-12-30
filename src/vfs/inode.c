@@ -12,6 +12,7 @@ inode_t *vfs_inode(unsigned no, ftype_t type, device_t *device, const ino_ops_t 
         device = kalloc(sizeof(device_t));
         // TODO -- Give UniqueID / Register on
         device->no = atomic_xadd(&__vfs_share->dev_no, 1);
+        device->ops = ops;
         splock_lock(&__vfs_share->lock);
         ll_append(&__vfs_share->dev_list, &device->node);
         splock_unlock(&__vfs_share->lock);

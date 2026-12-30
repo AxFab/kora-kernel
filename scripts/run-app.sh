@@ -122,7 +122,7 @@ export COPYFILE_DISABLE=1
 rm -rf "$OUT/cd"
 mkdir -p "$OUT/cd"
 # QEMU puts the ramdisk just after the kernel, it has to end before 0xA0000
-tar cf "$OUT/drivers.tar" -C lib ata.ko isofs.ko ps2.ko vga.ko
+tar --format=ustar -cf "$OUT/drivers.tar" -C lib ata.ko isofs.ko ps2.ko vga.ko
 if [ "$APP" = "terminal" ]; then
     cp "$BIN" "$OUT/krish/bin/krish" "$OUT/cd/"
     cp -R "$OUT/utils/bin" "$OUT/cd/bin"

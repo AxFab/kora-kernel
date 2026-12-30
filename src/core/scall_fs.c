@@ -60,7 +60,7 @@ static int strings_free(const char **strings, int count, int ret)
 }
 
 /* Give the properties of a file, its reference is released */
-static long stat_inode(inode_t *ino, struct filemeta *meta)
+static long stat_inode(inode_t *ino, struct filemeta *meta, int flags)
 {
     struct filemeta copy;
     memset(&copy, 0, sizeof(copy));
@@ -72,9 +72,11 @@ static long stat_inode(inode_t *ino, struct filemeta *meta)
     copy.mtime = ino->mtime;
     copy.atime = ino->atime;
     copy.btime = ino->btime;
+    copy.mode = ino->mode & 07777;
+    copy.links = MAX(1, ino->links);
     vfs_close_inode(ino);
     errno = 0;
-    return copy_to_user(meta, &copy, sizeof(copy));
+    return copy_to_user(meta, &copy, flags & STAT_FULL ? sizeof(copy) : offsetof(struct filemeta, mode));
 }
 
 long sys_fstat(const char *path, struct filemeta *meta, int flags)
@@ -86,17 +88,17 @@ long sys_fstat(const char *path, struct filemeta *meta, int flags)
     inode_t *ino = vfs_search_ino(__current->fsa, name, __current->user, flags & STAT_FOLLOW);
     if (strings_free(&name, 1, ino != NULL ? 0 : -1) != 0)
         return -1;
-    return stat_inode(ino, meta);
+    return stat_inode(ino, meta, flags);
 }
 
 /* Same thing for a file, or a directory, which is already open */
-long sys_fdstat(int fd, struct filemeta *meta)
+long sys_fdstat(int fd, struct filemeta *meta, int flags)
 {
     file_t *file = file_use(__current->fset, fd);
     if (file != NULL) {
         inode_t *ino = vfs_open_inode(file->ino);
         file_release(file);
-        return stat_inode(ino, meta);
+        return stat_inode(ino, meta, flags);
     }
 
     diterator_t *dir = resx_open(__current->fset, RESX_DIR, fd, (void *)vfs_sharedir);
@@ -104,7 +106,7 @@ long sys_fdstat(int fd, struct filemeta *meta)
         return -1;
     inode_t *ino = vfs_inodeofdir(dir);
     vfs_closedir(dir);
-    return stat_inode(ino, meta);
+    return stat_inode(ino, meta, flags);
 }
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
@@ -179,6 +181,45 @@ long sys_symlink(const char *target, const char *name)
     return strings_free(args, 2, ret);
 }
 
+/* Copy the target of a symbolic link, without any zero at the end. It's cut when
+ * the buffer is too small. */
+long sys_readlink(const char *path, char *buf, size_t len)
+{
+    if (len == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    const char *name = strdup_from_user(path, SYS_PATH_MAX);
+    if (name == NULL)
+        return -1;
+    char *target = kalloc(PAGE_SIZE);
+    int ret = vfs_readlink(__current->fsa, name, __current->user, target, PAGE_SIZE);
+    if (ret > 0) {
+        ret = MIN((size_t)ret, len);
+        if (copy_to_user(buf, target, ret) != 0)
+            ret = -1;
+    }
+    strings_free((const char **)&target, 1, 0);
+    return strings_free(&name, 1, ret);
+}
+
+/* Change some of the times of a file (FT_ACCESSED, FT_MODIFIED), now without `ptime` */
+long sys_utimes(const char *path, const xtime_t *ptime, int flags)
+{
+    xtime_t time = xtime_read(XTIME_CLOCK);
+    if (ptime != NULL && copy_from_user(&time, ptime, sizeof(time)) != 0)
+        return -1;
+    if (flags == 0 || (flags & ~(FT_ACCESSED | FT_MODIFIED)) != 0 || time < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    const char *name = strdup_from_user(path, SYS_PATH_MAX);
+    if (name == NULL)
+        return -1;
+    int ret = vfs_utimes(__current->fsa, name, __current->user, time, flags);
+    return strings_free(&name, 1, ret);
+}
+
 long sys_chmod(const char *path, int mode)
 {
     const char *name = strdup_from_user(path, SYS_PATH_MAX);
@@ -204,15 +245,42 @@ static int truncate_inode(inode_t *ino, xoff_t length)
 }
 
 /* The length has 64 bits, that's why it's given by address as for sys_seek() */
-long sys_truncate(const char *path, const xoff_t *plength)
+static int truncate_length(xoff_t *length, const xoff_t *plength)
 {
-    xoff_t length;
-    if (copy_from_user(&length, plength, sizeof(length)) != 0)
+    if (copy_from_user(length, plength, sizeof(xoff_t)) != 0)
         return -1;
-    if (length < 0) {
+    if (*length < 0) {
         errno = EINVAL;
         return -1;
     }
+    return 0;
+}
+
+/* The file must be open for writing, its current rights don't matter */
+long sys_ftruncate(int fd, const xoff_t *plength)
+{
+    xoff_t length;
+    if (truncate_length(&length, plength) != 0)
+        return -1;
+    file_t *file = file_use(__current->fset, fd);
+    if (file == NULL)
+        return -1;
+    int ret = -1;
+    if (file->ino->type != FL_REG || (file->oflags & VM_WR) == 0)
+        errno = EINVAL;
+    else
+        ret = vfs_truncate(file->ino, length);
+    int err = errno;
+    file_release(file);
+    errno = err;
+    return ret;
+}
+
+long sys_truncate(const char *path, const xoff_t *plength)
+{
+    xoff_t length;
+    if (truncate_length(&length, plength) != 0)
+        return -1;
     const char *name = strdup_from_user(path, SYS_PATH_MAX);
     if (name == NULL)
         return -1;

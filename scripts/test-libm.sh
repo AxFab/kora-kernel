@@ -88,7 +88,7 @@ fi
 # -- Images --------------------------------------------------------------------
 # COPYFILE_DISABLE avoids the "._name" entries added by macOS
 export COPYFILE_DISABLE=1
-tar cf "$OUT/drivers.tar" -C lib ata.ko isofs.ko vga.ko
+tar --format=ustar -cf "$OUT/drivers.tar" -C lib ata.ko isofs.ko vga.ko
 cp "$OUT/krish/bin/krish" "$OUT/sys/lib/libc.so" "$OUT/sys/lib/libm.so" "$OUT/cd/"
 cp "$OUT/openlibm/test-double" "$OUT/openlibm/test-float" "$OUT/cd/"
 $MKISO -quiet -R -o "$OUT/libm.iso" "$OUT/cd" >"$OUT/iso.log" 2>&1 || { cat "$OUT/iso.log" >&2; exit 1; }

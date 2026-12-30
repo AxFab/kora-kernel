@@ -386,6 +386,7 @@ int devfs_register(inode_t *ino, const char *name)
     strncpy(entry->name, name, 31);
     entry->flags &= ~DF_BUSY;
     entry->flags |= DF_USED;
+    vfs_scavenge(0); // We might remember that this name didn't exist
     return 0;
 }
 
@@ -411,6 +412,21 @@ void devfs_unregister(const char *name)
         return;
     vfs_scavenge(0); // Its name was kept
     vfs_close_inode(ino);
+}
+
+/* Count the devices of a driver, see vfs_code_users() */
+int devfs_code_nodes(size_t start, size_t length)
+{
+    int count = 0;
+    dfs_info_t *info = DEV_INO->drv_data;
+    dfs_entry_t *entry;
+    mtx_lock(&info->mutex);
+    for (int idx = 0; (entry = devfs_entry(info, idx)) != NULL; ++idx) {
+        if ((entry->flags & DF_USAGE) == DF_USED && entry->dev != NULL && (size_t)entry->dev->dev->ops - start < length)
+            count++;
+    }
+    mtx_unlock(&info->mutex);
+    return count;
 }
 
 inode_t *devfs_mount(inode_t *dev, const char *options)

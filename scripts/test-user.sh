@@ -11,7 +11,8 @@
 # the video memory (0xA0000). That's why there are only the drivers we need, without
 # their debug symbols.
 #
-# The tests format and use two disks, those are files of build/user/.
+# The tests format and use two disks, those are files of build/user/. The last test
+# turns off the computer while programs use both volumes: they must be clean.
 #
 # Usage:
 #   scripts/test-user.sh [-s] [-v] [-c CPUS] [-t SECONDS]
@@ -79,11 +80,12 @@ if ! docker run --rm -v "$REPO_ROOT:/src" -w /src "$DOCKER_IMAGE" \
 fi
 
 # -- Ramdisk -------------------------------------------------------------------
-# COPYFILE_DISABLE avoids the "._name" entries added by macOS
+# COPYFILE_DISABLE avoids the "._name" entries added by macOS, and `ustar` its
+# extended attributes, which take 1 KB for each file
 export COPYFILE_DISABLE=1
 echo "This is not a program" >"$OUT/bin/invalid"
-(cd "$OUT" && tar -b 1 -cf user.tar vga.ko ata.ko ext2.ko vfat.ko bin)
-if [ "$(wc -c <"$OUT/user.tar")" -gt 266240 ]; then
+(cd "$OUT" && tar --format=ustar -b 1 -cf user.tar vga.ko ata.ko ext2.ko vfat.ko bin)
+if [ "$(wc -c <"$OUT/user.tar")" -gt 261120 ]; then
     echo "The ramdisk is too large, it would overlap the video memory" >&2
     exit 1
 fi
@@ -111,6 +113,13 @@ while [ $SECONDS -lt $END ] && kill -0 $QEMU 2>/dev/null; do
     grep -aq '\[DONE\]\|Assertion failed' "$LOG" && break
     sleep 0.5
 done
+# After its last test, the kernel turns off the computer
+END=$((SECONDS + 20))
+while [ $SECONDS -lt $END ] && kill -0 $QEMU 2>/dev/null && grep -aq '\[DONE\]' "$LOG"; do
+    sleep 0.5
+done
+STOPPED=true
+kill -0 $QEMU 2>/dev/null && STOPPED=false
 sleep 0.5
 
 # -- Results -------------------------------------------------------------------
@@ -119,11 +128,31 @@ if $VERBOSE; then
 fi
 grep -a -o '\[ OK \].*\|\[FAIL\].*\|\[LEAK\].*\|Assertion failed.*' "$LOG" || true
 
-# What the programs have written must be right for another system too. The volumes
-# are unmounted at the end of the tests.
+# What the programs have written must be right for another system too
 kill $QEMU 2>/dev/null || true
 wait $QEMU 2>/dev/null || true
 if grep -aq '\[DONE\]' "$LOG"; then
+    if ! $STOPPED; then
+        echo "[FAIL] shutdown: the computer is still on, see $LOG"
+        exit 1
+    fi
+    # The state of an ext2 volume (1 is clean), and the first bit of the one of a FAT
+    EXT2="$(od -An -tu1 -j1082 -N1 "$OUT/sda.img" | tr -d ' ')"
+    FAT="$(od -An -tu1 -j37 -N1 "$OUT/sdb.img" | tr -d ' ')"
+    if [ "$EXT2" != 1 ] || [ $((FAT & 1)) != 0 ]; then
+        echo "[FAIL] shutdown: a volume isn't clean (ext2: $EXT2, FAT: $FAT)"
+        exit 1
+    fi
+    # The two programs which were still running had changed those files
+    if command -v debugfs >/dev/null; then
+        for file in ended:ended polite:X123456789 stubborn:X123456789; do
+            if [ "$(debugfs -R "cat /stop/${file%:*}" "$OUT/sda.img" 2>/dev/null)" != "${file#*:}" ]; then
+                echo "[FAIL] shutdown: the file '${file%:*}' is wrong"
+                exit 1
+            fi
+        done
+    fi
+    echo "[ OK ] shutdown: the volumes are clean"
     if command -v e2fsck >/dev/null && ! e2fsck -fn "$OUT/sda.img" >"$OUT/e2fsck.log" 2>&1; then
         echo "[FAIL] e2fsck found errors on the volume, see $OUT/e2fsck.log"
         exit 1

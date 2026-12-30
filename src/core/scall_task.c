@@ -27,6 +27,8 @@
 #include <kernel/mman.h>
 #include <bits/io.h>
 
+bool power_stopping(void);
+
 /* Memory required to start a task: its stacks, its directory and its tables */
 #define TASK_PAGES 16
 
@@ -186,6 +188,10 @@ static long spawn_files(const char *program, const char **args, const char **env
 long sys_spawn(const char *program, const char **args, const char **envs, int *streams, int flags)
 {
     int fds[3];
+    if (power_stopping()) {
+        errno = EAGAIN;
+        return -1;
+    }
     char *name = strdup_from_user(program, SYS_PATH_MAX);
     if (name == NULL)
         return -1;

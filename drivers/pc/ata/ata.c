@@ -289,6 +289,8 @@ int ata_match_pci_device(uint16_t vendor, uint32_t class, uint16_t device) {
     return (class >> 8) == 0x0101 ? 0 : -1;
 }
 
+static struct PCI_device *ata_controller;
+
 void ata_probe()
 {
     int i = 0;
@@ -298,6 +300,7 @@ void ata_probe()
     // pci_device_t *ide = NULL;
     ide = pci_search(ata_match_pci_device, &i);
 
+    ata_controller = ide;
     if (ide != NULL) {
         // A controller on compatibility mode uses the default ports
         for (int i = 0; i < 2; ++i) {
@@ -340,6 +343,10 @@ void ata_teardown()
         if (drives[i].mode)
             vfs_rmdev(drives[i].name);
     }
+    irq_unregister(14, ata_irq_handler, (void *)0);
+    irq_unregister(15, ata_irq_handler, (void *)1);
+    if (ata_controller != NULL)
+        pci_release(ata_controller);
 }
 
 

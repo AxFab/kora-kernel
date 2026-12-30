@@ -67,7 +67,10 @@ BUILD="$BUILD
     ${CROSS}gcc -Wall -Wextra -Wno-unused-parameter \\
         -DKORA_KMOD -nostdinc -Iinclude/cc -Iinclude -Iarch/i386/include \\
         -ffreestanding -fPIC -shared -nostdlib \\
-        -o $OUT/mods/disk.ko tests/disk/disk.c"
+        -o $OUT/mods/disk.ko tests/disk/disk.c
+    for mod in ata ext2 vfat; do
+        ${CROSS}strip -g -o $OUT/mods/\$mod.ko lib/\$mod.ko
+    done"
 if ! docker run --rm -v "$REPO_ROOT:/src" -w /src "$DOCKER_IMAGE" \
         bash -c "$BUILD" >"$OUT/build.log" 2>&1; then
     tail -n 30 "$OUT/build.log"
@@ -78,8 +81,8 @@ fi
 # The drivers are loaded in this order
 # COPYFILE_DISABLE avoids the "._name" entries added by macOS
 export COPYFILE_DISABLE=1
-cp lib/ata.ko lib/ext2.ko lib/vfat.ko "$OUT/mods/"
-(cd "$OUT/mods" && tar cf ../disk.tar ata.ko ext2.ko vfat.ko disk.ko)
+# QEMU puts them right after the kernel: without `strip`, they reach the video memory
+(cd "$OUT/mods" && tar --format=ustar -b 1 -cf ../disk.tar ata.ko ext2.ko vfat.ko disk.ko)
 
 dd if=/dev/zero of="$OUT/sda.img" bs=1048576 count=0 seek=64 2>/dev/null
 dd if=/dev/zero of="$OUT/sdb.img" bs=1048576 count=0 seek=163840 2>/dev/null

@@ -449,9 +449,5 @@ void e1000_setup()
     }
 }
 
-void e1000_teardown()
-{
-}
-
-
-EXPORT_MODULE(e1000, e1000_setup, e1000_teardown);
+// The card writes on our memory, and its task never stops
+EXPORT_MODULE(e1000, e1000_setup, NULL);

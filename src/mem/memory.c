@@ -93,6 +93,8 @@ void memory_info()
 }
 
 #ifdef KORA_KRN
+void power_poll(void);
+
 /* Names of files we remember for the next time they are opened */
 #define FNODES_MAX 1024
 
@@ -103,6 +105,7 @@ _Noreturn void memory_deamon()
 {
     for (;;) {
         sleep_timer(500 * 1000);
+        power_poll();
         if (page_require(__mmu.pages_amount / 16) != 0)
             vfs_scavenge(64);
         int names = __vfs_share->fnode_llru.count_;

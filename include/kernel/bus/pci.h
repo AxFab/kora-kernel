@@ -82,6 +82,7 @@ struct PCI_device {
 typedef int (*pci_matcher)(uint16_t vendor, uint32_t class, uint16_t device);
 
 struct PCI_device *pci_search(pci_matcher match, int *data);
+void pci_release(struct PCI_device *dev);
 
 
 static inline void PCI_wr32(struct PCI_device *pci, char no, uint16_t address,

@@ -44,6 +44,8 @@ void PS2_setup()
 
 void PS2_teardown()
 {
+    irq_unregister(1, (irq_handler_t)PS2_kbd_handler, NULL);
+    irq_unregister(12, (irq_handler_t)PS2_mouse_handler, NULL);
 }
 
 

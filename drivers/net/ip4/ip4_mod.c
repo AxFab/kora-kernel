@@ -355,8 +355,5 @@ void ip4_setup()
     ip4_start(net_stack());
 }
 
-void ip4_teardown()
-{
-}
-
-EXPORT_MODULE(ip4, ip4_setup, ip4_teardown);
+// Its tasks and those who wait for a packet never stop
+EXPORT_MODULE(ip4, ip4_setup, NULL);

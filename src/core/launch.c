@@ -26,12 +26,15 @@
 #include <kernel/pty.h>
 #include <kernel/core.h>
 #include <kernel/syscalls.h>
+#include <kernel/mods.h>
 #include <bits/atomic.h>
 
 
 void module_init();
 void cpu_setup(sys_info_t *);
 void arch_init();
+void driver_init(void);
+void cpu_power_button(void);
 _Noreturn void kloader();
 _Noreturn void memory_deamon();
 
@@ -60,6 +63,8 @@ void kstart()
     pty_setup();
     net_setup();
     arch_init();
+    driver_init();
+    cpu_power_button();
 
     task_start("kloader", kloader, NULL);
     task_start("memory", memory_deamon, NULL);
@@ -81,69 +86,6 @@ void kready()
 }
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
-
-/* Load all the pages of a module now: its code is used by interruptions, and by
- * tasks which hold a lock. They can't wait for a file. */
-static int kloader_load_pages(dlib_t *mlib)
-{
-    dlsection_t *sec;
-    for ll_each(&mlib->sections, sec, dlsection_t, node) {
-        int flags = VM_RD | (sec->rights & VM_WR);
-        if (vmsp_check(__mmu.kspace, (void *)(mlib->base + sec->offset), sec->length, flags) != 0)
-            return -1;
-    }
-    return 0;
-}
-
-static int kloader_open_module(const char *name, inode_t *ino)
-{
-    dlproc_t *proc = __mmu.kspace->proc;
-    // Try to load as kernel module
-    dlib_t *mlib = dlib_create(name, ino);
-
-    if (dlib_parse(proc, mlib) != 0) {
-        dlib_clean(proc, mlib);
-        return -1;
-    }
-
-    // mlib->depends; // TODO -- CHECK THEY ARE ALREADY LOADED !!
-
-    // Resolve symbols
-    if (dlib_resolve(&proc->symbols_map, mlib) != 0) {
-        dlib_clean(proc, mlib); // Missing symbols
-        return -1;
-    }
-
-    // Map section of library
-    if (dlib_rebase(__mmu.kspace, &proc->symbols_map, mlib) != 0) {
-        dlib_clean(proc, mlib); // Missing memory space
-        return -1;
-    }
-
-
-    // Look for kernel module references
-    dlsym_t *symbol;
-    kmodule_t *module = NULL;
-    for ll_each(&mlib->intern_symbols, symbol, dlsym_t, node)
-    {
-        if (strncmp(symbol->name, "kmodule_", 8) == 0) {
-            // TODO -- Check version
-            module = (kmodule_t *)symbol->address;
-            break;
-        }
-    }
-    if (module == NULL || kloader_load_pages(mlib) != 0) {
-        vmsp_unmap(__mmu.kspace, mlib->base, mlib->length);
-        dlib_clean(proc, mlib);
-        return -1;
-    }
-
-    ll_append(&proc->libs, &mlib->node);
-    kprintf(KL_MSG, "Loading driver \033[96m%s\033[0m\n", module->name);
-    module->setup(); // TODO -- Start a new task to isolate issue !?
-    return 0;
-}
-
 
 /* Start a program which has the same file for all its streams */
 static size_t kloader_spawn(const char *program, inode_t *ino)
@@ -226,7 +168,7 @@ _Noreturn void kloader()
             kprintf(KL_MSG, "- %s\n", name);
 
             if (len > 3 && memcmp(&name[len - 3], ".ko", 3) == 0)
-                kloader_open_module(name, ino);
+                driver_load(name, ino);
 
             vfs_close_inode(ino);
         }
