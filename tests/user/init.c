@@ -1750,7 +1750,7 @@ static void test_mprotect()
 /* Look for leaks: do the same thing many times, and compare what the kernel is
  * using before and after. */
 
-#define LOOPS 20
+static int loops = 20;
 
 static int put_number(char *line, int len, int value)
 {
@@ -1849,10 +1849,10 @@ static int print_leak(const char *name, struct resources *a, struct resources *b
     for (int i = 0; i < 6; ++i) {
         /* Something released is not a leak. The heap may give a few bytes more than
          * asked: a real one would be there each time. */
-        if (diffs[i].value <= (i == 1 ? LOOPS - 1 : 0))
+        if (diffs[i].value <= (i == 1 ? loops - 1 : 0))
             continue;
         len = put_text(line, len, leaks++ ? ", " : " ");
-        len = put_number(line, len, (diffs[i].value + LOOPS - 1) / LOOPS);
+        len = put_number(line, len, (diffs[i].value + loops - 1) / loops);
         len = put_text(line, len, diffs[i].name);
     }
     if (leaks == 0)
@@ -1889,7 +1889,7 @@ static void test_leak(const char *name, int (*action)())
     int leaks = 1;
     for (int n = 0; n < 2 && success && leaks; ++n) {
         success = settle(&before) == 0;
-        for (int i = 0; i < LOOPS && success; ++i)
+        for (int i = 0; i < loops && success; ++i)
             success = action() == 0;
         success = success && settle(&after) == 0;
         leaks = success && print_leak(name, &before, &after) != 0;
@@ -2127,9 +2127,63 @@ static int leak_full()
     return success ? 0 : -1;
 }
 
+/* The memory given to a system call disappears while the kernel uses it */
+static int leak_race_read() { return run_child("race", "r"); }
+static int leak_race_pipe() { return run_child("race", "p"); }
+static int leak_race_futex() { return run_child("race", "f"); }
+static int leak_race_info() { return run_child("race", "i"); }
+static int leak_race_path() { return run_child("race", "o"); }
+static int leak_race_descriptor() { return run_child("race", "d"); }
+static int leak_race_thread() { return run_child("race", "t"); }
+static int leak_race_spawn() { return run_child("race", "a"); }
+
+/* Same thing without any race: the kernel ignores the protection of the pages */
+static void test_protected_memory()
+{
+    int fds[2];
+    char *page = mmap(4096);
+    page[0] = 'a';
+    pipe(fds);
+    int success = mprotect(page, 4096, PROT_NONE) == 0;
+    success = success && write(fds[1], page, 1) == -1 && sys_errno == EFAULT;
+    write(fds[1], "z", 1);
+    success = success && read(fds[0], page, 1) == -1 && sys_errno == EFAULT;
+    report("unmapped: memory without any right", success);
+
+    success = mprotect(page, 4096, PROT_READ) == 0 && page[0] == 'a';
+    success = success && read(fds[0], page, 1) == -1 && sys_errno == EFAULT;
+    success = success && write(fds[1], page, 1) == 1 && page[0] == 'a';
+    report("unmapped: memory which can't be written", success);
+
+    char text[2] = { 0, 0 };
+    success = read(fds[0], text, 2) == 2 && text[0] == 'z' && text[1] == 'a';
+    report("unmapped: a failure loses nothing on a pipe", success);
+    munmap(page, 4096);
+    close(fds[0]);
+    close(fds[1]);
+}
+
+static void test_unmapped()
+{
+    test_protected_memory();
+    /* Each of those programs already does many system calls */
+    loops = 4;
+    test_leak("unmap memory while it is read", leak_race_read);
+    test_leak("unmap memory used by a pipe", leak_race_pipe);
+    test_leak("unmap memory used by a futex", leak_race_futex);
+    test_leak("unmap memory used by a request", leak_race_info);
+    test_leak("unmap a path", leak_race_path);
+    test_leak("unmap memory which gets descriptors", leak_race_descriptor);
+    test_leak("unmap the parameters of a thread", leak_race_thread);
+    test_leak("unmap the arguments of a process", leak_race_spawn);
+    loops = 20;
+}
+
 static void test_leaks()
 {
+    loops = 4; /* This one is slow */
     test_leak("take all the memory", leak_full);
+    loops = 20;
     test_leak("sleep", leak_sleep);
     test_leak("wait on a futex", leak_futex);
     test_leak("open a pipe", leak_pipe);
@@ -2343,6 +2397,7 @@ int main(int argc, char **argv)
     test_timers();
     test_futex_limits();
     test_leaks();
+    test_unmapped();
 
     print(failures == 0 ? "[DONE] success" : "[DONE] failure");
     return failures;

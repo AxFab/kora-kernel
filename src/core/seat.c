@@ -319,11 +319,8 @@ static int seat_ioctl(inode_t *ino, int cmd, void **params)
 {
     int ret = -1;
     seat_client_t *client = ino->drv_data;
-    if (cmd == SEAT_DAMAGE && vmsp_check(__current->vmsp, params, 2 * sizeof(void *), VM_RD) != 0)
-        return -1;
-    // Reading those might be a page fault, do it before the mutex
     size_t param1 = (size_t)params[0];
-    size_t param2 = cmd == SEAT_DAMAGE ? (size_t)params[1] : 0;
+    size_t param2 = (size_t)params[1];
 
     mtx_lock(&seat0.mutex);
     switch (cmd) {

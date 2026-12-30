@@ -51,6 +51,19 @@ page_t mmu_read(size_t vaddr)
 
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
+// The applications are not real, so their memory is the one of this program
+int copy_from_user(void *buf, const void *ptr, size_t len)
+{
+	memcpy(buf, ptr, len);
+	return 0;
+}
+
+int copy_to_user(void *ptr, const void *buf, size_t len)
+{
+	memcpy(ptr, buf, len);
+	return 0;
+}
+
 #if 0
 struct user
 {

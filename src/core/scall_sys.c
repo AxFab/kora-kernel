@@ -28,31 +28,32 @@
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
-static int copystr(bool access, const char *value, char *buf, size_t len)
+static int copystr(const char *value, char *buf, size_t len)
 {
-    if (!access || len < strlen(value) + 1) {
-        errno = access ? EINVAL : EPERM;
+    size_t size = strlen(value) + 1;
+    if (len < size) {
+        errno = EINVAL;
         return -1;
     }
-    strncpy(buf, value, len);
-    return 0;
+    return copy_to_user(buf, value, size);
 }
 
 static int copyresources(char *buf, size_t len)
 {
-    struct resources *res = (void *)buf;
-    if (len < sizeof(struct resources)) {
+    struct resources res;
+    if (len < sizeof(res)) {
         errno = EINVAL;
         return -1;
     }
-    res->pages_total = __mmu.pages_amount;
-    res->pages_free = __mmu.free_pages;
-    res->heap_used = heap_used();
-    res->kernel_maps = __mmu.kspace->v_size;
-    res->inode_refs = __vfs_share->inode_refs;
-    res->tasks = __scheduler.task_tree.count_;
-    res->zombies = __scheduler.sch_zombie.count_;
-    return 0;
+    memset(&res, 0, sizeof(res));
+    res.pages_total = __mmu.pages_amount;
+    res.pages_free = __mmu.free_pages;
+    res.heap_used = heap_used();
+    res.kernel_maps = __mmu.kspace->v_size;
+    res.inode_refs = __vfs_share->inode_refs;
+    res.tasks = __scheduler.task_tree.count_;
+    res.zombies = __scheduler.sch_zombie.count_;
+    return copy_to_user(buf, &res, sizeof(res));
 }
 
 static int copypid(char *buf, size_t len)
@@ -65,31 +66,48 @@ static int copypid(char *buf, size_t len)
     task_t *task = __current;
     while (task->is_thread && task->parent != NULL)
         task = task->parent;
-    *(int *)buf = task->pid;
-    return 0;
+    int pid = task->pid;
+    return copy_to_user(buf, &pid, sizeof(int));
+}
+
+static int copypwd(char *buf, size_t len)
+{
+    if (len == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    len = MIN(len, PAGE_SIZE);
+    char *path = kalloc(len);
+    int ret = vfs_readpath(__current->fsa, ".", __current->user, path, len, false);
+    if (ret == 0)
+        ret = copy_to_user(buf, path, strnlen(path, len - 1) + 1);
+    int err = errno;
+    kfree(path);
+    errno = err;
+    return ret;
 }
 
 long sys_ginfo(unsigned info, char *buf, size_t len)
 {
-    if (vmsp_check(__current->vmsp, buf, len, VM_WR) != 0)
+    if (check_user(buf, len, VM_WR) != 0)
         return -1;
 
     switch (info) {
     case SNFO_ARCH:
-        return copystr(true, __ARCH, buf, len);
+        return copystr(__ARCH, buf, len);
     // case SNFO_GITH:
-    //    return copystr(true, _GITH_, buf, len);
+    //    return copystr(_GITH_, buf, len);
     case SNFO_SNAME:
-        return copystr(true, "Kora", buf, len);
+        return copystr("Kora", buf, len);
     // case SNFO_VERSION:
-    //     return copystr(true, _MP_ " Kora core " _VTAG_ "-" _GITH_ " ("_DATE_")", buf, len);
+    //     return copystr(_MP_ " Kora core " _VTAG_ "-" _GITH_ " ("_DATE_")", buf, len);
     // case SNFO_RELEASE:
-    //     return copystr(true, _VTAG_"-"__ARCH, buf, len);
+    //     return copystr(_VTAG_"-"__ARCH, buf, len);
     case SNFO_OSNAME:
-        return copystr(true, "KoraOS", buf, len);
+        return copystr("KoraOS", buf, len);
     // case SNFO_USER:
     case SNFO_PWD:
-        return vfs_readpath(__current->fsa, ".", __current->user, buf, MIN(len, PAGE_SIZE), false);
+        return copypwd(buf, len);
     case SNFO_RESOURCES:
         return copyresources(buf, len);
     case SNFO_PID:
@@ -106,27 +124,40 @@ long sys_ginfo(unsigned info, char *buf, size_t len)
 
 long sys_sinfo(unsigned info, const char *buf, size_t len)
 {
+    if (len == 0) {
+        errno = EINVAL;
+        return -1;
+    }
     // All the values are texts
-    if (vmsp_check_str(__current->vmsp, buf, MIN(len, 4096)) != 0)
+    char *value = strdup_from_user(buf, MIN(len, SYS_PATH_MAX));
+    if (value == NULL)
         return -1;
 
+    int ret = -1;
     switch (info) {
     // case SNFO_HOSTNAME:
     // case SNFO_DOMAIN:
     case SNFO_PWD:
-        return vfs_chdir(__current->fsa, buf, NULL, false);
+        ret = vfs_chdir(__current->fsa, value, NULL, false);
+        break;
     default:
         errno = EINVAL;
-        return -1;
+        break;
     }
+    int err = errno;
+    kfree(value);
+    errno = err;
+    return ret;
 }
 
 long sys_syslog(const char *log)
 {
-    if (vmsp_check_str(__current->vmsp, log, 4096) != 0)
+    char *text = strdup_from_user(log, PAGE_SIZE);
+    if (text == NULL)
         return -1;
 
-    kprintf(KL_USR, "Task.%d] %s\n", __current->pid, log);
+    kprintf(KL_USR, "Task.%d] %s\n", __current->pid, text);
+    kfree(text);
     return 0;
 }
 
@@ -134,13 +165,13 @@ long sys_syslog(const char *log)
 
 int sys_xtime(int name, xtime_t *ptime)
 {
-    if (vmsp_check(__current->vmsp, ptime, sizeof(xtime_t), VM_WR) != 0)
+    if (check_user(ptime, sizeof(xtime_t), VM_WR) != 0)
         return -1;
 
     if (name < XTIME_CLOCK || name > XTIME_UPTIME) {
         errno = EINVAL; // Nobody measures the time used by a thread yet
         return -1;
     }
-    *ptime = xtime_read(name);
-    return 0;
+    xtime_t time = xtime_read(name);
+    return copy_to_user(ptime, &time, sizeof(time));
 }

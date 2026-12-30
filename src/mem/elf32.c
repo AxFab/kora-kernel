@@ -364,7 +364,7 @@ static int elf_load_dynamic(elf_file_t *file, elf_header_t *head, elf_phead_t *p
  * what was already found. */
 int elf_parse(dlib_t *lib)
 {
-    might_sleep();
+    assert(can_sleep());
     elf_header_t head;
     elf_phead_t dynamic;
     elf_file_t file;
@@ -386,6 +386,6 @@ int elf_parse(dlib_t *lib)
         kunmap(file.symbols, ALIGN_UP(file.sym_count * sizeof(dlsym_t *), PAGE_SIZE));
     kfree(file.name);
     kfree(file.page);
-    might_sleep();
+    assert(can_sleep());
     return ret;
 }

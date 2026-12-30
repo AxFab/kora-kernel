@@ -432,11 +432,9 @@ static int pty_ioctl(inode_t *ino, int cmd, void **params)
         input = sizeof(data.group);
         break;
     }
-    if (input > 0) {
-        if (vmsp_check(__current->vmsp, param, input, VM_RD) != 0)
-            return -1;
-        memcpy(&data, param, input);
-    } else if (output > 0 && vmsp_check(__current->vmsp, param, output, VM_WR) != 0)
+    if (input > 0 && copy_from_user(&data, param, input) != 0)
+        return -1;
+    if (output > 0 && check_user(param, output, VM_WR) != 0)
         return -1;
 
     int ret = 0;
@@ -510,7 +508,7 @@ static int pty_ioctl(inode_t *ino, int cmd, void **params)
     }
     mtx_unlock(&pty->mutex);
     if (ret == 0 && output > 0)
-        memcpy(param, &data, output);
+        return copy_to_user(param, &data, output);
     return ret;
 }
 

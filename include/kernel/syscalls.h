@@ -155,6 +155,9 @@ enum syscall_no {
 // #define SPW_SESSION 0xdead
 
 
+/* The longest path or name an application can give, with its last zero */
+#define SYS_PATH_MAX 4096
+
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 // Tasks, Process
 

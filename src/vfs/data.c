@@ -18,6 +18,7 @@
  *   - - - - - - - - - - - - - - -
  */
 #include <kernel/vfs.h>
+#include <kernel/memory.h>
 #include <string.h>
 #include <kernel/errno.h>
 #include <assert.h>
@@ -69,6 +70,26 @@ void vfs_createfile(inode_t *ino)
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
+/* For the operations on files, copy from or to the buffer they received. It fails
+ * only with IO_USER, and might then wait for a page: don't hold any spin-lock. */
+int io_copy_in(void *dst, const char *buf, size_t len, int flags)
+{
+    if (flags & IO_USER)
+        return copy_from_user(dst, buf, len);
+    memcpy(dst, buf, len);
+    return 0;
+}
+EXPORT_SYMBOL(io_copy_in, 0);
+
+int io_copy_out(char *buf, const void *src, size_t len, int flags)
+{
+    if (flags & IO_USER)
+        return copy_to_user(buf, src, len);
+    memcpy(buf, src, len);
+    return 0;
+}
+EXPORT_SYMBOL(io_copy_out, 0);
+
 int vfs_read(inode_t *ino, char *buf, size_t size, xoff_t off, int flags)
 {
     assert(ino != NULL && buf != NULL);
@@ -77,6 +98,7 @@ int vfs_read(inode_t *ino, char *buf, size_t size, xoff_t off, int flags)
         return -1;
     }
 
+    assert((flags & IO_USER) == 0 || ino->fops->user);
     return ino->fops->read(ino, buf, size, off, flags);
 }
 EXPORT_SYMBOL(vfs_read, 0);
@@ -89,6 +111,7 @@ int vfs_write(inode_t *ino, const char *buf, size_t size, xoff_t off, int flags)
         return -1;
     }
 
+    assert((flags & IO_USER) == 0 || ino->fops->user);
     return ino->fops->write(ino, buf, size, off, flags);
 }
 EXPORT_SYMBOL(vfs_write, 0);

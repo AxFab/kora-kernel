@@ -46,7 +46,8 @@ void irq_wait()
     atomic_break(); // Also tells valgrind to run another thread
 }
 
-void might_sleep(void)
+bool can_sleep(void)
 {
-    assert(__irq_semaphore == 0);
+    return __irq_semaphore == 0;
 }
+

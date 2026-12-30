@@ -296,9 +296,19 @@ struct page_sharing
 /* Close all VMAs */
 //void mspace_sweep(vmsp_t *mspace);
 
-/* Check what an application gives to a system call */
+/* Check a buffer can be used, and load all its pages */
 int vmsp_check(vmsp_t *vmsp, const void *ptr, size_t len, int flags);
-int vmsp_check_str(vmsp_t *vmsp, const char *str, size_t max);
-int vmsp_check_strarray(vmsp_t *vmsp, const char **str, size_t max);
+
+/* Use the memory of the current application, see mcheck.c. The kernel must never
+ * read or write it by any other way. All of those return -1 with EFAULT if this
+ * memory can't be used, or ENOMEM. */
+int check_user(const void *ptr, size_t len, int flags);
+int copy_from_user(void *buf, const void *ptr, size_t len);
+int copy_to_user(void *ptr, const void *buf, size_t len);
+long strncpy_from_user(char *buf, const char *str, size_t max);
+char *strdup_from_user(const char *str, size_t max);
+
+/* Architecture: copy where a page fault gives -1 rather than to stop the task */
+int cpu_copy_user(void *dst, const void *src, size_t len);
 
 #endif /* _KERNEL_MEMORY_H */

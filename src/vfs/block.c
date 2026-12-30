@@ -81,7 +81,7 @@ int block_scavenge(int max)
 static int block_fill(inode_t *ino, block_page_t *page)
 {
     char tmp[20];
-    might_sleep();
+    assert(can_sleep());
 
     mtx_lock(&page->mtx);
     if (page->ready) {
@@ -206,7 +206,7 @@ static int block_rel(inode_t *ino, block_page_t *page)
         splock_unlock(&block_lock);
 
         // We still use the page, so nobody can remove it during the write
-        might_sleep();
+        assert(can_sleep());
         mtx_lock(&page->mtx);
         if (page->dirty)
             ret = block_writeback(ino, page);
@@ -312,7 +312,7 @@ void block_shorten(inode_t *ino, xoff_t length)
 int block_read(inode_t *ino, char *buf, size_t len, xoff_t off, int flags)
 {
     // TODO -- Should we do only one big mapping !!?
-    might_sleep();
+    assert(can_sleep());
     if (off > ino->length) {
         errno = EINVAL;
         return -1;
@@ -330,9 +330,14 @@ int block_read(inode_t *ino, char *buf, size_t len, xoff_t off, int flags)
         if (page == 0) // The errno is already set
             return bytes > 0 ? bytes : -1;
         map = kmap(PAGE_SIZE, NULL, page, VM_RD | VMA_PHYS);
-        memcpy(buf, &map[mo], cap);
+        int ret = io_copy_out(buf, &map[mo], cap, flags);
+        int err = errno;
         kunmap(map, PAGE_SIZE);
         block_release(ino, po, page, false);
+        if (ret != 0) {
+            errno = err;
+            return bytes > 0 ? bytes : -1;
+        }
         len -= cap;
         off += cap;
         buf += cap;
@@ -344,7 +349,7 @@ int block_read(inode_t *ino, char *buf, size_t len, xoff_t off, int flags)
 
 int block_write(inode_t *ino, const char *buf, size_t len, xoff_t off, int flags)
 {
-    might_sleep();
+    assert(can_sleep());
     if (ino->length < off + (xoff_t)len) {
         int ret = vfs_truncate(ino, off + (xoff_t)len) != 0;
         if (ret != 0)
@@ -363,12 +368,18 @@ int block_write(inode_t *ino, const char *buf, size_t len, xoff_t off, int flags
         if (page == 0) // The errno is already set
             return bytes > 0 ? bytes : -1;
         map = kmap(PAGE_SIZE, NULL, page, VM_RW | VMA_PHYS);
-        memcpy(&map[mo], buf, cap);
+        // In case of error, some bytes might be there already
+        int ret = io_copy_in(&map[mo], buf, cap, flags);
+        int fault = errno;
         kunmap(map, PAGE_SIZE);
         // TODO -- Can we mark only part of the page as dirty !?
         if (block_release(ino, po, page, true) != 0) {
             errno = EIO;
             return -1;
+        }
+        if (ret != 0) {
+            errno = fault;
+            return bytes > 0 ? bytes : -1;
         }
         len -= cap;
         off += cap;
@@ -413,6 +424,7 @@ fl_ops_t block_ops = {
     .read = block_read,
     .write = block_write,
     .destroy = block_destroy,
+    .user = true,
 };
 
 block_file_t *block_create()

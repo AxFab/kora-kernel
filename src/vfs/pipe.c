@@ -101,11 +101,11 @@ static int pipe_lock(pipe_t *pipe, int flags)
     return -1;
 }
 
-/* A signal stopped the wait: give what is already done, or an error */
-static int pipe_interrupted(pipe_t *pipe, int bytes)
+/* We can't go on: give what is already done, or an error */
+static int pipe_stopped(pipe_t *pipe, int bytes, int err)
 {
     mtx_unlock(&pipe->mutex);
-    errno = bytes > 0 ? 0 : EINTR;
+    errno = bytes > 0 ? 0 : err;
     return bytes > 0 ? bytes : -1;
 }
 
@@ -137,7 +137,7 @@ int pipe_write(inode_t *ino, const char *buf, size_t len, xoff_t off, int flags)
             if (pipe_grow(pipe) == 0)
                 continue;
             if (cnd_wait_intr(&pipe->wr_cond, &pipe->mutex, NULL) == EINTR)
-                return pipe_interrupted(pipe, 0);
+                return pipe_stopped(pipe, 0, EINTR);
         }
     }
     while (len > 0) {
@@ -157,10 +157,14 @@ int pipe_write(inode_t *ino, const char *buf, size_t len, xoff_t off, int flags)
                 continue;
             cnd_broadcast(&pipe->rd_cond);
             if (cnd_wait_intr(&pipe->wr_cond, &pipe->mutex, NULL) == EINTR)
-                return pipe_interrupted(pipe, bytes);
+                return pipe_stopped(pipe, bytes, EINTR);
             continue;
         }
-        memcpy(pipe->wpen, buf, cap);
+        if (io_copy_in(pipe->wpen, buf, cap, flags) != 0) {
+            int err = errno;
+            cnd_broadcast(&pipe->rd_cond);
+            return pipe_stopped(pipe, bytes, err);
+        }
         pipe->wpen += cap;
         pipe->avail += cap;
         len -= cap;
@@ -196,7 +200,7 @@ int pipe_read(inode_t *ino, char *buf, size_t len, xoff_t off, int flags)
         }
         while (len > pipe->avail && !pipe->hangup) {
             if (cnd_wait_intr(&pipe->rd_cond, &pipe->mutex, NULL) == EINTR)
-                return pipe_interrupted(pipe, 0);
+                return pipe_stopped(pipe, 0, EINTR);
         }
     }
     while (len > 0) {
@@ -208,10 +212,14 @@ int pipe_read(inode_t *ino, char *buf, size_t len, xoff_t off, int flags)
                 break;
             cnd_broadcast(&pipe->wr_cond);
             if (cnd_wait_intr(&pipe->rd_cond, &pipe->mutex, NULL) == EINTR)
-                return pipe_interrupted(pipe, bytes);
+                return pipe_stopped(pipe, bytes, EINTR);
             continue;
         }
-        memcpy(buf, pipe->rpen, cap);
+        if (io_copy_out(buf, pipe->rpen, cap, flags) != 0) {
+            int err = errno; // Nothing is lost, it can be read again
+            cnd_broadcast(&pipe->wr_cond);
+            return pipe_stopped(pipe, bytes, err);
+        }
         pipe->rpen += cap;
         pipe->avail -= cap;
         len -= cap;
@@ -279,7 +287,8 @@ fl_ops_t pipe_ops = {
     .read = pipe_read,
     .write = pipe_write,
     .usage = pipe_usage,
-    .destroy = pipe_destroy
+    .destroy = pipe_destroy,
+    .user = true,
 };
 
 fl_ops_t chr_ops = {

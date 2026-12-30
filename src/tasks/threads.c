@@ -52,27 +52,28 @@ _Noreturn void task_usermode(task_params_t *info)
     void *start = info->func;
     void *stack = (void *)vmsp_map(__current->vmsp, 0, _Mib_, NULL, 0, VMA_STACK | VM_RW);
     __current->ustack = (size_t)stack;
-    void *base = ADDR_OFF(stack, _Mib_ - PAGE_SIZE - info->len);
-    if (stack == NULL || vmsp_check(__current->vmsp, base, PAGE_SIZE + info->len, VM_WR) != 0) {
-        task_params_free(info);
-        task_abort(SIGKILL, true); // No memory to start
+    size_t *args = NULL;
+    if (stack != NULL) {
+        stack = ADDR_OFF(stack, _Mib_ - sizeof(size_t));
+        args = ADDR_PUSH(stack, ALIGN_UP(info->len, sizeof(void *)));
     }
-    stack = ADDR_OFF(stack, _Mib_ - sizeof(size_t));
-    size_t *args = ADDR_PUSH(stack, ALIGN_UP(info->len, sizeof(void *)));
-    memcpy(args, info->params, info->len);
-    if (info->start) {
-        // Replace the positions by addresses, see task_params()
-        size_t *str = &args[3];
-        args[1] = (size_t)str;
-        for (; *str != 0; ++str)
-            *str = (size_t)&args[*str];
-        args[2] = (size_t)++str;
-        for (; *str != 0; ++str)
-            *str = (size_t)&args[*str];
+    if (info->start && stack != NULL) {
+        // Replace the positions by addresses on this stack, see task_params()
+        size_t idx = 3;
+        info->params[1] = (size_t)&args[idx];
+        for (; info->params[idx] != 0; ++idx)
+            info->params[idx] = (size_t)&args[info->params[idx]];
+        info->params[2] = (size_t)&args[++idx];
+        for (; info->params[idx] != 0; ++idx)
+            info->params[idx] = (size_t)&args[info->params[idx]];
     }
-    ADDR_PUSH(stack, sizeof(void *));
 
+    // The other threads can already see this stack
+    int ret = stack != NULL ? copy_to_user(args, info->params, info->len) : -1;
+    ADDR_PUSH(stack, sizeof(void *));
     task_params_free(info);
+    if (ret != 0)
+        task_abort(SIGKILL, true); // No memory to start
 
     kprintf(-1, "Task.%d] Going usermode\n", __current->pid);
     // vmsp_display(NULL);

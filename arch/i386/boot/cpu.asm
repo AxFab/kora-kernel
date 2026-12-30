@@ -171,6 +171,38 @@ cpu_halt:
 
 
 ; -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
+; int cpu_copy_user(void *dst, const void *src, size_t len)
+; The only code of the kernel which reads or writes the memory of an application.
+; Between `start` and `end` a page fault which can't be handled continues on
+; `fault`, see x86_pgflt(). It returns zero, or -1 if a page is missing.
+global cpu_copy_user, cpu_copy_user_start, cpu_copy_user_end, cpu_copy_user_fault
+cpu_copy_user:
+    push esi
+    push edi
+    mov edi, [esp + 12]
+    mov esi, [esp + 16]
+    mov edx, [esp + 20]
+    cld
+    mov ecx, edx
+    shr ecx, 2
+    and edx, 3
+cpu_copy_user_start:
+    rep movsd ; An aligned integer is copied at once, as required by the futexes
+    mov ecx, edx
+    rep movsb
+cpu_copy_user_end:
+    xor eax, eax
+    pop edi
+    pop esi
+    ret
+cpu_copy_user_fault:
+    mov eax, -1
+    pop edi
+    pop esi
+    ret
+
+
+; -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
 global cpu_usermode
 cpu_usermode:
     cli

@@ -199,8 +199,8 @@ void fpu_init(fpu_state_t *state, bool inherit);
 void fpu_save(fpu_state_t *state);
 void fpu_load(const fpu_state_t *state);
 /* Around a signal handler, on the memory of the application */
-void fpu_push(void *ptr);
-void fpu_pull(const void *ptr);
+int fpu_push(void *ptr);
+int fpu_pull(const void *ptr);
 
 
 // int task_fork(const char *name, void *func, void *arg, int flags);

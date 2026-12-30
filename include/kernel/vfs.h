@@ -89,6 +89,7 @@ enum {
 
     IO_NOBLOCK = (1 << 2), // read or write should not block
     IO_ATOMIC = (1 << 3), // complete operation or nothing
+    IO_USER = (1 << 4), // the buffer is on the application, use io_copy_in() and io_copy_out()
 
     FD_RDONLY = (1 << 5),
 };
@@ -229,6 +230,10 @@ struct fl_ops {
     void(*usage)(inode_t *ino, int flgas, int use);
     // int (*fcntl)(inode_t *ino, int cmd, void **args);
     void(*destroy)(inode_t *ino);
+
+    /* The operations handle IO_USER. The others only receive buffers of the kernel,
+     * sys_read() and sys_write() do a copy: at most a page for each call. */
+    bool user;
 };
 
 
@@ -246,6 +251,8 @@ int vfs_read(inode_t *ino, char *buf, size_t size, xoff_t off, int flags);
 int vfs_write(inode_t *ino, const char *buf, size_t size, xoff_t off, int flags);
 int vfs_truncate(inode_t *ino, xoff_t off);
 int vfs_ioctl(inode_t *ino, int cmd, void **args);
+int io_copy_in(void *dst, const char *buf, size_t len, int flags);
+int io_copy_out(char *buf, const void *src, size_t len, int flags);
 int vfs_access(inode_t *ino, user_t *user, int flags);
 inode_t *vfs_open_inode(inode_t *ino);
 void vfs_close_inode(inode_t *ino);

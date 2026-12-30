@@ -95,21 +95,28 @@ static void scall_print(task_t *task)
     irq_enable();
 }
 
-/* Show the first characters of a string given by an application */
-static void scall_log_str(task_t *task, const char *str)
+/* Show the first characters of a string given by an application, or returns -1 if
+ * it can't be read */
+static int scall_log_str(task_t *task, const char *str)
 {
+    char text[SC_STR_MAX + 1];
+    long count = strncpy_from_user(text, str, SC_STR_MAX + 1);
+    if (count < 0)
+        return -1;
+
     char buf[SC_STR_MAX + 6];
     int i, len = 0;
     buf[len++] = '"';
-    for (i = 0; i < SC_STR_MAX && str[i] != '\0'; ++i)
-        buf[len++] = str[i] >= ' ' && str[i] < 0x7f ? str[i] : '.';
+    for (i = 0; i < SC_STR_MAX && i < count; ++i)
+        buf[len++] = text[i] >= ' ' && text[i] < 0x7f ? text[i] : '.';
     buf[len++] = '"';
-    if (i == SC_STR_MAX && str[i] != '\0') {
+    if (count > SC_STR_MAX) {
         memcpy(&buf[len], "...", 3);
         len += 3;
     }
     buf[len] = '\0';
     scall_log(task, buf);
+    return 0;
 }
 
 static void scall_log_arg(task_t *task, char type, long arg)
@@ -129,10 +136,8 @@ static void scall_log_arg(task_t *task, char type, long arg)
         snprintf(tmp, 16, "%ld", arg);
         break;
     case ARG_STR:
-        if (arg != 0 && vmsp_check_str(task->vmsp, (char *)arg, 4096) == 0) {
-            scall_log_str(task, (char *)arg);
+        if (arg != 0 && scall_log_str(task, (char *)arg) == 0)
             return;
-        }
         // Not a valid string, show the address
         /* fall through */
     case ARG_PTR:
@@ -191,7 +196,7 @@ static void scall_leave(task_t *task, syscall_info_t *info, long *args, long ret
 
 long irq_syscall(unsigned no, long a1, long a2, long a3, long a4, long a5)
 {
-    might_sleep();
+    assert(can_sleep());
 
     task_t *task = __current;
     syscall_info_t *info = NULL;
@@ -213,10 +218,10 @@ long irq_syscall(unsigned no, long a1, long a2, long a3, long a4, long a5)
         scall_enter(task, info, args);
 #endif
 
-    might_sleep();
+    assert(can_sleep());
     errno = 0;
     long ret = info->scall(a1, a2, a3, a4, a5);
-    might_sleep();
+    assert(can_sleep());
 
 #ifndef NDEBUG
     if (strace) {

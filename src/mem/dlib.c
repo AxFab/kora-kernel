@@ -130,7 +130,7 @@ dlproc_t *dlib_proc()
 
 int dlib_destroy(dlproc_t *proc)
 {
-    might_sleep();
+    assert(can_sleep());
     while (proc->libs.count_ > 0) {
         dlib_t *lib = ll_dequeue(&proc->libs, dlib_t, node);
         dlib_clean(proc, lib);
@@ -146,7 +146,7 @@ int dlib_destroy(dlproc_t *proc)
 
 dlib_t *dlib_create(const char *name, inode_t *ino)
 {
-    might_sleep();
+    assert(can_sleep());
     dlib_t *lib = kalloc(sizeof(dlib_t));
     mtx_init(&lib->mtx, mtx_plain);
     splock_init(&lib->lock);
@@ -188,7 +188,7 @@ static void dlib_free_pages(dlib_t *lib)
 
 void dlib_clean(dlproc_t *proc, dlib_t *lib)
 {
-    might_sleep();
+    assert(can_sleep());
     if (hmp_get(&proc->libs_map, lib->name, strlen(lib->name)) == lib)
         hmp_remove(&proc->libs_map, lib->name, strlen(lib->name));
 

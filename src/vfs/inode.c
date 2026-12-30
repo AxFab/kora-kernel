@@ -66,7 +66,7 @@ void vfs_close_inode(inode_t *ino)
     if (ino == NULL)
         return;
 
-    might_sleep();
+    assert(can_sleep());
     device_t *device = ino->dev;
     splock_lock(&device->lock);
     // if (ino->type == FL_BLK || ino->type == FL_CHR || ino->dev->no == 1)
@@ -140,7 +140,7 @@ static inode_t *vfs_open_change(fs_anchor_t *fsanchor, const char *name, user_t 
         return NULL;
     }
     *pdir = dir;
-    might_sleep();
+    assert(can_sleep());
     return ino;
 }
 

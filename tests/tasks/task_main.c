@@ -106,7 +106,10 @@ void kunmap(void *addr, size_t len) { }
 
 const char *ksymbol(size_t ptr, char *buf, size_t len) { return buf; }
 
-int vmsp_check(vmsp_t *vmsp, const void *ptr, size_t len, int flags) { return 0; }
+// The applications are not real, so their memory is the one of this program
+int copy_from_user(void *buf, const void *ptr, size_t len) { memcpy(buf, ptr, len); return 0; }
+
+int copy_to_user(void *ptr, const void *buf, size_t len) { memcpy(ptr, buf, len); return 0; }
 
 int vmsp_unmap(vmsp_t *vmsp, size_t base, size_t length) { return 0; }
 

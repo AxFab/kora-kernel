@@ -136,7 +136,7 @@ void *memcpy32(void *dest, void *src, size_t lg);
 void *memset32(void *dest, uint32_t val, size_t lg);
 
 void stackdump(size_t frame);
-void might_sleep(void);
+bool can_sleep(void);
 
 void kdump(const void *, int);
 void kdump2(const void *buf, int len);

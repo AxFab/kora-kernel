@@ -88,7 +88,7 @@ void vfs_scavenge(int max)
 {
     if (max <= 0)
         max = INT_MAX;
-    might_sleep();
+    assert(can_sleep());
     splock_lock(&__vfs_share->fnode_lock);
     while (max-- > 0) {
         fnode_t *node = ll_dequeue(&__vfs_share->fnode_llru, fnode_t, nlru);
@@ -269,7 +269,7 @@ int vfs_mkdir(fs_anchor_t *fsanchor, const char *name, user_t *user, int mode)
         errno = EPERM;
     else if (dir != NULL) {
         errno = 0;
-        might_sleep();
+        assert(can_sleep());
         inode_t *ino = dir->ops->mkdir(dir, node->name, mode & (~fsanchor->umask & 07777), user);
         if (ino != NULL) {
             ret = 0;
@@ -502,7 +502,7 @@ int vfs_link(fs_anchor_t *fsanchor, const char *name, user_t *user, const char *
         errno = EXDEV;
     else if (dir != NULL) {
         errno = 0;
-        might_sleep();
+        assert(can_sleep());
         ret = dir->ops->link(dir, node->name, ino);
         if (ret == 0)
             vfs_resolve(node, ino);
@@ -535,7 +535,7 @@ int vfs_symlink(fs_anchor_t *fsanchor, const char *name, user_t *user, const cha
         errno = ENOSYS;
     else if (dir != NULL) {
         errno = 0;
-        might_sleep();
+        assert(can_sleep());
         inode_t *ino = dir->ops->symlink(dir, node->name, user, path);
         if (ino != NULL) {
             ret = 0;
@@ -628,7 +628,7 @@ int vfs_rename(fs_anchor_t *fsanchor, const char *src, const char *dest, user_t 
     mtx_lock(&dir_s->dev->dual_lock);
     mtx_lock(&fdst->mtx);
     mtx_lock(&fsrc->mtx);
-    might_sleep();
+    assert(can_sleep());
     errno = ENOENT;
     if (fsrc->mode == FN_OK) {
         errno = 0;

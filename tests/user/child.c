@@ -469,7 +469,7 @@ static int do_tty()
 
 /* Take all the memory. A system call gives an error when there is none left, but
  * then the program can only be killed. */
-static int do_full()
+static int do_full(const char *program)
 {
     const int size = 1 << 20;
     char *blocks[100];
@@ -479,11 +479,27 @@ static int do_full()
         if ((long)blocks[count] == -1)
             return 1;
     }
-    int fd = open("/null", O_RDONLY);
+
+    /* The last pages (more than those kept for the kernel) are taken by the reads */
+    struct resources res;
     int i = 0;
-    do
-        ret = read(fd, blocks[i++], size);
-    while (ret == 0 && i < count);
+    while (resources(&res) == 0 && res.pages_free > res.pages_total / 32 + 600 && i < count) {
+        for (int j = 0; j < size; j += 4096)
+            blocks[i][j] = 1;
+        i++;
+    }
+    int fd = open(program, O_RDONLY);
+    int off = 0;
+    do {
+        xtime_t start = 0;
+        syscall(SYS_SEEK, fd, (long)&start, 0, 0, 0);
+        ret = read(fd, blocks[i] + off, 5 * 4096);
+        off += 5 * 4096;
+        if (off + 5 * 4096 > size) {
+            off = 0;
+            i++;
+        }
+    } while (ret > 0 && i < count);
     if (ret != -1 || sys_errno != ENOMEM)
         return 2;
     for (; i < count; ++i) {
@@ -491,6 +507,135 @@ static int do_full()
             blocks[i][j] = 1;
     }
     return 3;
+}
+
+/* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
+
+#define RACE_SIZE 0x8000
+#define RACE_COUNT 12
+
+/* A thread gives this memory to the kernel, while another one unmaps it */
+static char *race_area;
+static char race_mode;
+static const char *race_program;
+static volatile int race_ready;
+static volatile int race_stop;
+static volatile int race_error;
+
+/* The kernel must do what we asked or answer with an error, nothing else */
+static int race_result(long ret, int other)
+{
+    if (ret == -1 && sys_errno != EFAULT && sys_errno != other)
+        race_error = sys_errno;
+    return ret != -1;
+}
+
+/* Take back all what was written on a pipe */
+static void race_pipe(int *fds, char *area)
+{
+    static char buf[6000];
+    long left = write(fds[1], area, sizeof(buf));
+    race_result(left, EFAULT);
+    while (left > 0) {
+        long len = read(fds[0], area + 0x4000, left);
+        if (!race_result(len, EFAULT))
+            len = read(fds[0], buf, left);
+        if (len <= 0)
+            race_error = -1;
+        left = len <= 0 ? 0 : left - len;
+    }
+}
+
+static void race_exit(long value)
+{
+    exit(value & 0);
+}
+
+static void race_calls(long value)
+{
+    int fds[2], pair[2];
+    int zero = open("/zero", O_RDONLY);
+    int file = open(race_program, O_RDONLY);
+    int tty = open("/ptmx", O_RDWR);
+    pipe(fds);
+    race_ready = 1;
+    int count = race_mode == 'a' ? RACE_COUNT / 3 : RACE_COUNT;
+    for (int i = 0; i < count; ++i) {
+        char *area = race_area + i % 8 * 4096;
+        long ret;
+        switch (race_mode) {
+        case 'r': /* Through a buffer of the kernel, or through the block cache */
+            race_result(read(zero, race_area, RACE_SIZE), EFAULT);
+            syscall(SYS_SEEK, file, (long)area, 0, 0, 0);
+            race_result(read(file, race_area, RACE_SIZE), EFAULT);
+            break;
+        case 'p':
+            race_pipe(fds, race_area);
+            break;
+        case 'f':
+            race_result(futex_wait((int *)area, 0, 1), ETIMEDOUT);
+            race_result(futex_wake((int *)area, 1), EFAULT);
+            break;
+        case 'i':
+            race_result(fcntl(tty, TCGETS, (long)area), EFAULT);
+            race_result(fcntl(tty, TIOCSWINSZ, (long)area), EFAULT);
+            race_result(syscall(SYS_GINFO, SNFO_RESOURCES, (long)area, 4096, 0, 0), EFAULT);
+            race_result(syscall(SYS_XTIME, 0, (long)area, 0, 0, 0), EFAULT);
+            race_result(syscall(SYS_SIGACTION, SIGUSR1, 0, (long)area, 0, 0), EFAULT);
+            race_result(syscall(SYS_SIGPROCMASK, SIG_BLOCK, (long)area, (long)area + 8, 0, 0), EFAULT);
+            break;
+        case 'o':
+            ret = open(area, O_RDONLY);
+            if (race_result(ret, ENOENT))
+                close(ret);
+            race_result(syscall(SYS_FSTAT, (long)race_program, (long)area, 0, 0, 0), EFAULT);
+            ret = opendir("/");
+            race_result(syscall(SYS_READDIR, ret, (long)area, 4096, 0, 0), EFAULT);
+            close(ret);
+            break;
+        case 'd': /* A failure must not keep the descriptors */
+            if (race_result(pipe((int *)area), EFAULT)) {
+                close(fds[1] + 1);
+                close(fds[1] + 2);
+            }
+            break;
+        case 't':
+            ret = syscall(SYS_THREAD, 0, (long)race_exit, (long)area, 4096, 0);
+            if (race_result(ret, EFAULT))
+                wait(ret, 0, 0);
+            break;
+        case 'a': {
+            const char *args[] = { "exit", area, 0 };
+            int streams[] = { 0, 1, 1 };
+            ret = spawn_env(race_program, args, (const char **)area, streams);
+            if (race_result(ret, EFAULT))
+                wait(ret, 0, 0);
+            break;
+        }
+        }
+    }
+    if (race_mode == 'd' && (pipe(pair) != 0 || pair[0] != fds[1] + 1))
+        race_error = -2;
+    race_stop = 1;
+    exit(0);
+}
+
+static int do_race(const char *mode, const char *program)
+{
+    race_mode = mode[0];
+    race_program = program;
+    race_area = mmap(RACE_SIZE);
+    if (thread(race_calls, 0) <= 0)
+        return -3;
+    /* Else its stack could take the place of what we unmap */
+    while (!race_ready)
+        sleep_us(MSEC);
+    while (!race_stop) {
+        munmap(race_area, RACE_SIZE);
+        if (mmap_at(race_area, RACE_SIZE, MAP_FIXED | MAP_ANONYMOUS | PROT_READ | PROT_WRITE, -1, 0) != race_area)
+            return -4;
+    }
+    return race_error;
 }
 
 int main(int argc, char **argv)
@@ -532,8 +677,10 @@ int main(int argc, char **argv)
         return do_threads();
     else if (equals(mode, "signal"))
         return do_signal(argv[2], argv[0]);
+    else if (equals(mode, "race"))
+        return do_race(argv[2], argv[0]);
     else if (equals(mode, "full"))
-        return do_full();
+        return do_full(argv[0]);
     else if (equals(mode, "futex"))
         return do_futex(argv[0], equals(argv[2], "shared"));
     else

@@ -223,18 +223,6 @@ Files: `src/core/scall_*.c`, `src/vfs/fnode.c`.
 
 ---
 
-### SEC-2 — Memory of an application changed during a system call
-
-`vmsp_check()` runs at the start of a system call, then the kernel uses the
-pointer directly. Another thread of the process can unmap this memory in the
-meantime: the kernel faults, the task is stopped where it was, and its resources
-are lost with the locks it had. Every access should go through a pair of
-functions (as `copy_from_user`) which give `EFAULT` when the page is missing.
-
-Files: `src/core/scall_*.c`, `src/tasks/clock.c`, `src/vfs/pipe.c`, `arch/i386/boot/irq.c`.
-
----
-
 ## Architecture / Portability
 
 ### ARCH-1 — x86_64 and arm64 ports are stubs

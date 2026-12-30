@@ -146,27 +146,31 @@ void fpu_load(const fpu_state_t *state)
         asm volatile("fnclex; frstor (%0)" : : "r"(area) : "memory");
 }
 
-/* Copy the registers of the current task to its stack, to run a signal handler
- * which starts with clean ones */
-void fpu_push(void *ptr)
+/* Copy the registers of the current task to the stack of its application, to run a
+ * signal handler which starts with clean ones. Returns -1 if it's not possible. */
+int fpu_push(void *ptr)
 {
     fpu_state_t state;
     memset(&state, 0, sizeof(state));
     fpu_save(&state);
     // The copy might wait for a page, so for another task
     fpu_load(&state);
-    memcpy(ptr, fpu_area(&state), FPU_AREA_SIZE);
+    if (copy_to_user(ptr, fpu_area(&state), FPU_AREA_SIZE) != 0)
+        return -1;
     fpu_init(&state, false);
     fpu_load(&state);
+    return 0;
 }
 
 /* Take back those registers. The application might have changed them. */
-void fpu_pull(const void *ptr)
+int fpu_pull(const void *ptr)
 {
     fpu_state_t state;
     uint32_t *area = (uint32_t *)fpu_area(&state);
-    memcpy(area, ptr, FPU_AREA_SIZE);
+    if (copy_from_user(area, ptr, FPU_AREA_SIZE) != 0)
+        return -1;
     if (has_fxsr)
         area[FX_MXCSR] &= mxcsr_mask;
     fpu_load(&state);
+    return 0;
 }

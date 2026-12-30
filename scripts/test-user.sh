@@ -18,7 +18,7 @@
 #   -s          Skip the build of the kernel
 #   -v          Show all the log of the kernel
 #   -c CPUS     Number of processors, from 1 to 4 (default: 2)
-#   -t SECONDS  Stop QEMU after this delay (default: 180)
+#   -t SECONDS  Stop QEMU after this delay (default: 300)
 #
 # The leak tests print a line '[LEAK]' with what the kernel didn't release.
 #
@@ -32,7 +32,7 @@ CROSS="/i386-kora/bin/i386-kora-"
 OUT="build/user"
 SKIP=false
 VERBOSE=false
-DELAY=180
+DELAY=300
 CPUS=2
 
 while getopts "svc:t:h" opt; do

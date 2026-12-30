@@ -143,7 +143,7 @@ void *kmap(size_t len, void *obj, xoff_t off, int flags)
     if (getter == 0) {
         mp = kmap_new(access | type, NULL, 0, len, _valloc(len));
     } else if (getter == 1) {
-        might_sleep();
+        assert(can_sleep());
         mp = kmap_search(obj, off, len, access & 7);
         if (mp != NULL)
             return mp->ptr;
@@ -178,7 +178,7 @@ void *kmap(size_t len, void *obj, xoff_t off, int flags)
 
 void kunmap(void *addr, size_t len)
 {
-    // might_sleep();
+    // assert(can_sleep());
     atomic_dec(&kmapCount);
     map_page_t *mp = bbtree_search_eq(&map_tree, (size_t)addr, map_page_t, node);
     assert(mp != NULL);
@@ -218,7 +218,7 @@ void kunmap(void *addr, size_t len)
     }
 
     free(mp);
-    // might_sleep();
+    // assert(can_sleep());
 }
 
 page_t page_new_kmap_stub()

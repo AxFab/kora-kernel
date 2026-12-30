@@ -28,27 +28,62 @@
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
+/* Replace several strings of the application by copies. Some might be NULL. */
+static int strings_from_user(const char **strings, int count)
+{
+    for (int i = 0; i < count; ++i) {
+        if (strings[i] == NULL)
+            continue;
+        strings[i] = strdup_from_user(strings[i], SYS_PATH_MAX);
+        if (strings[i] == NULL) {
+            int err = errno;
+            while (i-- > 0) {
+                if (strings[i] != NULL)
+                    kfree((void *)strings[i]);
+            }
+            errno = err;
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int strings_free(const char **strings, int count, int ret)
+{
+    int err = errno;
+    for (int i = 0; i < count; ++i) {
+        if (strings[i] != NULL)
+            kfree((void *)strings[i]);
+    }
+    errno = err;
+    return ret;
+}
+
 long sys_fstat(const char *path, struct filemeta *meta, int flags)
 {
-    if (vmsp_check_str(__current->vmsp, path, 4096) != 0)
-        return -1;
-    if (vmsp_check(__current->vmsp, meta, sizeof(struct filemeta), VM_WR) != 0)
+    char *name = strdup_from_user(path, SYS_PATH_MAX);
+    if (name == NULL)
         return -1;
 
-    inode_t *ino = vfs_search_ino(__current->fsa, path, __current->user, true);
+    inode_t *ino = vfs_search_ino(__current->fsa, name, __current->user, true);
+    int err = errno;
+    kfree(name);
+    errno = err;
     if (ino == NULL)
         return -1;
 
-    meta->ino = ino->no;
-    meta->ftype = ino->type;
-    meta->size = ino->length;
-    meta->ctime = ino->ctime;
-    meta->mtime = ino->mtime;
-    meta->atime = ino->atime;
-    meta->btime = ino->btime;
+    struct filemeta copy;
+    memset(&copy, 0, sizeof(copy));
+    copy.ino = ino->no;
+    copy.ftype = ino->type;
+    copy.size = ino->length;
+    copy.ctime = ino->ctime;
+    copy.mtime = ino->mtime;
+    copy.atime = ino->atime;
+    copy.btime = ino->btime;
     vfs_close_inode(ino);
     errno = 0;
-    return 0;
+    return copy_to_user(meta, &copy, sizeof(copy));
 }
 
 
@@ -56,7 +91,7 @@ long sys_fstat(const char *path, struct filemeta *meta, int flags)
 
 long sys_pipe(int *fds, int flags)
 {
-    if (vmsp_check(__current->vmsp, fds, 2 * sizeof(int), VM_WR) != 0)
+    if (check_user(fds, 2 * sizeof(int), VM_WR) != 0)
         return -1;
 
     if (page_require(1) != 0)
@@ -80,35 +115,33 @@ long sys_pipe(int *fds, int flags)
         errno = EMFILE;
         return -1;
     }
-    fds[0] = rd;
-    fds[1] = wr;
+    int pair[] = { rd, wr };
+    if (copy_to_user(fds, pair, sizeof(pair)) != 0) {
+        int err = errno;
+        resx_remove(__current->fset, rd);
+        resx_remove(__current->fset, wr);
+        errno = err;
+        return -1;
+    }
     return 0;
 }
 
 int sys_mount(const char *device, const char *dir, const char *fstype, const char *options, int flags)
 {
-    if (device && vmsp_check_str(__current->vmsp, device, 4096) != 0)
+    const char *args[] = { device, dir, fstype, options };
+    if (dir == NULL || fstype == NULL) {
+        errno = EFAULT;
         return -1;
-    if (vmsp_check_str(__current->vmsp, dir, 4096) != 0)
-        return -1;
-    if (vmsp_check_str(__current->vmsp, fstype, 4096) != 0)
-        return -1;
-    if (options && vmsp_check_str(__current->vmsp, options, 4096) != 0)
+    }
+    if (strings_from_user(args, 4) != 0)
         return -1;
 
-    int ret = vfs_mount(__current->fsa, device, fstype, dir, NULL, options ? options : "");
-    return ret;
+    int ret = vfs_mount(__current->fsa, args[0], args[2], args[1], NULL, args[3] ? args[3] : "");
+    return strings_free(args, 4, ret);
 }
 
-int sys_mkfs(const char *device, const char *fstype, const char *options, int flags)
+static int format_device(const char *device, const char *fstype, const char *options)
 {
-    if (vmsp_check_str(__current->vmsp, device, 4096) != 0)
-        return -1;
-    if (vmsp_check_str(__current->vmsp, fstype, 4096) != 0)
-        return -1;
-    if (options && vmsp_check_str(__current->vmsp, options, 4096) != 0)
-        return -1;
-
     inode_t* blk = vfs_search_ino(__current->fsa, device, NULL, true);
     if (blk == NULL)
         return -1; // "Unable to find the device\n"
@@ -125,4 +158,17 @@ int sys_mkfs(const char *device, const char *fstype, const char *options, int fl
     vfs_close_inode(blk);
     errno = err;
     return ret;
+}
+
+int sys_mkfs(const char *device, const char *fstype, const char *options, int flags)
+{
+    const char *args[] = { device, fstype, options };
+    if (device == NULL || fstype == NULL) {
+        errno = EFAULT;
+        return -1;
+    }
+    if (strings_from_user(args, 3) != 0)
+        return -1;
+    int ret = format_device(args[0], args[1], args[2]);
+    return strings_free(args, 3, ret);
 }

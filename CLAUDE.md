@@ -269,9 +269,22 @@ spaces.
   Parses ELF, resolves symbols against the kernel symbol table, rebases
   sections into the target address space.  Used for both kernel modules
   (`.ko` files) and userspace ELF executables.
-- **`mcheck.c`** — Checks what an application gives to a system call
-  (`vmsp_check()`, `vmsp_check_str()`, `vmsp_check_strarray()`).  Every
-  `sys_*` handler must use those before using a pointer; the error is `EFAULT`.
+- **`mcheck.c`** — Access to the memory of an application:
+  `copy_from_user()`, `copy_to_user()`, `strncpy_from_user()`,
+  `strdup_from_user()`, and `check_user()` which only looks at the rights.
+  The kernel **never** uses a pointer of an application by another way, even
+  after a check: another thread can unmap this memory at any time.
+  - A page fault during the copy (`cpu_copy_user()` in `cpu.asm`, resumed by
+    `x86_pgflt()`) makes it return -1 with `EFAULT` or `ENOMEM`.
+  - Read each value only once, and check the copy: it can change.
+  - A copy might wait for a page, so never with a spin-lock.  A mutex is fine.
+    `copy_from_user()` is accepted with one, but fails if the page isn't loaded
+    (`futex_wait()` loads it without the lock, then tries again).
+  - Release what was created if the last `copy_to_user()` fails (`sys_pipe()`).
+  - `sys_read()` and `sys_write()` give a copy (one page at most) to the drivers.
+    With `fl_ops_t::user` they give the buffer of the application itself and the
+    flag `IO_USER`: use `io_copy_in()` / `io_copy_out()` (`block.c`, `pipe.c`).
+  - `vmsp_check()` loads the pages of a range, the kernel uses it on its modules.
 - **`memory.c`** — `memory_initialize()` / `memory_sweep()` / `memory_info()`.
 
 Key types: `vmsp_t` (address space), `vma_t` (mapped region),

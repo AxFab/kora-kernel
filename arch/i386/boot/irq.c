@@ -129,12 +129,16 @@ struct x86iret {
 
 /* What we write on the stack of an application to run a handler. At the end it
  * returns to the restorer, which calls SYS_SIGRETURN to put all this back. */
-struct x86sigframe {
+struct x86sigregs {
     uint32_t restorer; // Return address of the handler
     uint32_t signum; // Its parameter
     uint32_t mask;
     uint32_t edi, esi, ebp, ebx, edx, ecx, eax;
     uint32_t eip, eflags, esp;
+};
+
+struct x86sigframe {
+    struct x86sigregs regs;
     uint8_t fpu[FPU_AREA_SIZE];
 };
 
@@ -171,25 +175,26 @@ static void signal_handle(regs_t *regs, uint32_t *back, const uint32_t *restart)
         // As for any function call, the stack is aligned before the return address
         size_t top = (iret->esp - sizeof(struct x86sigframe)) & ~15;
         struct x86sigframe *frame = (struct x86sigframe *)(top - sizeof(uint32_t));
-        if (vmsp_check(__current->vmsp, frame, sizeof(*frame), VM_WR) != 0) {
+        struct x86sigregs copy = {
+            .restorer = (uint32_t)action.restorer,
+            .signum = signum,
+            .mask = mask,
+            .edi = regs->edi,
+            .esi = regs->esi,
+            .ebp = regs->frame,
+            .ebx = regs->ebx,
+            .edx = regs->edx,
+            .ecx = regs->ecx,
+            .eax = regs->eax,
+            .eip = iret->eip,
+            .eflags = iret->eflags,
+            .esp = iret->esp,
+        };
+        if (copy_to_user(&frame->regs, &copy, sizeof(copy)) != 0 || fpu_push(frame->fpu) != 0) {
             // The stack is full, or lost
             signal_return(~0u);
             signal_fault(SIGSEGV);
         }
-        frame->restorer = (uint32_t)action.restorer;
-        frame->signum = signum;
-        frame->mask = mask;
-        frame->edi = regs->edi;
-        frame->esi = regs->esi;
-        frame->ebp = regs->frame;
-        frame->ebx = regs->ebx;
-        frame->edx = regs->edx;
-        frame->ecx = regs->ecx;
-        frame->eax = regs->eax;
-        frame->eip = iret->eip;
-        frame->eflags = iret->eflags;
-        frame->esp = iret->esp;
-        fpu_push(frame->fpu);
         iret->eip = (uint32_t)action.handler;
         iret->esp = (uint32_t)frame;
         iret->eflags &= ~(x86_EFLAGS_DF | x86_EFLAGS_TF);
@@ -201,23 +206,23 @@ static void signal_restore(regs_t *regs)
 {
     // The return address has already been used
     struct x86sigframe *frame = (struct x86sigframe *)(regs->esp - sizeof(uint32_t));
+    struct x86sigregs copy;
     irq_reset(true);
-    if (vmsp_check(__current->vmsp, frame, sizeof(*frame), VM_RD) != 0) {
+    if (copy_from_user(&copy, &frame->regs, sizeof(copy)) != 0 || fpu_pull(frame->fpu) != 0) {
         signal_return(~0u);
         signal_fault(SIGSEGV);
     }
-    regs->edi = frame->edi;
-    regs->esi = frame->esi;
-    regs->frame = frame->ebp;
-    regs->ebx = frame->ebx;
-    regs->edx = frame->edx;
-    regs->ecx = frame->ecx;
-    regs->eax = frame->eax;
-    regs->eip = frame->eip;
-    regs->eflags = (regs->eflags & ~x86_EFLAGS_USER) | (frame->eflags & x86_EFLAGS_USER);
-    regs->esp = frame->esp;
-    fpu_pull(frame->fpu);
-    signal_return(frame->mask);
+    regs->edi = copy.edi;
+    regs->esi = copy.esi;
+    regs->frame = copy.ebp;
+    regs->ebx = copy.ebx;
+    regs->edx = copy.edx;
+    regs->ecx = copy.ecx;
+    regs->eax = copy.eax;
+    regs->eip = copy.eip;
+    regs->eflags = (regs->eflags & ~x86_EFLAGS_USER) | (copy.eflags & x86_EFLAGS_USER);
+    regs->esp = copy.esp;
+    signal_return(copy.mask);
 }
 
 void x86_fault(int no, regs_t *regs)
@@ -250,6 +255,9 @@ void x86_error(int no, int code, regs_t *regs)
     signal_handle(regs, &regs->eip + 1, NULL);
 }
 
+/* The code of cpu_copy_user() */
+extern char cpu_copy_user_start[], cpu_copy_user_end[], cpu_copy_user_fault[];
+
 void x86_pgflt(size_t vaddr, int code, regs_t *regs)
 {
     vmsp_t *vmsp = memory_space_at(vaddr);
@@ -267,16 +275,32 @@ void x86_pgflt(size_t vaddr, int code, regs_t *regs)
             return;
     }
 
+    // A copy with the memory of an application can fail, see copy_from_user()
+    uint32_t *eip = &regs->eip + 1; // After the error code
+    bool copying = (code & x86_PFEC_USR) == 0 && vmsp != __mmu.kspace
+                   && *eip >= (size_t)cpu_copy_user_start && *eip < (size_t)cpu_copy_user_end;
+    if (copying && !can_sleep()) {
+        *eip = (size_t)cpu_copy_user_fault;
+        errno = EFAULT;
+        return;
+    }
+
     // Only the memory of the kernel can be missing while we hold a lock
-    if (vmsp != __mmu.kspace)
-        might_sleep();
+    assert(vmsp == __mmu.kspace || can_sleep());
     int ret = forbidden ? -1 : vmsp_resolve(vmsp, vaddr, missing, write);
-    if (ret != 0 && errno == ENOMEM && (code & x86_PFEC_USR)) {
+    if (ret != 0 && copying) {
+        if (errno != ENOMEM)
+            errno = EFAULT;
+        *eip = (size_t)cpu_copy_user_fault;
+    } else if (ret != 0 && errno == ENOMEM && (code & x86_PFEC_USR)) {
         // It's not the fault of this program, but it can't continue
         irq_fault("Out of memory", SIGKILL, true);
         signal_handle(regs, &regs->eip + 1, NULL);
     } else if (ret != 0) {
         x86fault_t *fault = &x86_exceptions[14];
+        stackdump(15);
+        size_t sp = (size_t)&vaddr - 2 * sizeof(size_t);
+        kdump((void *)sp, (int)(PAGE_SIZE - sp % PAGE_SIZE));
         if ((code & x86_PFEC_USR) == 0)
             vmsp_display(__mmu.kspace);
         if (memory_uspace())

@@ -44,7 +44,7 @@ void sys_exit(int code)
  * asked by its own id. */
 long sys_wait(int pid, struct exitinfo *info, int flags)
 {
-    if (info != NULL && vmsp_check(__current->vmsp, info, sizeof(struct exitinfo), VM_WR) != 0)
+    if (info != NULL && check_user(info, sizeof(struct exitinfo), VM_WR) != 0)
         return -1;
     if (pid == 0 || pid < -1 || (flags & ~WAIT_NOHANG) != 0) {
         errno = EINVAL;
@@ -52,26 +52,27 @@ long sys_wait(int pid, struct exitinfo *info, int flags)
     }
 
     struct exitinfo result;
+    memset(&result, 0, sizeof(result));
     long ret = task_wait(pid, &result, flags);
-    if (ret > 0 && info != NULL)
-        *info = result;
+    if (ret > 0 && info != NULL && copy_to_user(info, &result, sizeof(result)) != 0)
+        return -1;
     return ret;
 }
 
 long sys_sleep(xtime_t *timeout, xtime_t *remain)
 {
-    if (vmsp_check(__current->vmsp, timeout, sizeof(xtime_t), VM_RD) != 0)
+    xtime_t delay;
+    if (copy_from_user(&delay, timeout, sizeof(xtime_t)) != 0)
         return -1;
-    if (remain && vmsp_check(__current->vmsp, remain, sizeof(xtime_t), VM_WR) != 0)
+    if (remain && check_user(remain, sizeof(xtime_t), VM_WR) != 0)
         return -1;
 
-    xtime_t delay = *timeout;
     if (delay <= 0)
         scheduler_switch(TS_READY);
     else {
         xtime_t rest = sleep_timer_intr(delay);
-        if (remain)
-            *remain = rest;
+        if (remain && copy_to_user(remain, &rest, sizeof(xtime_t)) != 0)
+            return -1;
         if (rest > 0) {
             errno = EINTR;
             return -1;
@@ -81,27 +82,25 @@ long sys_sleep(xtime_t *timeout, xtime_t *remain)
     return 0;
 }
 
-/* The value of a futex is read while holding a lock, so it can't wait for the
- * page to be loaded: read it once before. */
+/* Check the address of a futex: it must be a value we can read */
 static int check_futex(int *addr)
 {
-    if (vmsp_check(__current->vmsp, addr, sizeof(int), VM_RD) != 0)
+    int value;
+    if (copy_from_user(&value, addr, sizeof(int)) != 0)
         return -1;
     if ((size_t)addr % sizeof(int) != 0) {
         errno = EINVAL;
         return -1;
     }
-    (void)*(volatile int *)addr;
     return 0;
 }
 
 long sys_futex_wait(int *addr, int val, xtime_t *timeout, int flags)
 {
-    if (check_futex(addr) != 0)
+    xtime_t delay;
+    if (check_futex(addr) != 0 || copy_from_user(&delay, timeout, sizeof(xtime_t)) != 0)
         return -1;
-    if (vmsp_check(__current->vmsp, timeout, sizeof(xtime_t), VM_RD) != 0)
-        return -1;
-    int ret = futex_wait(addr, val, *timeout, flags | FUTEX_INTR);
+    int ret = futex_wait(addr, val, delay, flags | FUTEX_INTR);
     if (ret == 0)
         return 0;
     errno = ret;
@@ -124,25 +123,45 @@ long sys_futex_wake(int *addr, int val)
     return futex_wake(addr, val, 0);
 }
 
+/* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
-long sys_spawn(const char *program, const char **args, const char **envs, int *streams, int flags)
+/* Copy an array of strings, which must end by NULL. The new array and its strings
+ * are written at `*block`, where `*left` bytes are free. */
+static const char **strarray_from_user(const char **array, char **block, size_t *left)
 {
-    if (vmsp_check_str(__current->vmsp, program, 4096) != 0)
-        return -1;
-    if (args != NULL && vmsp_check_strarray(__current->vmsp, args, TASK_PARAMS_MAX) != 0)
-        return -1;
-    if (envs != NULL && vmsp_check_strarray(__current->vmsp, envs, TASK_PARAMS_MAX) != 0)
-        return -1;
-    if (vmsp_check(__current->vmsp, streams, 3 * sizeof(int), VM_RD) != 0)
-        return -1;
-    if (flags & ~(SPW_GROUP | SPW_SIGDFL)) {
-        errno = EINVAL;
-        return -1;
+    const char **copy = (const char **)*block;
+    int count = 0;
+    do {
+        if (*left < sizeof(char *)) {
+            errno = E2BIG;
+            return NULL;
+        }
+        if (copy_from_user(&copy[count], &array[count], sizeof(char *)) != 0)
+            return NULL;
+        *left -= sizeof(char *);
+    } while (copy[count++] != NULL);
+
+    char *text = (char *)&copy[count];
+    for (int i = 0; copy[i] != NULL; ++i) {
+        size_t max = MIN(*left, SYS_PATH_MAX);
+        long len = strncpy_from_user(text, copy[i], max);
+        if (len < 0)
+            return NULL;
+        if ((size_t)len == max) {
+            errno = max < SYS_PATH_MAX ? E2BIG : EINVAL;
+            return NULL;
+        }
+        copy[i] = text;
+        size_t size = MIN(*left, ALIGN_UP((size_t)len + 1, sizeof(char *)));
+        text += size;
+        *left -= size;
     }
+    *block = text;
+    return copy;
+}
 
-    if (page_require(TASK_PAGES) != 0)
-        return -1;
-
+static long spawn_files(const char *program, const char **args, const char **envs, const int *streams, int flags)
+{
     file_t *files[3];
     for (int i = 0; i < 3; ++i) {
         files[i] = resx_open(__current->fset, RESX_FILE, streams[i], (void *)file_open);
@@ -164,20 +183,62 @@ long sys_spawn(const char *program, const char **args, const char **envs, int *s
     return pid != 0 ? (long)pid : -1;
 }
 
+long sys_spawn(const char *program, const char **args, const char **envs, int *streams, int flags)
+{
+    int fds[3];
+    char *name = strdup_from_user(program, SYS_PATH_MAX);
+    if (name == NULL)
+        return -1;
+
+    long ret = -1;
+    size_t left = TASK_PARAMS_MAX;
+    char *block = NULL;
+    if (copy_from_user(fds, streams, sizeof(fds)) != 0)
+        goto end;
+    if (flags & ~(SPW_GROUP | SPW_SIGDFL)) {
+        errno = EINVAL;
+        goto end;
+    }
+    if (page_require(TASK_PAGES + TASK_PARAMS_MAX / PAGE_SIZE) != 0)
+        goto end;
+
+    block = kmap(TASK_PARAMS_MAX, NULL, 0, VM_RW);
+    char *next = block;
+    if (args != NULL && (args = strarray_from_user(args, &next, &left)) == NULL)
+        goto end;
+    if (envs != NULL && (envs = strarray_from_user(envs, &next, &left)) == NULL)
+        goto end;
+    ret = spawn_files(name, args, envs, fds, flags);
+
+end:;
+    int err = errno;
+    if (block != NULL)
+        kunmap(block, TASK_PARAMS_MAX);
+    kfree(name);
+    errno = err;
+    return ret;
+}
+
 long sys_thread(const char *name, void *entry, void *params, size_t len, int flags)
 {
-    if (name != NULL && vmsp_check_str(__current->vmsp, name, 4096) != 0)
-        return -1;
-    if (vmsp_check(__current->vmsp, params, len, VM_RD) != 0)
-        return -1;
     if (len > PAGE_SIZE) {
-        errno = E2BIG;
+        errno = check_user(params, len, VM_RD) != 0 ? EFAULT : E2BIG;
         return -1;
     }
     if (page_require(TASK_PAGES) != 0)
         return -1;
 
-    return task_thread(name, entry, params, len, KEEP_FS | KEEP_FSET | KEEP_VM);
+    long ret = -1;
+    char *copy = kalloc(MAX(len, 1));
+    char *label = NULL;
+    if (copy_from_user(copy, params, len) == 0 && (name == NULL || (label = strdup_from_user(name, SYS_PATH_MAX)) != NULL))
+        ret = task_thread(label, entry, copy, len, KEEP_FS | KEEP_FSET | KEEP_VM);
+    int err = errno;
+    if (label != NULL)
+        kfree(label);
+    kfree(copy);
+    errno = err;
+    return ret;
 }
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
@@ -228,14 +289,12 @@ long sys_kill(int pid, int signum, int flags)
 
 long sys_sigaction(int signum, const struct sigact *action, struct sigact *previous)
 {
-    if (action != NULL && vmsp_check(__current->vmsp, action, sizeof(*action), VM_RD) != 0)
-        return -1;
-    if (previous != NULL && vmsp_check(__current->vmsp, previous, sizeof(*previous), VM_WR) != 0)
-        return -1;
-
     struct sigact copy, old;
+    if (previous != NULL && check_user(previous, sizeof(*previous), VM_WR) != 0)
+        return -1;
     if (action != NULL) {
-        copy = *action;
+        if (copy_from_user(&copy, action, sizeof(copy)) != 0)
+            return -1;
         bool caught = copy.handler != SIG_DFL && copy.handler != SIG_IGN;
         if ((copy.flags & ~(SA_RESTART | SA_NODEFER | SA_RESETHAND)) != 0 || (caught && copy.restorer == NULL)) {
             errno = EINVAL;
@@ -246,28 +305,23 @@ long sys_sigaction(int signum, const struct sigact *action, struct sigact *previ
         errno = EINVAL;
         return -1;
     }
-    if (previous != NULL)
-        *previous = old;
-    return 0;
+    return previous != NULL ? copy_to_user(previous, &old, sizeof(old)) : 0;
 }
 
 /* Which signals must wait? This is only for the current thread. */
 long sys_sigprocmask(int how, const uint32_t *set, uint32_t *previous)
 {
-    if (set != NULL && vmsp_check(__current->vmsp, set, sizeof(*set), VM_RD) != 0)
-        return -1;
-    if (previous != NULL && vmsp_check(__current->vmsp, previous, sizeof(*previous), VM_WR) != 0)
+    uint32_t value = 0;
+    if (set != NULL && copy_from_user(&value, set, sizeof(value)) != 0)
         return -1;
     if (set != NULL && (how < SIG_BLOCK || how > SIG_SETMASK)) {
         errno = EINVAL;
         return -1;
     }
 
-    // Both can be the same variable
     uint32_t blocked = __current->blocked;
-    uint32_t value = set != NULL ? *set : 0;
-    if (previous != NULL)
-        *previous = blocked;
+    if (previous != NULL && copy_to_user(previous, &blocked, sizeof(blocked)) != 0)
+        return -1;
     if (set != NULL)
         signal_return(how == SIG_BLOCK ? blocked | value : how == SIG_UNBLOCK ? blocked & ~value : value);
     return 0;

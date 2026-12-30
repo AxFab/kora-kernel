@@ -27,18 +27,23 @@ const char *ksymbol(void *ip, char *buf, int lg);
 
 #ifdef KORA_KRN
 size_t mmu_read(size_t vaddr);
+int cpu_copy_user(void *dst, const void *src, size_t len);
 #endif
 
 /* An application which crashed can have anything in its registers. We are often
  * handling a fault already, so check the address rather than causing another. */
-static bool stack_readable(const size_t *bp)
+static bool stack_readable(const size_t *bp, size_t *frame)
 {
     if (!IS_ALIGNED((size_t)bp, sizeof(size_t)))
         return false;
 #ifdef KORA_KRN
-    return mmu_read((size_t)bp) != 0 && mmu_read((size_t)&bp[1]) != 0;
+    return mmu_read((size_t)bp) != 0 && mmu_read((size_t)&bp[1]) != 0
+           && cpu_copy_user(frame, bp, 2 * sizeof(size_t)) == 0;
 #else
-    return bp != NULL;
+    if (bp == NULL)
+        return false;
+    memcpy(frame, bp, 2 * sizeof(size_t));
+    return true;
 #endif
 }
 
@@ -57,19 +62,20 @@ void stackdump(size_t frame)
 #else
     kprintf(KL_DBG, "Stack trace: [bp:%x]\n", (size_t)bp);
 #endif
-    size_t ip = bp[1];
+    size_t link[2] = { bp[0], bp[1] }; // Previous frame, and return address
+    size_t ip = link[1];
 
     while (frame-- > 0) {
 
-        bp = (size_t *)(bp[0]);
+        bp = (size_t *)link[0];
         ksymbol((void *)ip, buf, 30);
         kprintf(KL_DBG, "  0x%x - %s() %s[bp: %x] \n", ip, buf, pad, (size_t)bp);
 
-        if (!stack_readable(bp))
+        if (!stack_readable(bp, link))
             break;
 
         // Check we won't change of stack
-        if (usermode == 0 && (bp[0] & STACK_MASK) != kstack) {
+        if (usermode == 0 && (link[0] & STACK_MASK) != kstack) {
             usermode++;
             ip = 0;
             // The registers saved for the application are at the top of the stack
@@ -85,7 +91,7 @@ void stackdump(size_t frame)
         }
 
         // Get previous frame
-        ip = bp[1];
+        ip = link[1];
         if (ip == 0) // Error or end of stack
             break;
     }

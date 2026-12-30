@@ -25,6 +25,7 @@
 #include <kora/mcrs.h>
 #include <kernel/memory.h>
 #include <kernel/dlib.h>
+#include <kernel/tasks.h>
 #include <kernel/stdc.h>
 #include <kernel/blkmap.h>
 #include <assert.h>
@@ -35,6 +36,15 @@
 #define ST_ADDRESS 2
 
 int alloc_check();
+
+// There is no task here, so copy_from_user() always fails
+task_t *__current = NULL;
+
+int cpu_copy_user(void *dst, const void *src, size_t len)
+{
+    memcpy(dst, src, len);
+    return 0;
+}
 
 
 struct

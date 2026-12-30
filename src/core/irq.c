@@ -86,15 +86,22 @@ void irq_wait()
 }
 
 
-/* Check the current task can wait: not with a spin-lock, nor from an interruption */
-void might_sleep(void)
+/* Can the current task wait? Not with a spin-lock, nor from an interruption */
+bool can_sleep(void)
 {
-    cpu_info_t * pc = kcpu();
-    if (pc != NULL && sysinfo.is_ready)
-        assert(pc->irq_semaphore == 0);
+    // Stop the interruptions, else we could read the counter of a processor we just
+    // left. Those must not be back if they were already off, see irq_enter().
+#ifdef KORA_KRN
+    size_t flags;
+    asm volatile("pushf; pop %0; cli" : "=r"(flags) : : "memory");
+#endif
+    cpu_info_t *pc = kcpu();
+    bool ret = pc == NULL || !sysinfo.is_ready || pc->irq_semaphore == 0;
+#ifdef KORA_KRN
+    asm volatile("push %0; popf" : : "r"(flags) : "memory", "cc");
+#endif
+    return ret;
 }
-
-
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 #define IRQ_COUNT 32
@@ -150,7 +157,7 @@ void irq_unregister(int no, irq_handler_t func, void *data)
 void irq_enter(int no)
 {
     assert(no >= 0 && no < IRQ_COUNT);
-    might_sleep();
+    assert(can_sleep());
     irq_disable();
     task_t *task = __current;
     int pstatus = no != 0 ? clock_state(CKS_IRQ) : 0;

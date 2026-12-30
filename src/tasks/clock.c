@@ -87,12 +87,12 @@ static void advent_wake_task(masterclock_t *clock, advent_t *advent)
 /* Block the current task until the delay, or a call to advent_resume_task() */
 void advent_pause_task(masterclock_t *clock, advent_t *advent, xtime_t timeout, bool intr)
 {
-    might_sleep();
+    assert(can_sleep());
     splock_lock(&clock->lock);
     advent_register(clock, advent, timeout);
     splock_unlock(&clock->lock);
     task_pause(intr);
-    might_sleep();
+    assert(can_sleep());
 #ifdef KORA_KRN
     // Someone else might have woken us up
     splock_lock(&clock->lock);
@@ -130,6 +130,17 @@ static int futex_resolve(int *addr, bbtree_t **tree, size_t *key)
         return EFAULT;
     *tree = &__clock.shared;
     *key = page | (*key & (PAGE_SIZE - 1));
+    return 0;
+}
+
+/* Read the value of a futex, once the clock is locked. We can't wait for the page
+ * there, so it might fail even with a good address. */
+static int futex_load(int *addr, int *value)
+{
+    vmsp_t *vmsp = __current != NULL ? __current->vmsp : NULL;
+    if (vmsp != NULL && (size_t)addr >= vmsp->lower_bound && (size_t)addr < vmsp->upper_bound)
+        return copy_from_user(value, addr, sizeof(int));
+    *value = *(volatile int *)addr;
     return 0;
 }
 
@@ -174,17 +185,28 @@ int futex_wait(int *addr, int val, xtime_t timeout, int flags)
 {
     size_t key;
     bbtree_t *tree;
-    might_sleep();
-    int ret = futex_resolve(addr, &tree, &key);
-    if (ret != 0)
-        return ret;
-
+    int value;
+    assert(can_sleep());
     advent_t advent;
     memset(&advent, 0, sizeof(advent));
     advent.wake = futex_wake_advent;
 
+    int ret = futex_resolve(addr, &tree, &key);
+    if (ret != 0)
+        return ret;
     splock_lock(&__clock.lock);
-    if (*(volatile int *)addr != val)
+    while (futex_load(addr, &value) != 0) {
+        // Load the page without the lock, or give up if it doesn't exist anymore
+        splock_unlock(&__clock.lock);
+        if (copy_from_user(&value, addr, sizeof(int)) != 0)
+            return errno;
+        ret = futex_resolve(addr, &tree, &key);
+        if (ret != 0)
+            return ret;
+        splock_lock(&__clock.lock);
+    }
+
+    if (value != val)
         ret = EAGAIN;
     else if (timeout == 0)
         ret = ETIMEDOUT;

@@ -76,8 +76,8 @@ implements a recursive disable/enable pair:
 - `irq_enable()` — decrement counter; unmask when it reaches zero
 - `irq_reset(enable)` — unconditionally set state
 
-`might_sleep()` asserts that IRQs are not masked (used as a sanity check
-before any operation that can block).
+`can_sleep()` tells if the current task can wait: not with a spin-lock, nor from
+an interruption. Use `assert(can_sleep())` before any operation that can block.
 
 ### IRQ vectors
 
@@ -119,8 +119,10 @@ Syscall handlers live in:
 | `scall_sys.c` | `ginfo`, `sinfo`, `xtime` |
 | `scall_task.c` | `exit`, `spawn`, `thread`, `sleep`, `futex_wait/requeue/wake` |
 
-All handlers validate userspace pointers with `vmsp_check()` /
-`vmsp_check_str()` before dereferencing them.
+A handler never dereferences a userspace pointer: it works on a copy, made with
+`copy_from_user()`, `strdup_from_user()` and `copy_to_user()` (`src/mem/mcheck.c`).
+Those give `EFAULT` if the memory can't be used, even when another thread unmaps it
+in the meantime.
 
 ---
 

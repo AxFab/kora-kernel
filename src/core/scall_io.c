@@ -22,6 +22,7 @@
 #include <kernel/vfs.h>
 #include <kernel/errno.h>
 #include <kernel/signum.h>
+#include <kernel/seat.h>
 #include <kernel/syscalls.h>
 
 #include <kernel/mman.h>
@@ -31,10 +32,14 @@
 
 long sys_open(const char *path, int flags, int mode)
 {
-    if (vmsp_check_str(__current->vmsp, path, 4096) != 0)
+    char *name = strdup_from_user(path, SYS_PATH_MAX);
+    if (name == NULL)
         return -1;
 
-    inode_t *ino = vfs_open(__current->fsa, path, __current->user, mode, flags);
+    inode_t *ino = vfs_open(__current->fsa, name, __current->user, mode, flags);
+    int err = errno;
+    kfree(name);
+    errno = err;
     if (ino == NULL)
         return -1;
 
@@ -57,10 +62,14 @@ long sys_close(int fd)
 
 long sys_opendir(const char *path)
 {
-    if (vmsp_check_str(__current->vmsp, path, 4096) != 0)
+    char *name = strdup_from_user(path, SYS_PATH_MAX);
+    if (name == NULL)
         return -1;
 
-    diterator_t *ctx = vfs_opendir(__current->fsa, path, __current->user);
+    diterator_t *ctx = vfs_opendir(__current->fsa, name, __current->user);
+    int err = errno;
+    kfree(name);
+    errno = err;
     if (ctx == NULL)
         return -1;
     int fd = resx_put(__current->fset, RESX_DIR, ctx, (void *)vfs_closedir);
@@ -69,7 +78,7 @@ long sys_opendir(const char *path)
 
 long sys_readdir(int fd, char *buf, size_t len)
 {
-    if (vmsp_check(__current->vmsp, buf, len, VM_WR) != 0)
+    if (check_user(buf, len, VM_WR) != 0)
         return -1;
 
     diterator_t *ctx = resx_open(__current->fset, RESX_DIR, fd, (void *)vfs_sharedir);
@@ -77,35 +86,41 @@ long sys_readdir(int fd, char *buf, size_t len)
         return -1;
 
     int count = 0;
+    int err = 0;
     char name[256];
+    struct dirent *entry = kalloc(sizeof(struct dirent));
     while (len >= sizeof(struct dirent)) {
         inode_t *ino = vfs_readdir(ctx, name, 256);
         if (ino == NULL)
             break;
 
-        struct dirent *entry = (void *)buf;
+        memset(entry, 0, sizeof(struct dirent));
         strncpy(entry->d_name, name, sizeof(entry->d_name) - 1);
-        entry->d_name[sizeof(entry->d_name) - 1] = '\0';
         entry->d_ino = ino->no;
         entry->d_off = 0;
         entry->d_reclen = sizeof(struct dirent);
+        vfs_close_inode(ino);
+        if (copy_to_user(buf, entry, sizeof(struct dirent)) != 0) {
+            err = errno;
+            break;
+        }
 
         buf += sizeof(struct dirent);
         len -= sizeof(struct dirent);
-        vfs_close_inode(ino);
         ++count;
     }
+    kfree(entry);
     vfs_closedir(ctx);
-    errno = 0;
-    return count;
+    errno = err;
+    return err == 0 ? count : -1;
 }
 
 long sys_seek(int fd, xoff_t *poffset, int whence)
 {
-    if (vmsp_check(__current->vmsp, poffset, sizeof(xoff_t), VM_RW) != 0)
+    xoff_t offset;
+    if (check_user(poffset, sizeof(xoff_t), VM_RW) != 0 || copy_from_user(&offset, poffset, sizeof(xoff_t)) != 0)
         return -1;
 
-    xoff_t offset = *poffset; // It might be a page fault, or changed by a thread
     file_t *file = file_use(__current->fset, fd);
     if (file == NULL)
         return -1;
@@ -124,15 +139,65 @@ long sys_seek(int fd, xoff_t *poffset, int whence)
         file->off = offset;
     }
     file_release(file);
-    if (ret == 0)
-        *poffset = offset;
-    errno = ret == 0 ? 0 : EINVAL;
+    if (ret != 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (copy_to_user(poffset, &offset, sizeof(xoff_t)) != 0)
+        return -1;
+    errno = 0;
+    return 0;
+}
+
+/* A transfer can be shorter than asked, and a signal can't stop it on a disk */
+#define IO_LENGTH_MAX (16 * _Mib_)
+
+/* Read a file for the application. When its driver can't write there by itself, it
+ * uses a buffer of the kernel and gives at most a page. */
+static int file_read(inode_t *ino, char *buf, size_t len, xoff_t off)
+{
+    if (ino->fops == NULL || ino->fops->user)
+        return vfs_read(ino, buf, len, off, IO_USER);
+
+    len = MIN(len, PAGE_SIZE);
+    char *copy = kalloc(MAX(len, 1));
+    int ret = vfs_read(ino, copy, len, off, 0);
+    int err = errno;
+    if (ret > 0 && copy_to_user(buf, copy, ret) != 0) {
+        err = errno;
+        ret = -1;
+    }
+    kfree(copy);
+    errno = err;
     return ret;
 }
 
-/* A transfer can be shorter than asked. All the pages of the buffer are loaded
- * before to start, so there is a limit. */
-#define IO_LENGTH_MAX (16 * _Mib_)
+static int file_write(inode_t *ino, const char *buf, size_t len, xoff_t off)
+{
+    if (ino->fops == NULL || ino->fops->user)
+        return vfs_write(ino, buf, len, off, IO_USER);
+
+    char *copy = kalloc(MAX(MIN(len, PAGE_SIZE), 1));
+    int bytes = 0;
+    int ret, err = 0;
+    do {
+        size_t cap = MIN(len, PAGE_SIZE);
+        ret = copy_from_user(copy, &buf[bytes], cap);
+        if (ret == 0)
+            ret = vfs_write(ino, copy, cap, off + bytes, 0);
+        if (ret < 0) {
+            err = errno;
+            break;
+        }
+        bytes += ret;
+        len -= ret;
+        if ((size_t)ret < cap)
+            break;
+    } while (len > 0);
+    kfree(copy);
+    errno = bytes > 0 ? 0 : err;
+    return bytes > 0 ? bytes : ret;
+}
 
 long sys_read(int fd, char *buf, int len)
 {
@@ -141,7 +206,7 @@ long sys_read(int fd, char *buf, int len)
         return -1;
     }
     len = MIN(len, IO_LENGTH_MAX);
-    if (vmsp_check(__current->vmsp, buf, len, VM_WR) != 0)
+    if (check_user(buf, len, VM_WR) != 0)
         return -1;
 
     file_t *file = file_use(__current->fset, fd);
@@ -150,7 +215,7 @@ long sys_read(int fd, char *buf, int len)
 
     int ret = -1;
     if (file->oflags & VM_RD)
-        ret = vfs_read(file->ino, buf, len, file->off, 0);
+        ret = file_read(file->ino, buf, len, file->off);
     else
         errno = EPERM;
     if (ret >= 0)
@@ -162,6 +227,15 @@ long sys_read(int fd, char *buf, int len)
     return ret;
 }
 
+/* Show on the log of the kernel what a program prints */
+static void log_write(const char *buf, size_t len)
+{
+    len = MIN(len, PAGE_SIZE - 1);
+    char *copy = kalloc(len + 1); // The text might not be terminated
+    if (copy_from_user(copy, buf, len) == 0)
+        kprintf(-1, "Task%d] %s\n", __current->pid, copy);
+    kfree(copy);
+}
 
 long sys_write(int fd, const char *buf, int len)
 {
@@ -170,13 +244,11 @@ long sys_write(int fd, const char *buf, int len)
         return -1;
     }
     len = MIN(len, IO_LENGTH_MAX);
-    if (vmsp_check(__current->vmsp, buf, len, VM_RD) != 0)
+    if (check_user(buf, len, VM_RD) != 0)
         return -1;
 
-    if (fd == 1 || fd == 2) {
-        /* The text of an application might not be terminated */
-        kprintf(-1, "Task%d] %.*s\n", __current->pid, len, buf);
-    }
+    if (fd == 1 || fd == 2)
+        log_write(buf, len);
 
     file_t *file = file_use(__current->fset, fd);
     if (file == NULL)
@@ -186,7 +258,7 @@ long sys_write(int fd, const char *buf, int len)
     if (file->append)
         file->off = file->ino->length;
     if (file->oflags & VM_WR)
-        ret = vfs_write(file->ino, buf, len, file->off, 0);
+        ret = file_write(file->ino, buf, len, file->off);
     else
         errno = EPERM;
     if (ret > 0)
@@ -206,10 +278,14 @@ long sys_write(int fd, const char *buf, int len)
 
 long sys_access(const char *path, int flags)
 {
-    if (vmsp_check_str(__current->vmsp, path, 4096) != 0)
+    char *name = strdup_from_user(path, SYS_PATH_MAX);
+    if (name == NULL)
         return -1;
 
-    inode_t *ino = vfs_search_ino(__current->fsa, path, __current->user, true);
+    inode_t *ino = vfs_search_ino(__current->fsa, name, __current->user, true);
+    int err = errno;
+    kfree(name);
+    errno = err;
     if (ino == NULL)
         return -1;
 
@@ -241,13 +317,14 @@ long sys_ioctl(int fd, int cmd, void **args)
     if (file == NULL)
         return -1;
 
-    // Drivers read only the first parameter, given by value
+    // The commands have one parameter given by value, only SEAT_DAMAGE has two
     int ret = -1;
-    if (vmsp_check(__current->vmsp, args, sizeof(void *), VM_RD) == 0) {
+    void *params[2] = { NULL, NULL };
+    if (copy_from_user(params, args, cmd == SEAT_DAMAGE ? sizeof(params) : sizeof(void *)) == 0) {
         if (cmd == F_DUPFD || cmd == F_DUP2FD)
-            ret = sys_dup(fd, cmd, (long)args[0]);
+            ret = sys_dup(fd, cmd, (long)params[0]);
         else
-            ret = vfs_ioctl(file->ino, cmd, args);
+            ret = vfs_ioctl(file->ino, cmd, params);
     }
 
     int err = errno;
