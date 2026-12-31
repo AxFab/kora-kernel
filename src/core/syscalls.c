@@ -98,7 +98,12 @@ syscall_info_t __syscalls_info[] = {
     [SYS_RMMOD] = SCALL_ENTRY(rmmod, ARG_STR, ARG_FLG, 0, 0, 0, ARG_INT, 2),
 };
 
-#ifndef NDEBUG
+// Log the system calls on the serial port, build with -DNOSTRACE to avoid it
+#if !defined NDEBUG && !defined NOSTRACE
+#define KORA_STRACE
+#endif
+
+#ifdef KORA_STRACE
 
 #define SC_STR_MAX 32
 
@@ -235,7 +240,7 @@ long irq_syscall(unsigned no, long a1, long a2, long a3, long a4, long a5)
         return -1;
     }
 
-#ifndef NDEBUG
+#ifdef KORA_STRACE
     // Prepare strace log for debug
     bool strace = no != SYS_READ && no != SYS_WRITE && no != SYS_XTIME;
     long args[] = { a1, a2, a3, a4, a5};
@@ -248,7 +253,7 @@ long irq_syscall(unsigned no, long a1, long a2, long a3, long a4, long a5)
     long ret = info->scall(a1, a2, a3, a4, a5);
     assert(can_sleep());
 
-#ifndef NDEBUG
+#ifdef KORA_STRACE
     if (strace) {
         int err = errno;
         scall_leave(task, info, args, ret, err);

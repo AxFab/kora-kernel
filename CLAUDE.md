@@ -206,9 +206,12 @@ GitLab CI (`.gitlab-ci.yml`) runs:
    - Spawns the `kloader` kernel thread, then calls `irq_zero()` to
      enter the scheduler loop.
 4. **`kloader()`** — scans bootstrap ramdisk directories (`/mnt/boot*`)
-   for `.ko` kernel modules, loads them (ELF32 + symbol relocation),
-   mounts a CD-ROM as root, mounts `devfs`, then `task_spawn()`s the
-   first userspace program (`krish`).
+   for `.ko` kernel modules, loads them (ELF32 + symbol relocation). Without
+   `bin/init` there, it mounts the first CD-ROM found (`sda` to `sdh`) as root,
+   `devfs` on `/dev` and `tmpfs` on `/tmp`, loads the other drivers from
+   `/boot/mods`, then starts the first program found: `/bin/winmgr`,
+   `/bin/terminal`, `/terminal`, `/bin/krish`, `/krish`.  Its input is
+   `/dev/null`, what it writes is on `/tmp/system.log`.
 5. **Secondary CPUs** call `kready()` — minimal CPU init then spin until
    `sysinfo.is_ready` is set, and take tasks like the first one.
 
@@ -331,6 +334,10 @@ Key source files:
 - `pipe.c` — kernel pipe (single-page ring buffer, auto-extends to 64 K)
 - `sock.c` — socket inode wrapper
 - `devfs.c` — `devfs` filesystem (populates `/dev`)
+- `tmpfs.c` — files in memory, for `/tmp`. `shm_open()` of the libc uses files
+  there (`/tmp/.shm.NAME`). The option `size=` gives the limit, in pages; only the
+  pages really used count. A page belongs to the file and to the mappings: it's
+  only released when both have left it
 - `tarfs.c` — read-only in-memory tarball filesystem
 - `framebuffer.c` — framebuffer inode
 - `parts.c` — MBR / GPT partition scanning
@@ -498,6 +505,12 @@ starts the program instead of `krish`.  The files are on a CD-ROM image as they
 are too large for a ramdisk given by QEMU.  With `terminal`, it takes the one of
 `kora-desktop`, the shell `kora-krish`, some commands of `kora-utils` and the
 tests of libm (`test-libm`, `test-double`, `test-float`).
+
+The complete system (desktop, all the drivers and commands) is an ISO image created
+by `cdrom.sh` of the repository `koraos`.  GRUB gives a ramdisk with the drivers
+needed to read the CD-ROM only: `kstart()` refuses a module which ends above 3 MB.
+That kernel is built with `-DNOSTRACE`: without the log of the system calls, the
+system is a lot faster.
 
 Rules met while running them:
 

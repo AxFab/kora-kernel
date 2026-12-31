@@ -31,6 +31,8 @@ vfs_share_t *__vfs_share = NULL;
 inode_t *devfs_setup();
 
 void devfs_sweep();
+void tmpfs_setup(void);
+void tmpfs_sweep(void);
 int devfs_register(inode_t *ino, const char *name);
 void devfs_unregister(const char *name);
 int devfs_code_nodes(size_t start, size_t length);
@@ -60,6 +62,7 @@ fs_anchor_t *vfs_init()
     fsanchor->pwd = node;
     fsanchor->umask = 022;
     fsanchor->rcu = 1;
+    tmpfs_setup();
     return fsanchor;
 }
 
@@ -142,6 +145,7 @@ int vfs_sweep(fs_anchor_t *fsanchor)
     // Scavenge all
     // vfs_scavenge(INT_MAX);
     devfs_sweep();
+    tmpfs_sweep();
 
     assert(__vfs_share->root->rcu == 1);
     fnode_t *root = __vfs_share->root;

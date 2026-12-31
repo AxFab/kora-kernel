@@ -2234,7 +2234,7 @@ static void test_mmap_file()
 
 static void test_mprotect()
 {
-    static char data[3 * 4096] = { 'd' };
+    static char data[2 * 4096] = { 'd' }; // Always holds a complete page
     char *pages = map_pages(3);
     int success = mprotect(pages + 4096, 1, PROT_READ) == 0;
     success = success && can_write(pages) && !can_write(pages + 4096) && can_write(pages + 2 * 4096);
