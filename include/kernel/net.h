@@ -49,6 +49,7 @@ typedef struct nproto nproto_t;
 typedef struct netmsg netmsg_t;
 typedef struct nhandler nhandler_t;
 typedef struct net_qry net_qry_t;
+typedef struct net_iter net_iter_t;
 
 typedef int (*net_recv_t)(skb_t *);
 
@@ -66,6 +67,7 @@ typedef int (*net_recv_t)(skb_t *);
 #define NET_MAX_HEADER 16 // Of the device, not counted on the MTU
 #define NET_MAX_QUEUE 256 // Packets waiting for the deamon
 #define NET_MAX_SOCK_QUEUE 64 // Packets waiting on a socket
+#define NET_MAX_SOCK_MEMORY 0x40000 // Memory they use, 256 Kb
 #define NET_TICK 500000 // Between two calls to nproto_t::tick, in µs
 
 // Network stack
@@ -125,7 +127,8 @@ struct ifnet {
 
 };
 
-// Socket kernel buffer
+// Socket kernel buffer. A packet received by fragments is made of several ones: the
+// others are on `parts`, and each has its content from `pen` to `length`.
 struct skb {
     int err;
     int protocol;
@@ -134,6 +137,8 @@ struct skb {
     unsigned size;
     ifnet_t *ifnet;
     llnode_t node;
+    llhead_t parts;
+    unsigned offset; // Of a fragment, on the whole packet
     char log[NET_MAX_LOG];
     uint8_t addr[NET_MAX_HWADRLEN * 2];
     unsigned addrlen;
@@ -152,8 +157,8 @@ struct nproto {
     int (*accept)(socket_t *, socket_t *, skb_t *);
     int(*bind)(socket_t *, const uint8_t *, size_t);
     int(*connect)(socket_t *, const uint8_t *, size_t);
-    long (*send)(socket_t*, const uint8_t*, const char*, size_t, int);
-    long (*recv)(socket_t*, uint8_t*, char*, size_t, int);
+    long (*send)(socket_t*, const uint8_t*, net_iter_t*, size_t, int);
+    long (*recv)(socket_t*, uint8_t*, net_iter_t*, size_t, int); // Gives the length of the message, even if a part is lost
     int(*close)(socket_t*);
     char *(*paddr)(const uint8_t*, char *, int);
     int (*clear)(netstack_t *, ifnet_t *);
@@ -174,6 +179,8 @@ struct socket {
     sem_t rsem;
     atomic_int refs;
     int flags;
+    xtime_t rtimeout; // Time to wait for a packet, or -1
+    size_t rmemory; // Used by the packets of `lskb`
     llhead_t lskb;
 };
 
@@ -187,8 +194,18 @@ struct nhandler {
 struct netmsg {
     unsigned addrlen;
     uint8_t addr[NET_MAX_HWADRLEN];
+    size_t length; // Of the received message, it might be bigger than the buffers
+    bool user; // The buffers are on the application
     unsigned iolven;
     iovec_t iov[0];
+};
+
+// Position on the buffers of a message, see net_iter_read() and net_iter_write()
+struct net_iter {
+    const iovec_t *iov;
+    unsigned count;
+    size_t off; // On the first one
+    bool user;
 };
 
 // Generic network query holder. It's protected by a mutex of the protocol, and
@@ -221,6 +238,9 @@ enum {
     NET_SOCK_LISTING = (1 << 18),
     // Tell the socket is closed, nothing will come anymore
     NET_SOCK_CLOSED = (1 << 19),
+
+    // Option to send or receive: don't wait
+    NET_MSG_NOWAIT = (1 << 24),
 };
 
 // List of defined device event
@@ -290,6 +310,12 @@ int net_skb_read(skb_t *skb, void *buf, unsigned len);
 int net_skb_write(skb_t *skb, const void *buf, unsigned len);
 /* Get pointer on data from a packet and move cursor */
 void *net_skb_reserve(skb_t *skb, unsigned len);
+/* Length of what is still to be read, with all the parts */
+unsigned net_skb_left(skb_t *skb);
+/* Read data from a packet into the buffers of a message */
+int net_skb_copy(skb_t *skb, net_iter_t *iter, unsigned len);
+/* Release a packet with all its parts */
+void net_skb_free(skb_t *skb);
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
 // Socket handling
@@ -315,7 +341,11 @@ long net_socket_write(socket_t* sock, const char* buf, size_t len, int flags);
 long net_socket_read(socket_t* sock, char* buf, size_t len, int flags);
 /* Turn the socket into listening mode and look for a client socket */
 socket_t* net_socket_accept(socket_t* sock, xtime_t timeout);
-/* Wait for an incoming packet on this socket */
+/* Take or give the next bytes of a message, it fails if the application gave a wrong buffer */
+int net_iter_read(net_iter_t *iter, void *buf, size_t len);
+int net_iter_write(net_iter_t *iter, const void *buf, size_t len);
+/* Wait for an incoming packet on this socket. Without any, `errno` tells why: EAGAIN after
+ * the delay, EINTR for a signal, or EBADF once the socket is closed. */
 skb_t* net_socket_pull(socket_t* sock, uint8_t* addr, int length, xtime_t timeout);
 /* Signal an incoming packet on this socket, returns -1 if it can't be taken */
 int net_socket_push(socket_t* sock, skb_t* skb);

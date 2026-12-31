@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # scripts/test-libc.sh
 #
-# Run two programs of kora-libc on the kernel, under QEMU:
+# Run three programs of kora-libc on the kernel, under QEMU:
 #   spec/signal.c   functions of C89 which need the signals and the processes
 #   spec/files.c    changes on files, on a disk (a file of build/libc/)
+#   spec/socket.c   UDP messages, on the loopback and with the servers of QEMU
 #
 # The kernel, kora-libc, kora-krish (for system()) and the programs are built
 # inside the axfab/kora-gcc Docker image, from the repositories next to this one.
@@ -11,11 +12,12 @@
 # given to the program.
 #
 # Usage:
-#   scripts/test-libc.sh [-s] [-v] [-t SECONDS]
+#   scripts/test-libc.sh [-s] [-v] [-c CPUS] [-t SECONDS]
 #
 # Options:
 #   -s          Skip the build of the kernel
 #   -v          Show all the log of the kernel
+#   -c CPUS     Number of processors, from 1 to 4 (default: 2)
 #   -t SECONDS  Stop QEMU after this delay (default: 60 for each program)
 #
 # The result is 0 when all the tests succeed. The logs are on build/libc/*.log
@@ -26,15 +28,17 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SOURCES="${KORA_SOURCES:-$(dirname "$REPO_ROOT")}"
 DOCKER_IMAGE="axfab/kora-gcc:latest"
 CROSS="/i386-kora/bin/i386-kora-"
-OUT="build/libc"
+OUT="${OUT:-build/libc}"
 SKIP=false
 VERBOSE=false
+CPUS=2
 DELAY=60
 
-while getopts "svt:h" opt; do
+while getopts "svc:t:h" opt; do
     case "$opt" in
         s) SKIP=true ;;
         v) VERBOSE=true ;;
+        c) CPUS="$OPTARG" ;;
         t) DELAY="$OPTARG" ;;
         *) sed -n '/^# Usage:/,/^# ---/p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
     esac
@@ -57,7 +61,7 @@ done
 
 cd "$REPO_ROOT"
 rm -rf "$OUT"
-mkdir -p "$OUT"/{libc,krish,sys/lib,signal,files}
+mkdir -p "$OUT"/{libc,krish,sys/lib,signal,files,socket,tftp}
 
 # -- Build ---------------------------------------------------------------------
 echo "==> Build"
@@ -77,7 +81,8 @@ BUILD="$BUILD
     make -j4 -f /kora-krish/Makefile \$ARGS CC=\"\$CC\" sysdir=\$SYS krish
     \$CC -std=c89 -Wall -fno-builtin -isystem \$SYS/include -L\$SYS/lib -o ../signal/terminal /kora-libc/spec/signal.c
     \$CC -std=c99 -Wall -fno-builtin -isystem \$SYS/include -L\$SYS/lib -o ../files/terminal /kora-libc/spec/files.c
-    for mod in ata isofs vga ext2; do
+    \$CC -std=c99 -Wall -fno-builtin -isystem \$SYS/include -L\$SYS/lib -o ../socket/terminal /kora-libc/spec/socket.c
+    for mod in ata isofs vga ext2 ip4 e1000; do
         ${CROSS}strip -g -o ../\$mod.ko /src/lib/\$mod.ko
     done"
 if ! docker run --rm -v "$REPO_ROOT:/src" -v "$SOURCES/kora-libc:/kora-libc:ro" \
@@ -91,7 +96,9 @@ fi
 # COPYFILE_DISABLE avoids the "._name" entries added by macOS
 export COPYFILE_DISABLE=1
 tar --format=ustar -cf "$OUT/drivers.tar" -C "$OUT" ata.ko isofs.ko vga.ko ext2.ko
-for name in signal files; do
+tar --format=ustar -cf "$OUT/network.tar" -C "$OUT" ata.ko isofs.ko vga.ko ip4.ko e1000.ko
+awk 'BEGIN { for (i = 0; i < 10000; ++i) printf "0123456789" }' >"$OUT/tftp/data.txt"
+for name in signal files socket; do
     cp "$OUT/krish/bin/krish" "$OUT/sys/lib/libc.so" "$OUT/$name/"
     $MKISO -quiet -R -o "$OUT/$name.iso" "$OUT/$name" >"$OUT/iso.log" 2>&1 || { cat "$OUT/iso.log" >&2; exit 1; }
 done
@@ -111,14 +118,21 @@ wait_qemu() {
 }
 
 FAILED=false
-for name in signal files; do
+for name in signal files socket; do
     echo "==> Run $name"
     LOG="$OUT/$name.log"
     : >"$LOG"
-    qemu-system-i386 -kernel bin/kora-i386.krn -initrd "$OUT/drivers.tar" \
+    INITRD="$OUT/drivers.tar"
+    NETWORK="-net none"
+    if [ $name = socket ]; then
+        INITRD="$OUT/network.tar"
+        NETWORK="-netdev user,id=net0,tftp=$OUT/tftp -device e1000,netdev=net0"
+    fi
+    # shellcheck disable=SC2086 # NETWORK has many words
+    qemu-system-i386 -kernel bin/kora-i386.krn -initrd "$INITRD" \
         -cdrom "$OUT/$name.iso" -drive "file=$OUT/disk.img,format=raw,if=ide,index=0" \
         -serial "file:$LOG" -display none -vga std \
-        -no-reboot -net none -smp 2 -m 64 >"$OUT/qemu.log" 2>&1 &
+        -no-reboot $NETWORK -smp "$CPUS" -m 64 >"$OUT/qemu.log" 2>&1 &
     QEMU=$!
     wait_qemu "$DELAY" '\[DONE\]\|Assertion failed'
     # This one turns off the computer

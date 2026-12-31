@@ -254,6 +254,7 @@ int ip4_teardown_stack(netstack_t *stack)
     lo_unregister(stack, ETH_IP4, ip4_receive);
 
     hmp_destroy(&info->ifinfos);
+    mtx_destroy(&info->flock);
     kfree(info);
     kfree(proto);
     kfree(tcp_proto);
@@ -274,6 +275,7 @@ int ip4_start(netstack_t *stack)
     splock_init(&master->plock);
     splock_init(&master->lock);
     splock_init(&master->rlock);
+    mtx_init(&master->flock, mtx_plain);
     bbtree_init(&master->udp_ports);
     bbtree_init(&master->tcp_ports);
     hmp_init(&master->ifinfos, 8);

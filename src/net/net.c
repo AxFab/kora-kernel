@@ -40,7 +40,7 @@ static void net_handle_event(skb_t *skb)
         hnode = ll_next(&hnode->node, nhandler_t, node);
         splock_unlock(&stack->lock);
     }
-    kfree(skb);
+    net_skb_free(skb);
 }
 
 /* Push an event on an interface device (connected/disconnected) */
@@ -311,7 +311,7 @@ int net_destroy_stack(netstack_t *stack)
         splock_unlock(&stack->rx_lock);
         if (skb == NULL)
             break;
-        kfree(skb);
+        net_skb_free(skb);
     }
 
     // Release all memory
@@ -382,7 +382,7 @@ void net_deamon(netstack_t *stack)
             skb->ifnet->rx_dropped++;
             kprintf(KL_NET, "Rx dropped %s:%s%d %s\n",
                 skb->ifnet->stack->hostname, skb->ifnet->proto->name, skb->ifnet->idx, skb->log);
-            kfree(skb);
+            net_skb_free(skb);
         }
     }
     sem_release(&stack->end_sem);

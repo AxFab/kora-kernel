@@ -168,7 +168,7 @@ int arp_receive(skb_t *skb)
     if (memcmp(subnet.address, source_ip, IP4_ALEN) == 0) {
         kprintf(-1, "\033[31mThe address %d.%d.%d.%d is used by somebody else\033[0m\n",
             source_ip[0], source_ip[1], source_ip[2], source_ip[3]);
-        kfree(skb);
+        net_skb_free(skb);
         return 0;
     }
 
@@ -196,7 +196,7 @@ int arp_receive(skb_t *skb)
 
     if (forme && header->opcode == ARP_REQUEST)
         arp_packet(skb->ifnet, source_mac, source_ip, ARP_REPLY);
-    kfree(skb);
+    net_skb_free(skb);
     return 0;
 }
 

@@ -21,6 +21,7 @@
 #include <sem.h>
 #include <assert.h>
 #include <kernel/mods.h>
+#include <kernel/errno.h>
 
 int sem_init(sem_t *sem, int count)
 {
@@ -64,6 +65,24 @@ int sem_timedacquire(sem_t *sem, const struct timespec *xt)
     --sem->count;
     mtx_unlock(&sem->mtx);
     return thrd_success;
+}
+
+/* The same, but a signal can also stop it: returns EINTR. There is no limit without `xt`. */
+int sem_acquire_intr(sem_t *sem, const struct timespec *xt)
+{
+    assert(sem != NULL);
+    int ret = thrd_success;
+    mtx_lock(&sem->mtx);
+    while (sem->count == 0 && ret == thrd_success)
+        ret = cnd_wait_intr(&sem->cv, &sem->mtx, xt);
+    if (sem->count > 0) {
+        --sem->count;
+        ret = thrd_success;
+    }
+    mtx_unlock(&sem->mtx);
+    if (ret == thrd_timedout)
+        return thrd_busy;
+    return ret;
 }
 
 void sem_acquire_many(sem_t *sem, int count)
@@ -127,6 +146,7 @@ EXPORT_SYMBOL(sem_acquire, 0);
 EXPORT_SYMBOL(sem_acquire_many, 0);
 EXPORT_SYMBOL(sem_tryacquire, 0);
 EXPORT_SYMBOL(sem_timedacquire, 0);
+EXPORT_SYMBOL(sem_acquire_intr, 0);
 EXPORT_SYMBOL(sem_release, 0);
 EXPORT_SYMBOL(sem_release_many, 0);
 EXPORT_SYMBOL(sem_drain, 0);

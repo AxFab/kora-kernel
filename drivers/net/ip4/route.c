@@ -19,6 +19,7 @@
  */
 #include "ip4.h"
 #include <kernel/core.h>
+#include <kernel/errno.h>
 
 /* Identify the IP class of an IP address */
 int ip4_identify(const uint8_t *ip)
@@ -142,6 +143,7 @@ int ip4_find_route(netstack_t *stack, ip4_route_t *route, const uint8_t *ip)
     splock_unlock(&master->rlock);
     if (ret != 0) {
         route->net = NULL;
+        errno = ENETUNREACH;
         return -1;
     }
 
@@ -155,5 +157,6 @@ int ip4_find_route(netstack_t *stack, ip4_route_t *route, const uint8_t *ip)
     if (route->net->protocol == NET_AF_ETH && arp_resolve(route->net, next, route->addr) == 0)
         return 0;
     route->net = NULL;
+    errno = EHOSTUNREACH;
     return -1;
 }

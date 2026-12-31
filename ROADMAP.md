@@ -58,14 +58,16 @@ File: `drivers/net/ip4/tcp.c`.
 
 ---
 
-### NET-2 — No socket for the programs
+### NET-2 — Sockets of the programs, what is missing
 
-The kernel has working UDP sockets and a DNS resolver (`dns_resolve()`), but no
-system call gives them to the programs: `socket()` and the others always fail
-in `kora-libc`. A socket should be a file descriptor (`FL_SOCK`), so `read`, `write`,
-`close` and `poll` work on it.
+The programs have UDP sockets, as file descriptors (`FL_SOCK`, `src/core/scall_net.c`).
+There is still no:
+- `poll()` or `select()`: a program waits for one socket at a time (or uses threads)
+- `getaddrinfo()`: `dns_resolve()` is only for the kernel
+- TCP (NET-1), `listen()` and `accept()` always fail
+- `MSG_PEEK`, a second `connect()`, multicast
 
-Files: `src/net/sock.c`, `src/vfs/sock.c`, `kora-libc/src/net/socket.c`.
+Files: `src/core/scall_net.c`, `src/net/sock.c`, `kora-libc/src/os/kora/socket.c`.
 
 ---
 
@@ -76,9 +78,11 @@ exists.
 
 ---
 
-### NET-4 — IPv4 fragments
+### NET-4 — No path MTU discovery
 
-Received fragments are dropped, and a datagram bigger than the MTU is refused.
+A datagram bigger than the MTU of our interface is cut into fragments, and those we
+receive are put together (`drivers/net/ip4/frag.c`). A smaller MTU further on the way
+is left to the routers.
 
 File: `drivers/net/ip4/ip4.c`.
 
@@ -318,7 +322,9 @@ File: `docs/Home.md`.
 
 ### v0.3 — "Multi-user + networking"
 
-- [ ] Sockets for the programs (NET-2)
+- [x] UDP sockets for the programs
+- [x] IPv4 fragments
+- [ ] `poll()` and names for the programs (NET-2)
 - [ ] NTP (NET-3)
 - [ ] ACL enforcement (SEC-1 full)
 - [ ] SMP on a real computer (TASKS-4)

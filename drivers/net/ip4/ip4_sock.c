@@ -19,6 +19,7 @@
  */
 #include "ip4.h"
 #include <assert.h>
+#include <kernel/errno.h>
 
 struct ip4_port
 {
@@ -56,8 +57,10 @@ static int ip4_take_port(bbtree_t *tree, ip4_port_t *nport, socket_t *sock, uint
 int ip4_socket_bind(ip4_master_t *master, bbtree_t *tree, socket_t *sock, const uint8_t *addr)
 {
     static const uint8_t any[IP4_ALEN] = { 0 };
-    if (memcmp(addr, any, IP4_ALEN) != 0 && !ip4_islocal(sock->stack, addr))
+    if (memcmp(addr, any, IP4_ALEN) != 0 && !ip4_islocal(sock->stack, addr)) {
+        errno = EADDRNOTAVAIL;
         return -1;
+    }
     uint16_t port = ip4_readport(addr);
     if (port == 0)
         return ip4_ephemeral_port(master, tree, sock) == 0 ? -1 : 0;
@@ -70,6 +73,7 @@ int ip4_socket_bind(ip4_master_t *master, bbtree_t *tree, socket_t *sock, const 
     if (ret != 0) {
         hmp_destroy(&nport->clients);
         kfree(nport);
+        errno = EADDRINUSE;
     }
     return ret;
 }
@@ -100,6 +104,7 @@ uint16_t ip4_ephemeral_port(ip4_master_t *master, bbtree_t *tree, socket_t *sock
     splock_unlock(&master->plock);
     hmp_destroy(&nport->clients);
     kfree(nport);
+    errno = EADDRINUSE;
     return 0;
 }
 

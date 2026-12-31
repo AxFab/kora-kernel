@@ -50,6 +50,7 @@ netstack_t *lan_init(const char *name, int cards);
 int lan_connect(subnet_t *subnet, ifnet_t *ifnet);
 int lan_disconnect(subnet_t *subnet, ifnet_t *ifnet);
 void lan_lose(int count);
+void lan_shuffle(int count, int copies);
 int lan_fuzz(subnet_t *subnet, int count, unsigned seed);
 
 struct subnet
@@ -57,6 +58,21 @@ struct subnet
     size_t len;
     ifnet_t *slots[0];
 };
+
+/* Only used by the messages of the applications, see `netmsg_t::user` */
+int copy_from_user(void *buf, const void *ptr, size_t len)
+{
+    memcpy(buf, ptr, len);
+    return 0;
+}
+
+int copy_to_user(void *ptr, const void *buf, size_t len)
+{
+    memcpy(ptr, buf, len);
+    return 0;
+}
+
+#define MAX_MESSAGE 0x10000
 
 // ======================================================
 
@@ -491,8 +507,8 @@ int do_recv(void *cfg, size_t *params)
         buffer = malloc(sizeof(buffer_t));
     else
         free(buffer->ptr);
-    buffer->ptr = malloc(1500);
-    buffer->len = 1500;
+    buffer->ptr = malloc(MAX_MESSAGE);
+    buffer->len = MAX_MESSAGE;
     buffer->type = 1;
     cli_store(buff, buffer, OBJ_BUFFER);
     if (sock == NULL || buffer == NULL)
@@ -533,14 +549,14 @@ int do_recvfrom(void *cfg, size_t *params)
     uint8_t addr[6];
     if (sock == NULL || buffer == NULL || ip4_readaddr(addr, (char *)params[2]) != 0)
         return cli_error("Unknwon element");
-    char *buf = malloc(1500);
+    char *buf = malloc(MAX_MESSAGE);
     netmsg_t *msg = calloc(1, sizeof(netmsg_t) + 2 * sizeof(iovec_t));
     msg->addrlen = 6;
     msg->iolven = 2;
     msg->iov[0].buf = buf;
     msg->iov[0].len = 7;
     msg->iov[1].buf = &buf[7];
-    msg->iov[1].len = 1500 - 7;
+    msg->iov[1].len = MAX_MESSAGE - 7;
     long ret = net_socket_recv(sock, msg, 0);
     bool match = memcmp(addr, msg->addr, addr[4] || addr[5] ? 6 : 4) == 0;
     free(msg);
@@ -582,6 +598,26 @@ int do_lose(void *cfg, size_t *params)
 {
     lan_lose((int)params[0]);
     return 0;
+}
+
+/* The next packets are sent together, in another order and with some copies */
+int do_shuffle(void *cfg, size_t *params)
+{
+    lan_shuffle((int)params[0], (int)params[1]);
+    return 0;
+}
+
+/* Nothing must be waiting on this socket */
+int do_nothing(void *cfg, size_t *params)
+{
+    socket_t *sock = cli_fetch((char *)params[0], OBJ_SOCKET);
+    if (sock == NULL)
+        return cli_error("Unknwon socket\n");
+    skb_t *skb = net_socket_pull(sock, NULL, 0, 300000);
+    if (skb == NULL)
+        return 0;
+    net_skb_free(skb);
+    return cli_error("Unexpected message\n");
 }
 
 int do_fuzz(void *cfg, size_t *params)
@@ -718,13 +754,13 @@ int do_ping(void *cfg, size_t *params)
 {
     char *host = (char *)params[0];
     char *target = (char *)params[1];
-    int len = params[2] == 0 ? 4 : MIN(64, (int)params[2]);
+    int len = params[2] == 0 ? 4 : MIN(MAX_MESSAGE, (int)params[2]);
     netstack_t *stack = cli_fetch(host, OBJ_NSTACK);
     if (stack == NULL)
         return cli_error("The stack '%s' doesn't exist\n", host);
 
     uint8_t ip[4];
-    uint8_t payload[64];
+    static uint8_t payload[MAX_MESSAGE];
     uint8_t salt = rand();
     for (int i = 0; i < len; ++i)
         payload[i] = i ^ salt;
@@ -792,6 +828,8 @@ cli_cmd_t __commands[] = {
     { "BIND_KO", "", { ARG_STR, ARG_STR, 0, 0, 0 }, do_bindko, 2 },
     { "DATA", "", { ARG_STR, ARG_INT, 0, 0, 0 }, do_data, 2 },
     { "LOSE", "", { ARG_INT, 0, 0, 0, 0 }, do_lose, 1 },
+    { "SHUFFLE", "", { ARG_INT, ARG_INT, 0, 0, 0 }, do_shuffle, 2 },
+    { "NOTHING", "", { ARG_STR, 0, 0, 0, 0 }, do_nothing, 1 },
     { "FUZZ", "", { ARG_STR, ARG_INT, ARG_INT, 0, 0 }, do_fuzz, 3 },
     // IP4
     { "ADDRESS", "", { ARG_STR, ARG_STR, 0, 0, 0 }, do_address, 2 },

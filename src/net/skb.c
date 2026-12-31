@@ -71,7 +71,7 @@ int net_skb_send(skb_t *skb)
         skb->ifnet->tx_errors++;
     else
         skb->ifnet->tx_bytes += skb->length;
-    kfree(skb);
+    net_skb_free(skb);
     return ret;
 }
 
@@ -83,8 +83,43 @@ int net_skb_trash(skb_t *skb)
     kprintf(KL_NET, "Error on packet %s \n", skb->log);
     skb->ifnet->tx_packets++;
     skb->ifnet->tx_dropped++;
-    kfree(skb);
+    net_skb_free(skb);
     return -1;
+}
+
+/* Release a packet with all its parts */
+void net_skb_free(skb_t *skb)
+{
+    skb_t *part;
+    while ((part = ll_dequeue(&skb->parts, skb_t, node)) != NULL)
+        kfree(part);
+    kfree(skb);
+}
+
+/* Length of what is still to be read, with all the parts */
+unsigned net_skb_left(skb_t *skb)
+{
+    unsigned left = skb->length > skb->pen ? skb->length - skb->pen : 0;
+    skb_t *part;
+    for ll_each(&skb->parts, part, skb_t, node)
+        left += part->length - part->pen;
+    return left;
+}
+
+/* Get the next bytes of a packet, `len` is reduced to what can be read at once */
+static void *net_skb_next(skb_t *skb, unsigned *len)
+{
+    skb_t *part = skb;
+    if (skb->pen >= skb->length) {
+        for ll_each(&skb->parts, part, skb_t, node) {
+            if (part->pen < part->length)
+                break;
+        }
+    }
+    assert(part != NULL);
+    *len = MIN(*len, part->length - part->pen);
+    part->pen += *len;
+    return &part->buf[part->pen - *len];
 }
 
 /* Read data from a packet */
@@ -93,13 +128,33 @@ int net_skb_read(skb_t *skb, void *buf, unsigned len)
     assert(skb && skb->ifnet);
     if (skb->err)
         return -1;
-    if (skb->pen > skb->length || skb->length - skb->pen < len) {
+    if (net_skb_left(skb) < len) {
         skb->err |= NET_OVERFILL;
         return -1;
     }
 
-    memcpy(buf, &skb->buf[skb->pen], len);
-    skb->pen += len;
+    char *dst = buf;
+    while (len > 0) {
+        unsigned lg = len;
+        void *src = net_skb_next(skb, &lg);
+        memcpy(dst, src, lg);
+        dst += lg;
+        len -= lg;
+    }
+    return 0;
+}
+
+/* Read data from a packet into the buffers of a message */
+int net_skb_copy(skb_t *skb, net_iter_t *iter, unsigned len)
+{
+    assert(skb && len <= net_skb_left(skb));
+    while (len > 0) {
+        unsigned lg = len;
+        void *src = net_skb_next(skb, &lg);
+        if (net_iter_write(iter, src, lg) != 0)
+            return -1;
+        len -= lg;
+    }
     return 0;
 }
 
@@ -146,5 +201,8 @@ EXPORT_SYMBOL(net_skb_recv, 0);
 EXPORT_SYMBOL(net_skb_send, 0);
 EXPORT_SYMBOL(net_skb_trash, 0);
 EXPORT_SYMBOL(net_skb_read, 0);
+EXPORT_SYMBOL(net_skb_left, 0);
+EXPORT_SYMBOL(net_skb_copy, 0);
+EXPORT_SYMBOL(net_skb_free, 0);
 EXPORT_SYMBOL(net_skb_write, 0);
 EXPORT_SYMBOL(net_skb_reserve, 0);

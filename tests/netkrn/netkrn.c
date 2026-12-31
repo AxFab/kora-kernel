@@ -33,7 +33,7 @@
 #define TFTP_PORT 69
 #define TFTP_LENGTH 100000 // Size of the file, see scripts/test-net.sh
 #define TFTP_BLOCK 512
-#define ECHO_COUNT 6 // Messages sent by the script
+#define ECHO_COUNT 9 // Messages sent by the script
 #define WORKERS 4
 #define PINGS 25
 
@@ -77,25 +77,37 @@ static long recv_from(socket_t *sock, uint8_t *addr, void *buf, size_t len, xtim
     skb_t *skb = net_socket_pull(sock, NULL, 0, timeout);
     if (skb == NULL)
         return -1;
-    len = MIN(len, skb->length - skb->pen);
+    len = MIN(len, net_skb_left(skb));
     memcpy(addr, &skb->addr[skb->addrlen - 6], 6);
     net_skb_read(skb, buf, len);
-    kfree(skb);
+    net_skb_free(skb);
     return len;
 }
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
+/* A buffer for a big message, kalloc() is limited to a page */
+#define BIG_BUFFER 0x10000
+
+static char *big_buffer()
+{
+    return kmap(BIG_BUFFER, NULL, 0, VM_RW | VMA_ANON);
+}
+
 static bool ping(const uint8_t *ip, unsigned len)
 {
-    char buf[NET_MAX_RESPONSE];
+    char *buf = len > PAGE_SIZE ? big_buffer() : kalloc(MAX(1, len));
     for (unsigned i = 0; i < len; ++i)
         buf[i] = rand8();
     ip4_route_t route;
     net_qry_t qry;
-    if (ip4_find_route(net_stack(), &route, ip) != 0)
-        return false;
-    return icmp_ping(&route, buf, len, &qry) == 0 && icmp_wait(&route, &qry, SEC_TO_USEC(5)) == 0;
+    bool ok = ip4_find_route(net_stack(), &route, ip) == 0;
+    ok = ok && icmp_ping(&route, buf, len, &qry) == 0 && icmp_wait(&route, &qry, SEC_TO_USEC(5)) == 0;
+    if (len > PAGE_SIZE)
+        kunmap(buf, BIG_BUFFER);
+    else
+        kfree(buf);
+    return ok;
 }
 
 static void test_loopback()
@@ -107,7 +119,7 @@ static void test_loopback()
     bool ok = true;
     for (int i = 0; i < 9; ++i)
         ok = ok && ping(localhost, i);
-    check(ok, "Ping of localhost");
+    check(ok && ping(localhost, 1473) && ping(localhost, 20000) && ping(localhost, 65507), "Ping of localhost");
 
     socket_t *sock = net_socket(net_stack(), NET_AF_UDP, 0);
     set_addr(addr, NULL, 0);
@@ -168,6 +180,8 @@ static void test_ping()
     static const uint8_t myself[] = { 10, 0, 2, 15 };
     static const uint8_t nobody[] = { 10, 0, 2, 77 };
     check(ping(__gateway, 0) && ping(__gateway, 1) && ping(__gateway, NET_MAX_RESPONSE), "Ping of the gateway");
+    // Those need many IPv4 fragments
+    check(ping(__gateway, 1473) && ping(__gateway, 4000) && ping(__gateway, 9000), "Big pings of the gateway");
     check(ping(myself, 33), "Ping of our own address");
     check(!ping(nobody, 4), "Nobody responds");
     for (size_t i = 0; i < WORKERS; ++i)
@@ -217,7 +231,8 @@ static bool tftp_read(const char *name)
 static void test_udp()
 {
     uint8_t addr[6];
-    char *buf = kalloc(2048);
+    char *buf = big_buffer();
+    memset(buf, 0, BIG_BUFFER);
     check(tftp_read("data.txt"), "Read a file by TFTP");
 
     socket_t *sock = net_socket(net_stack(), NET_AF_UDP, 0);
@@ -226,28 +241,33 @@ static void test_udp()
     for (int i = 0; i < 100; ++i) // More than the device can store
         ok = ok && send_to(sock, addr, buf, 1472) == 1472;
     check(ok, "Send many datagrams");
-    check(send_to(sock, addr, buf, 1473) < 0, "Refuse a datagram too big");
+    for (int i = 1473; ok && i < 65507; i += 4003)
+        ok = send_to(sock, addr, buf, i) == i;
+    check(ok && send_to(sock, addr, buf, 65507) == 65507, "Send big datagrams");
+    check(send_to(sock, addr, buf, 65508) < 0, "Refuse a datagram too big");
     net_socket_close(sock);
-    kfree(buf);
+    kunmap(buf, BIG_BUFFER);
 }
 
 /* The script waits for this line, then it sends its messages */
 static void test_echo()
 {
     uint8_t addr[6];
-    char *buf = kalloc(2048);
+    char *buf = big_buffer();
     socket_t *sock = net_socket(net_stack(), NET_AF_UDP, 0);
     set_addr(addr, NULL, 7);
     bool ok = net_socket_bind(sock, addr, 6) == 0;
     kprintf(-1, "[READY]\n");
     for (int i = 0; ok && i < ECHO_COUNT; ++i) {
-        long len = recv_from(sock, addr, buf, 2048, SEC_TO_USEC(10));
+        long len = recv_from(sock, addr, buf, BIG_BUFFER, SEC_TO_USEC(10));
         ok = len > 0 && send_to(sock, addr, buf, len) == len;
     }
     check(ok, "Respond to the host");
     net_socket_close(sock);
-    kfree(buf);
+    kunmap(buf, BIG_BUFFER);
 }
+
+static const char __big[4000];
 
 static int read_heap()
 {
@@ -269,7 +289,8 @@ static void test_leaks()
         set_addr(addr, localhost, 4000);
         net_socket_bind(sock, addr, 6);
         ok = ok && send_to(sock, addr, "Hello", 5) == 5;
-        ok = ok && ping(__gateway, i);
+        ok = ok && send_to(sock, addr, __big, sizeof(__big)) == sizeof(__big);
+        ok = ok && ping(__gateway, i * 60);
         net_socket_close(sock);
     }
     int after = read_heap();

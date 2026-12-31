@@ -195,7 +195,7 @@ int dns_resolve(netstack_t *stack, const char *domain, uint8_t *ip)
             if (skb == NULL)
                 continue;
             ret = dns_response(&skb->buf[skb->pen], skb->length - skb->pen, request, rlen, ip);
-            kfree(skb);
+            net_skb_free(skb);
         }
     }
 

@@ -172,6 +172,14 @@ enum syscall_no {
     SYS_POWER,
     SYS_INSMOD,
     SYS_RMMOD, // 48
+
+    SYS_SOCKET,
+    SYS_BIND, // 50
+    SYS_CONNECT,
+    SYS_SENDMSG,
+    SYS_RECVMSG,
+    SYS_SOCKNAME,
+    SYS_SOCKOPT, // 55
 };
 
 /* What to do with sys_power() */
@@ -184,6 +192,36 @@ enum syscall_no {
 /* Option of sys_rmmod(), only tell if the driver could be removed now */
 #define RMMOD_TEST 1
 
+
+/* A message of sys_sendmsg() or sys_recvmsg(), the same as on the C library */
+struct iovec;
+struct msghdr {
+    void *name; // Address of the other side, or NULL
+    unsigned namelen;
+    struct iovec *iov;
+    size_t iovlen;
+    void *control; // Not used
+    size_t controllen;
+    int flags; // Of a received message
+};
+
+/* Those are the values of the C library */
+#define AF_INET 2
+#define SOCK_DGRAM 2
+#define SOCK_TYPE_MASK 0xF
+#define SOCK_NONBLOCK 04000
+#define SOCK_CLOEXEC 02000000
+#define IPPROTO_UDP 17
+
+#define MSG_TRUNC 0x20 // Tell the whole length of a message, even if a part of it is lost
+#define MSG_DONTWAIT 0x40
+#define MSG_NOSIGNAL 0x4000
+
+#define SO_REUSEADDR 0x0004
+#define SO_BROADCAST 0x0020
+#define SO_RCVTIMEO 0x1006
+#define SO_ERROR 0x1007
+#define SO_TYPE 0x1008
 
 /* The longest path or name an application can give, with its last zero */
 #define SYS_PATH_MAX 4096
@@ -250,6 +288,16 @@ int sys_xtime(int name, xtime_t *ptime);
 int sys_mount(const char *device, const char *dir, const char *fstype, const char *options, int flags);
 long sys_umount(const char *path, int flags);
 int sys_mkfs(const char *device, const char *fstype, const char *options, int flags);
+
+/* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
+// Network
+long sys_socket(int domain, int type, int protocol);
+long sys_bind(int fd, const void *addr, size_t len);
+long sys_connect(int fd, const void *addr, size_t len);
+long sys_sendmsg(int fd, const struct msghdr *ptr, int flags);
+long sys_recvmsg(int fd, struct msghdr *ptr, int flags);
+long sys_sockname(int fd, void *addr, size_t len, int peer);
+long sys_sockopt(int fd, int option, int64_t *ptr, int set);
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 // Computer

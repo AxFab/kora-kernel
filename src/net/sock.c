@@ -19,9 +19,11 @@
  */
 #include <kernel/net.h>
 #include <kernel/stdc.h>
+#include <kernel/memory.h>
+#include <kernel/errno.h>
 #include <kora/mcrs.h>
 
-#define NET_MAX_MESSAGE 4096 // When made of several parts, the limit of kalloc
+#define NET_MAX_MESSAGE 0x1000000 // For each buffer, no protocol can send as much
 
 static socket_t *net_socket_alloc(netstack_t *stack, nproto_t *proto, int protocol)
 {
@@ -30,6 +32,7 @@ static socket_t *net_socket_alloc(netstack_t *stack, nproto_t *proto, int protoc
     sock->proto = proto;
     sock->protocol = protocol;
     sock->refs = 1;
+    sock->rtimeout = -1;
     mtx_init(&sock->lock, mtx_plain);
     splock_init(&sock->rlock);
     sem_init(&sock->rsem, 0);
@@ -51,10 +54,20 @@ void net_socket_release(socket_t *sock)
         return;
     skb_t *skb;
     while ((skb = ll_dequeue(&sock->lskb, skb_t, node)) != NULL)
-        kfree(skb);
+        net_skb_free(skb);
     sem_destroy(&sock->rsem);
     mtx_destroy(&sock->lock);
     kfree(sock);
+}
+
+/* Memory used by a packet */
+static size_t net_skb_memory(skb_t *skb)
+{
+    size_t total = sizeof(skb_t) + skb->size;
+    skb_t *part;
+    for ll_each(&skb->parts, part, skb_t, node)
+        total += sizeof(skb_t) + part->size;
+    return total;
 }
 
 /* The address of the sender, as used by the protocol of the socket */
@@ -73,6 +86,7 @@ static void net_socket_move(socket_t *sock, socket_t *model)
         skb_t *next = ll_previous(&skb->node, skb_t, node);
         if (memcmp(net_socket_sender(model, skb), sock->raddr, sock->proto->addrlen) == 0) {
             ll_remove(&model->lskb, &skb->node);
+            model->rmemory -= net_skb_memory(skb);
             ll_enqueue(&moved, &skb->node);
         }
         skb = next;
@@ -82,7 +96,7 @@ static void net_socket_move(socket_t *sock, socket_t *model)
     while ((skb = ll_dequeue(&moved, skb_t, node)) != NULL) {
         sem_tryacquire(&model->rsem);
         if (net_socket_push(sock, skb) != 0)
-            kfree(skb);
+            net_skb_free(skb);
     }
 }
 
@@ -93,7 +107,7 @@ static socket_t *net_socket_from(socket_t *model, skb_t *skb)
     assert(skb != NULL);
 
     if (model->proto->accept == NULL) {
-        kfree(skb);
+        net_skb_free(skb);
         return NULL;
     }
 
@@ -152,11 +166,16 @@ int net_socket_close(socket_t *sock)
 /* Bind a name to a socket - set its local address */
 int net_socket_bind(socket_t *sock, uint8_t *addr, size_t len)
 {
-    if (sock->flags & NET_ADDR_BINDED)
+    if (sock->proto->addrlen != len) {
+        errno = EINVAL;
         return -1;
-    if (sock->proto->addrlen != len)
-        return -1;
+    }
     mtx_lock(&sock->lock);
+    if (sock->flags & (NET_ADDR_BINDED | NET_SOCK_CLOSED)) {
+        mtx_unlock(&sock->lock);
+        errno = EINVAL;
+        return -1;
+    }
     // The protocol might complete the address
     memcpy(sock->laddr, addr, len);
     if (sock->proto->bind && sock->proto->bind(sock, addr, len) != 0) {
@@ -173,11 +192,16 @@ int net_socket_bind(socket_t *sock, uint8_t *addr, size_t len)
 /* Connect a socket with a single address - set its remote address */
 int net_socket_connect(socket_t *sock, uint8_t *addr, size_t len)
 {
-    if (sock->flags & NET_ADDR_CONNECTED)
+    if (sock->proto->addrlen != len) {
+        errno = EINVAL;
         return -1;
-    if (sock->proto->addrlen != len)
-        return -1;
+    }
     mtx_lock(&sock->lock);
+    if (sock->flags & (NET_ADDR_CONNECTED | NET_SOCK_CLOSED)) {
+        errno = sock->flags & NET_SOCK_CLOSED ? EBADF : EISCONN;
+        mtx_unlock(&sock->lock);
+        return -1;
+    }
     if (sock->proto->connect && sock->proto->connect(sock, addr, len) != 0) {
         mtx_unlock(&sock->lock);
         return -1;
@@ -191,55 +215,88 @@ int net_socket_connect(socket_t *sock, uint8_t *addr, size_t len)
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
 
-/* Get a single buffer for all the parts of a message, which should be freed with
- * net_socket_ungather(). It can't be bigger than NET_MAX_MESSAGE. */
-static char *net_socket_gather(const netmsg_t *msg, size_t *len, bool sending)
+/* Get the next buffer of a message, and move after `len` bytes at most */
+static char *net_iter_next(net_iter_t *iter, size_t *len)
 {
-    if (msg == NULL || msg->iolven == 0 || msg->iolven > IOVLEN_MAX)
-        return NULL;
-    *len = msg->iov[0].len;
-    if (msg->iolven == 1)
-        return msg->iov[0].buf;
+    while (iter->count > 0 && iter->off >= iter->iov->len) {
+        iter->iov++;
+        iter->count--;
+        iter->off = 0;
+    }
+    assert(iter->count > 0);
+    char *ptr = iter->iov->buf + iter->off;
+    *len = MIN(*len, iter->iov->len - iter->off);
+    iter->off += *len;
+    return ptr;
+}
 
+/* Take the next bytes of a message */
+int net_iter_read(net_iter_t *iter, void *buf, size_t len)
+{
+    char *dst = buf;
+    while (len > 0) {
+        size_t lg = len;
+        const char *src = net_iter_next(iter, &lg);
+        if (!iter->user)
+            memcpy(dst, src, lg);
+        else if (copy_from_user(dst, src, lg) != 0)
+            return -1;
+        dst += lg;
+        len -= lg;
+    }
+    return 0;
+}
+
+/* Fill the next bytes of a message */
+int net_iter_write(net_iter_t *iter, const void *buf, size_t len)
+{
+    const char *src = buf;
+    while (len > 0) {
+        size_t lg = len;
+        char *dst = net_iter_next(iter, &lg);
+        if (!iter->user)
+            memcpy(dst, src, lg);
+        else if (copy_to_user(dst, src, lg) != 0)
+            return -1;
+        src += lg;
+        len -= lg;
+    }
+    return 0;
+}
+
+/* Prepare to go through the buffers of a message, gives their total length */
+static size_t net_iter_init(net_iter_t *iter, const netmsg_t *msg)
+{
+    assert(msg != NULL && msg->iolven <= IOVLEN_MAX);
+    iter->iov = msg->iov;
+    iter->count = msg->iolven;
+    iter->off = 0;
+    iter->user = msg->user;
     size_t total = 0;
     for (unsigned i = 0; i < msg->iolven; ++i)
         total += MIN(msg->iov[i].len, NET_MAX_MESSAGE);
-    if (sending && total > NET_MAX_MESSAGE)
-        return NULL;
-    *len = MIN(total, NET_MAX_MESSAGE);
-    char *buf = kalloc(MAX(1, *len));
-    size_t off = 0;
-    for (unsigned i = 0; sending && i < msg->iolven; ++i) {
-        memcpy(&buf[off], msg->iov[i].buf, msg->iov[i].len);
-        off += msg->iov[i].len;
-    }
-    return buf;
+    return total;
 }
 
-static void net_socket_ungather(const netmsg_t *msg, char *buf)
-{
-    if (msg->iolven != 1)
-        kfree(buf);
-}
-
-/* Sending a series of data to an address */
+/* Sending a series of data to an address, a connected socket doesn't need it */
 long net_socket_send(socket_t *sock, const netmsg_t *msg, int flags)
 {
     assert(sock != NULL && sock->proto != NULL);
     assert(sock->proto->send != NULL);
-    size_t len;
-    char *buf = net_socket_gather(msg, &len, true);
-    if (buf == NULL)
-        return -1;
+    net_iter_t iter;
+    size_t len = net_iter_init(&iter, msg);
 
     long ret = -1;
     mtx_lock(&sock->lock);
-    if (sock->flags & NET_ADDR_CONNECTED)
-        ret = sock->proto->send(sock, sock->raddr, buf, len, flags);
+    if (sock->flags & NET_SOCK_CLOSED)
+        errno = EBADF;
     else if (msg->addrlen == sock->proto->addrlen)
-        ret = sock->proto->send(sock, msg->addr, buf, len, flags);
+        ret = sock->proto->send(sock, msg->addr, &iter, len, flags);
+    else if (sock->flags & NET_ADDR_CONNECTED)
+        ret = sock->proto->send(sock, sock->raddr, &iter, len, flags);
+    else
+        errno = EDESTADDRREQ;
     mtx_unlock(&sock->lock);
-    net_socket_ungather(msg, buf);
     return ret;
 }
 
@@ -249,25 +306,21 @@ long net_socket_recv(socket_t *sock, netmsg_t *msg, int flags)
 {
     assert(sock != NULL && sock->proto != NULL);
     assert(sock->proto->recv != NULL);
-    size_t len;
+    net_iter_t iter;
+    size_t len = net_iter_init(&iter, msg);
     uint8_t addr[NET_MAX_HWADRLEN];
-    char *buf = net_socket_gather(msg, &len, false);
-    if (buf == NULL)
-        return -1;
 
     net_socket_open(sock);
-    long ret = sock->proto->recv(sock, addr, buf, len, flags);
-    if (ret >= 0 && msg->addrlen == sock->proto->addrlen)
-        memcpy(msg->addr, addr, sock->proto->addrlen);
-    net_socket_release(sock);
-
-    size_t off = 0;
-    for (unsigned i = 0; msg->iolven != 1 && i < msg->iolven && (long)off < ret; ++i) {
-        size_t part = MIN(msg->iov[i].len, ret - off);
-        memcpy(msg->iov[i].buf, &buf[off], part);
-        off += part;
+    long ret = sock->proto->recv(sock, addr, &iter, len, flags);
+    if (ret >= 0) {
+        if (msg->addrlen == sock->proto->addrlen)
+            memcpy(msg->addr, addr, sock->proto->addrlen);
+        msg->length = ret;
+        ret = MIN((size_t)ret, len);
     }
-    net_socket_ungather(msg, buf);
+    int err = errno;
+    net_socket_release(sock);
+    errno = err;
     return ret;
 }
 
@@ -322,25 +375,30 @@ socket_t *net_socket_accept(socket_t *sock, xtime_t timeout)
     return client;
 }
 
-/* Wait for an incoming packet on this socket */
+/* Wait for an incoming packet on this socket. A signal can stop it, only the tasks
+ * of the applications receive some. */
 skb_t *net_socket_pull(socket_t *sock, uint8_t *addr, int length, xtime_t timeout)
 {
     struct timespec xt = net_timeout(timeout);
-    if (timeout < 0)
-        sem_acquire(&sock->rsem);
-    else if (timeout == 0 && sem_tryacquire(&sock->rsem) == thrd_busy)
+    int ret = timeout == 0 ? sem_tryacquire(&sock->rsem) : sem_acquire_intr(&sock->rsem, timeout < 0 ? NULL : &xt);
+    if (ret != thrd_success) {
+        errno = ret == thrd_busy ? EAGAIN : EINTR;
         return NULL;
-    else if (timeout > 0 && sem_timedacquire(&sock->rsem, &xt) == thrd_busy)
-        return NULL;
+    }
 
     if (sock->flags & NET_SOCK_CLOSED) {
         sem_release(&sock->rsem); // For the next one
+        errno = EBADF;
         return NULL;
     }
 
     splock_lock(&sock->rlock);
     skb_t *skb = ll_dequeue(&sock->lskb, skb_t, node);
+    if (skb != NULL)
+        sock->rmemory -= net_skb_memory(skb);
     splock_unlock(&sock->rlock);
+    if (skb == NULL)
+        errno = EAGAIN;
     return skb;
 }
 
@@ -348,12 +406,14 @@ skb_t *net_socket_pull(socket_t *sock, uint8_t *addr, int length, xtime_t timeou
  * the caller still has the packet. */
 int net_socket_push(socket_t *sock, skb_t *skb)
 {
+    size_t memory = net_skb_memory(skb);
     splock_lock(&sock->rlock);
-    if (sock->lskb.count_ >= NET_MAX_SOCK_QUEUE) {
+    if (sock->lskb.count_ >= NET_MAX_SOCK_QUEUE || sock->rmemory + memory > NET_MAX_SOCK_MEMORY) {
         splock_unlock(&sock->rlock);
         return -1;
     }
     ll_enqueue(&sock->lskb, &skb->node);
+    sock->rmemory += memory;
     splock_unlock(&sock->rlock);
     sem_release(&sock->rsem);
     return 0;
@@ -367,6 +427,8 @@ EXPORT_SYMBOL(net_socket_bind, 0);
 EXPORT_SYMBOL(net_socket_connect, 0);
 EXPORT_SYMBOL(net_socket_send, 0);
 EXPORT_SYMBOL(net_socket_recv, 0);
+EXPORT_SYMBOL(net_iter_read, 0);
+EXPORT_SYMBOL(net_iter_write, 0);
 EXPORT_SYMBOL(net_socket_write, 0);
 EXPORT_SYMBOL(net_socket_read, 0);
 EXPORT_SYMBOL(net_socket_accept, 0);

@@ -106,13 +106,14 @@ fi
 # once, which `read` doesn't do, and `timeout` doesn't exist on macOS.
 exchange() {
     local size reader
+    # The last ones have many fragments, but macOS limits them to 9216 bytes
     exec 3<>"/dev/udp/127.0.0.1/$PORT" || return 1
-    for size in 1 2 63 500 1001 1400; do
+    for size in 1 2 63 500 1001 1400 1473 4000 8000; do
         printf "%${size}s" "" | tr ' ' "$((size % 10))" >"$OUT/sent"
         : >"$OUT/received"
-        dd bs=2048 count=1 <&3 >"$OUT/received" 2>/dev/null &
+        dd bs=16384 count=1 <&3 >"$OUT/received" 2>/dev/null &
         reader=$!
-        dd if="$OUT/sent" bs=2048 count=1 >&3 2>/dev/null
+        dd if="$OUT/sent" bs=16384 count=1 >&3 2>/dev/null
         for _ in $(seq 100); do
             kill -0 $reader 2>/dev/null || break
             sleep 0.05

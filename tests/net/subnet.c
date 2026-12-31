@@ -36,6 +36,7 @@ netstack_t *lan_init(const char *name, int cards);
 int lan_connect(subnet_t *subnet, ifnet_t *ifnet);
 int lan_disconnect(subnet_t *subnet, ifnet_t *ifnet);
 void lan_lose(int count);
+void lan_shuffle(int count, int copies);
 int lan_fuzz(subnet_t *subnet, int count, unsigned seed);
 void eth_setup(netstack_t *);
 int ip4_start(netstack_t *);
@@ -53,6 +54,13 @@ static struct {
 } lan_saved[LAN_SAVED];
 static int lan_count = 0;
 static int lan_lost = 0; // Number of packets to lose
+
+// Packets to send later, in another order
+#define LAN_SHUFFLED 64
+static skb_t *lan_shuffled[LAN_SHUFFLED];
+static int lan_shuffle_count = 0;
+static int lan_shuffle_wait = 0;
+static int lan_shuffle_copies = 0;
 
 // The devices are used by the deamon of each stack
 static mtx_t lan_lock;
@@ -83,6 +91,35 @@ int fake_eth_close(ifnet_t *net)
     return 0;
 }
 
+/* Everybody else receives this packet */
+static void lan_dispatch(subnet_t *subnet, skb_t *skb)
+{
+    for (unsigned i = 0; i < subnet->len; ++i) {
+        if (subnet->slots[i] && subnet->slots[i] != skb->ifnet)
+            net_skb_recv(subnet->slots[i], skb->buf, skb->length);
+    }
+}
+
+/* Keep a packet, then send them all with the last one */
+static void lan_mix(subnet_t *subnet, skb_t *skb)
+{
+    skb_t *copy = malloc(sizeof(skb_t) + skb->length);
+    memcpy(copy, skb, sizeof(skb_t) + skb->length);
+    lan_shuffled[lan_shuffle_count++] = copy;
+    if (lan_shuffle_count < lan_shuffle_wait)
+        return;
+    for (int i = 0; i < lan_shuffle_copies; ++i)
+        lan_dispatch(subnet, lan_shuffled[rand() % (lan_shuffle_count - 1)]);
+    while (lan_shuffle_count > 0) {
+        int idx = rand() % lan_shuffle_count;
+        copy = lan_shuffled[idx];
+        lan_shuffled[idx] = lan_shuffled[--lan_shuffle_count];
+        lan_dispatch(subnet, copy);
+        free(copy);
+    }
+    lan_shuffle_wait = 0;
+}
+
 /* Fake ethernet controller, method to send a packet */
 static int fake_eth_send(ifnet_t *net, skb_t *skb)
 {
@@ -109,10 +146,10 @@ static int fake_eth_send(ifnet_t *net, skb_t *skb)
         memcpy(lan_saved[idx].buf, skb->buf, skb->length);
     }
 
-    for (unsigned i = 0; i < subnet->len && !lost; ++i) {
-        if (subnet->slots[i] && subnet->slots[i] != net)
-            net_skb_recv(subnet->slots[i], skb->buf, skb->length);
-    }
+    if (!lost && lan_shuffle_wait > 0)
+        lan_mix(subnet, skb);
+    else if (!lost)
+        lan_dispatch(subnet, skb);
     mtx_unlock(&lan_lock);
     return 0;
 }
@@ -207,6 +244,15 @@ void lan_lose(int count)
 {
     mtx_lock(&lan_lock);
     lan_lost = count;
+    mtx_unlock(&lan_lock);
+}
+
+/* The next packets will be sent together in another order, and some of them twice */
+void lan_shuffle(int count, int copies)
+{
+    mtx_lock(&lan_lock);
+    lan_shuffle_wait = MIN(count, LAN_SHUFFLED);
+    lan_shuffle_copies = copies;
     mtx_unlock(&lan_lock);
 }
 

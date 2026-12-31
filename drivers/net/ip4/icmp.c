@@ -20,6 +20,7 @@
 #include "ip4.h"
 #include <kernel/threads.h>
 #include <kernel/core.h>
+#include <stddef.h>
 
 typedef struct icmp_header icmp_header_t;
 
@@ -35,31 +36,20 @@ PACK(struct icmp_header {
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
 
-/* Build and send an ICMP packet from provided parameters */
-static int icmp_packet(ifnet_t *ifnet, ip4_route_t *route, int type, int code, uint32_t data, const char *buf, int len)
+/* Build and send an ICMP packet, its content comes from a buffer or from a received packet */
+static int icmp_packet(ip4_route_t *route, int type, int code, uint32_t data, net_iter_t *iter, skb_t *source, unsigned len)
 {
-    assert(ifnet != NULL && ifnet->stack != NULL && ifnet->proto != NULL);
-    skb_t *skb = net_packet(ifnet);
-    if (unlikely(skb == NULL))
-        return -1;
-    if (ip4_header(skb, route, IP4_ICMP, len + sizeof(icmp_header_t)) != 0)
-        return net_skb_trash(skb);
-
-    net_log(skb, ",icmp");
-    icmp_header_t *header = net_skb_reserve(skb, sizeof(icmp_header_t));
-    if (unlikely(header == NULL)) {
-        net_log(skb, ":Unexpected end of data");
-        return net_skb_trash(skb);
-    }
-
-    header->type = type;
-    header->code = code;
-    header->data = data;
-    header->checksum = 0;
-    if (len > 0 && net_skb_write(skb, buf, len) != 0)
-        return net_skb_trash(skb);
-    header->checksum = ip4_checksum(header, sizeof(icmp_header_t) + len);
-    return net_skb_send(skb);
+    icmp_header_t header = { .type = type, .code = code, .data = data, .checksum = 0 };
+    ip4_payload_t payload = {
+        .protocol = IP4_ICMP,
+        .header = &header,
+        .header_length = sizeof(header),
+        .checksum = offsetof(icmp_header_t, checksum),
+        .iter = iter,
+        .skb = source,
+        .length = len,
+    };
+    return ip4_send(route, &payload);
 }
 
 /* Handle an ICMP package and respond if required */
@@ -73,13 +63,12 @@ int icmp_receive(skb_t *skb, const ip4_header_t *ip, unsigned length, bool broad
         return -1;
     }
 
-    if (ip4_checksum(header, length) != 0) {
+    if (ip4_skb_checksum(NULL, 0, skb, header, length) != 0) {
         net_log(skb, ":Bad checksum");
         return -1;
     }
 
     length -= sizeof(icmp_header_t);
-    const char *buf = (const char *)&skb->buf[skb->pen];
     ip4_info_t *info = ip4_readinfo(skb->ifnet);
 
     // Never respond to a broadcast, everybody would do so
@@ -92,7 +81,7 @@ int icmp_receive(skb_t *skb, const ip4_header_t *ip, unsigned length, bool broad
         route.ttl = info->ttl;
         if (route.net->protocol == NET_AF_ETH)
             memcpy(route.addr, skb->addr, ETH_ALEN);
-        icmp_packet(skb->ifnet, &route, ICMP_PONG, 0, header->data, buf, length);
+        icmp_packet(&route, ICMP_PONG, 0, header->data, NULL, skb, length);
 
     } else if (header->type == ICMP_PONG) {
         net_qry_t *qry;
@@ -105,16 +94,19 @@ int icmp_receive(skb_t *skb, const ip4_header_t *ip, unsigned length, bool broad
             // Check the payload!
             ll_remove(&info->qry_pings, &qry->lnode);
             qry->elapsed = xtime_read(XTIME_CLOCK) - qry->start;
-            qry->success = qry->len == length && memcmp(qry->res, buf, length) == 0;
-            qry->len = MIN(length, NET_MAX_RESPONSE);
-            memcpy(qry->res, buf, qry->len);
+            uint8_t res[NET_MAX_RESPONSE];
+            unsigned lg = MIN(length, NET_MAX_RESPONSE);
+            net_skb_read(skb, res, lg);
+            qry->success = qry->len == length && memcmp(qry->res, res, lg) == 0;
+            qry->len = lg;
+            memcpy(qry->res, res, lg);
             qry->received = true;
             cnd_broadcast(&info->qry_cnd);
         }
         mtx_unlock(&info->qry_lock);
     }
 
-    kfree(skb);
+    net_skb_free(skb);
     return 0;
 }
 
@@ -130,20 +122,20 @@ int icmp_ping(ip4_route_t *route, const char *buf, unsigned len, net_qry_t *qry)
     ip4_info_t *info = ip4_readinfo(route->net);
 
     if (qry != NULL) {
-        // The payload is kept in order to check the response
-        if (len > NET_MAX_RESPONSE)
-            return -1;
+        // The start of the payload is kept in order to check the response
         memset(qry, 0, sizeof(net_qry_t));
         qry->start = xtime_read(XTIME_CLOCK);
         qry->len = len;
-        memcpy(qry->res, buf, len);
+        memcpy(qry->res, buf, MIN(len, NET_MAX_RESPONSE));
         qry->key = data;
         mtx_lock(&info->qry_lock);
         ll_append(&info->qry_pings, &qry->lnode);
         mtx_unlock(&info->qry_lock);
     }
 
-    if (icmp_packet(route->net, route, ICMP_PING, 0, data, buf, len) == 0)
+    iovec_t iov = { .buf = (char *)buf, .len = len };
+    net_iter_t iter = { .iov = &iov, .count = 1 };
+    if (icmp_packet(route, ICMP_PING, 0, data, &iter, NULL, len) == 0)
         return 0;
     if (qry != NULL)
         ip4_qry_wait(info, &info->qry_pings, qry, 0);

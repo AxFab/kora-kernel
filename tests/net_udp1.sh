@@ -50,7 +50,11 @@ RECVFROM @a @r 192.168.0.2:4000
 EXPECT EQ @d @r
 SOCKET bob @t udp
 CONNECT @t 192.168.0.1:7003
-DATA @d 1473
+DATA @d 65507
+SENDTO @s 192.168.0.1:7003 @d
+RECVFROM @a @r 192.168.0.2:4000
+EXPECT EQ @d @r
+DATA @d 65508
 SEND_KO @t @d
 
 # A port is given to the sockets which have none

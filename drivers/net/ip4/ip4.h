@@ -71,6 +71,7 @@ typedef struct ip4_subnet ip4_subnet_t;
 typedef struct ip4_class ip4_class_t;
 typedef struct ip4_header ip4_header_t;
 typedef struct ip4_arp ip4_arp_t;
+typedef struct ip4_payload ip4_payload_t;
 
 PACK(struct ip4_header {
     uint8_t header_length : 4;
@@ -86,14 +87,40 @@ PACK(struct ip4_header {
     uint8_t target[IP4_ALEN];
 });
 
+#define IP4_MORE_FRAGMENTS 0x2000
+#define IP4_OFFSET_MASK 0x1FFF // By 8 bytes
+#define IP4_MAX_LENGTH 0xFFFF // Of a packet, with its header
+
+/* What ip4_send() has to send: the header of the upper protocol, then the data which come
+ * either from a message or from a received packet. */
+struct ip4_payload {
+    int protocol;
+    const void *header;
+    unsigned header_length;
+    unsigned checksum; // Position of the checksum on the header
+    bool pseudo; // The checksum covers the addresses
+    net_iter_t *iter;
+    skb_t *skb;
+    unsigned length; // Of the data
+};
+
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
 // IPv4
 /* Compute the checksum of some data, it gives zero when they already hold a valid one */
 uint16_t ip4_checksum(const void *ptr, unsigned len);
 /* Compute the checksum used by TCP and UDP, which covers both addresses */
 uint16_t ip4_pseudo_checksum(const uint8_t *source, const uint8_t *target, int protocol, const void *ptr, unsigned len);
-/* Write a IP header on the socket buffer */
+/* Compute the checksum of a received packet made of several parts, `ptr` is on the first one */
+uint16_t ip4_skb_checksum(const ip4_header_t *pseudo, int protocol, skb_t *skb, const void *ptr, unsigned len);
+/* Write a IP header on the socket buffer, for a packet which isn't bigger than the MTU */
 int ip4_header(skb_t *skb, ip4_route_t *route, int protocol, unsigned length);
+/* Send a packet, on several fragments when it's required */
+int ip4_send(ip4_route_t *route, ip4_payload_t *payload);
+/* Keep a fragment until the others come, or returns -1 to let the caller free it. With
+ * the last one, `whole` is the first fragment which holds the others. */
+int ip4_reassemble(skb_t *skb, const ip4_header_t *header, unsigned length, skb_t **whole);
+/* Forget the fragments which wait for too long, or those of an interface */
+void ip4_drop_fragments(ip4_master_t *master, ifnet_t *ifnet);
 /* Handle the reception of an IP4 packet */
 int ip4_receive(skb_t *skb);
 /* Fill-out the prototype structure for IP4 */
@@ -222,6 +249,10 @@ struct ip4_master {
     splock_t rlock;
     llhead_t subnets;
     uint8_t dns[IP4_ALEN];
+
+    mtx_t flock;
+    llhead_t fragments; // Incomplete packets, the oldest is the first
+    size_t fragments_memory;
 };
 
 struct ip4_class

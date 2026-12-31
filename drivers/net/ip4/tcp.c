@@ -84,6 +84,10 @@ int tcp_receive(skb_t *skb, const ip4_header_t *ip, unsigned length)
         return -1;
     }
 
+    // It never uses fragments when both sides follow the MTU
+    if (skb->parts.count_ > 0)
+        return -1;
+
     uint16_t port = htons(header->dest_port);
     // ip4_info_t *info = ip4_readinfo(skb->ifnet);
 
@@ -128,12 +132,12 @@ int tcp_socket_accept(socket_t *sock, socket_t *model, skb_t *skb)
 }
 
 
-long tcp_socket_send(socket_t* sock, const uint8_t* addr, const char* buf, size_t len, int flags)
+long tcp_socket_send(socket_t* sock, const uint8_t* addr, net_iter_t* iter, size_t len, int flags)
 {
     return -1;
 }
 
-long tcp_socket_recv(socket_t* sock, uint8_t* addr, char * buf, size_t len, int flags)
+long tcp_socket_recv(socket_t* sock, uint8_t* addr, net_iter_t* iter, size_t len, int flags)
 {
     return -1;
 }

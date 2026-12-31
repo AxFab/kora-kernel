@@ -30,7 +30,7 @@ DELAY=180
 
 # The scenarios to run. Others files of tests/ are parts, included by those.
 SCENARIOS="mm_start mm_elf net_ip0 net_ping0 net_ping1 net_udp0 net_udp1
-net_dhcp0 net_dns0 net_fuzz0 tsk_main"
+net_frag0 net_dhcp0 net_dns0 net_fuzz0 tsk_main"
 SCENARIOS="$SCENARIOS fs_main fs_walk fs_ext2 fs_ext2img fs_tarfs fs_isofs
 fs_fat12 fs_fat16 fs_fat32 fs_fatimg"
 

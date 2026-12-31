@@ -657,7 +657,7 @@ int dhcp_receive(skb_t *skb, int length)
         break;
     }
 
-    kfree(skb);
+    net_skb_free(skb);
     return 0;
 }
 

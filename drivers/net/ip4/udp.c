@@ -18,6 +18,8 @@
  *   - - - - - - - - - - - - - - -
  */
 #include "ip4.h"
+#include <kernel/errno.h>
+#include <stddef.h>
 
 typedef struct udp_header udp_header_t;
 
@@ -27,6 +29,8 @@ PACK(struct udp_header {
     uint16_t length;
     uint16_t checksum;
 });
+
+#define UDP_MAX_LENGTH (IP4_MAX_LENGTH - sizeof(ip4_header_t) - sizeof(udp_header_t))
 
 /* Look for an ephemeral port on UDP */
 uint16_t udp_ephemeral_port(socket_t *sock)
@@ -81,21 +85,22 @@ int udp_receive(skb_t *skb, const ip4_header_t *ip, unsigned length)
     }
 
     unsigned lg = ntohs(header->length);
-    if (lg < sizeof(udp_header_t) || lg > length) {
+    if (lg < sizeof(udp_header_t) || lg > length || (lg != length && skb->parts.count_ > 0)) {
         net_log(skb, ":Unexpected packet length");
         return -1;
     }
-    if (header->checksum != 0 && ip4_pseudo_checksum(ip->source, ip->target, IP4_UDP, header, lg) != 0) {
+    if (header->checksum != 0 && ip4_skb_checksum(ip, IP4_UDP, skb, header, lg) != 0) {
         net_log(skb, ":Bad checksum");
         return -1;
     }
     length = lg - sizeof(udp_header_t);
-    skb->length = skb->size = skb->pen + length;
+    if (skb->parts.count_ == 0) // Forget the padding
+        skb->length = skb->size = skb->pen + length;
 
     uint16_t port = ntohs(header->dest_port);
     ip4_info_t *info = ip4_readinfo(skb->ifnet);
     if ((port == IP4_PORT_DHCP && info->use_dhcp) || (port == IP4_PORT_DHCP_SRV && info->use_dhcp_server))
-        return dhcp_receive(skb, length);
+        return skb->parts.count_ == 0 ? dhcp_receive(skb, length) : -1; // Never that big
 
     memcpy(&skb->addr[skb->addrlen], &header->src_port, sizeof(uint16_t));
     skb->addrlen += sizeof(uint16_t);
@@ -131,20 +136,29 @@ int udp_socket_accept(socket_t *sock, socket_t *model, skb_t *skb)
 
 int udp_socket_connect(socket_t *sock, const uint8_t *addr, size_t len)
 {
-    // Nothing is sent, just check this is a valid address
+    // Nothing is sent, just check this is a valid address. It needs a port to receive
     static const uint8_t none[IP4_ALEN] = { 0 };
-    if (len < 6 || memcmp(addr, none, IP4_ALEN) == 0 || (addr[4] == 0 && addr[5] == 0))
+    if (len < 6 || memcmp(addr, none, IP4_ALEN) == 0 || (addr[4] == 0 && addr[5] == 0)) {
+        errno = EINVAL;
+        return -1;
+    }
+    if (!(sock->flags & NET_ADDR_BINDED) && udp_ephemeral_port(sock) == 0)
         return -1;
     return 0;
 }
 
 /* Send a single datagram */
-long udp_socket_send(socket_t *sock, const uint8_t *addr, const char *buf, size_t len, int flags)
+long udp_socket_send(socket_t *sock, const uint8_t *addr, net_iter_t *iter, size_t len, int flags)
 {
-    assert(sock && addr && (buf || len == 0));
+    assert(sock && addr && iter);
     uint16_t rport = (addr[4] << 8) | addr[5];
-    if (rport == 0 || len > 0xFFFF)
+    if (rport == 0) {
+        errno = EINVAL;
         return -1;
+    } else if (len > UDP_MAX_LENGTH) {
+        errno = EMSGSIZE;
+        return -1;
+    }
 
     // Look for a route
     ip4_route_t route;
@@ -152,32 +166,36 @@ long udp_socket_send(socket_t *sock, const uint8_t *addr, const char *buf, size_
         return -1;
     if (!(sock->flags & NET_ADDR_BINDED) && udp_ephemeral_port(sock) == 0)
         return -1;
-    uint16_t lport = (sock->laddr[4] << 8) | sock->laddr[5];
 
-    // It's refused when bigger than the MTU
-    skb_t *skb = net_packet(route.net);
-    if (udp_header(skb, &route, len, rport, lport) != 0)
-        return net_skb_trash(skb);
-    net_skb_write(skb, buf, len);
-    udp_checksum(skb, &route, len);
-    return net_skb_send(skb) != 0 ? -1 : (long)len;
+    udp_header_t header = {
+        .src_port = htons((sock->laddr[4] << 8) | sock->laddr[5]),
+        .dest_port = htons(rport),
+        .length = htons(len + sizeof(udp_header_t)),
+    };
+    ip4_payload_t payload = {
+        .protocol = IP4_UDP,
+        .header = &header,
+        .header_length = sizeof(header),
+        .checksum = offsetof(udp_header_t, checksum),
+        .pseudo = true,
+        .iter = iter,
+        .length = len,
+    };
+    return ip4_send(&route, &payload) != 0 ? -1 : (long)len;
 }
 
 /* Receive a single datagram, what doesn't fit on the buffer is lost */
-long udp_socket_recv(socket_t *sock, uint8_t *addr, char *buf, size_t len, int flags)
+long udp_socket_recv(socket_t *sock, uint8_t *addr, net_iter_t *iter, size_t len, int flags)
 {
-    skb_t *skb = NULL;
-    while (skb == NULL) {
-        skb = net_socket_pull(sock, NULL, 0, -1);
-        if (skb == NULL && (sock->flags & NET_SOCK_CLOSED))
-            return -1;
-    }
+    skb_t *skb = net_socket_pull(sock, NULL, 0, flags & NET_MSG_NOWAIT ? 0 : sock->rtimeout);
+    if (skb == NULL)
+        return -1;
 
-    long lg = MIN(len, skb->length - skb->pen);
-    net_skb_read(skb, buf, lg);
+    long length = net_skb_left(skb);
     memcpy(addr, &skb->addr[skb->addrlen - 6], 6);
-    kfree(skb);
-    return lg;
+    int ret = net_skb_copy(skb, iter, MIN(len, (size_t)length));
+    net_skb_free(skb);
+    return ret != 0 ? -1 : length;
 }
 
 int udp_socket_close(socket_t *sock)

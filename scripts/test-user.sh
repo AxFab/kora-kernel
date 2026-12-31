@@ -9,7 +9,7 @@
 #
 # QEMU puts the modules just after the kernel, and a larger ramdisk would overlap
 # the video memory (0xA0000). That's why there are only the drivers we need, without
-# their debug symbols.
+# their symbols.
 #
 # The tests format and use two disks, those are files of build/user/. The last test
 # turns off the computer while programs use both volumes: they must be clean.
@@ -71,8 +71,9 @@ BUILD="$BUILD
             -o $OUT/bin/\$(basename \$file .c) \$file
     done
     for mod in vga ata ext2 vfat; do
-        ${CROSS}strip -g -o $OUT/\$mod.ko lib/\$mod.ko
-    done"
+        ${CROSS}strip -s -o $OUT/\$mod.ko lib/\$mod.ko
+    done
+    ${CROSS}nm bin/kora-i386.krn | sed -n 's/^\([0-9a-f]*\) . end\$/\1/p' >$OUT/end.txt"
 if ! docker run --rm -v "$REPO_ROOT:/src" -w /src "$DOCKER_IMAGE" \
         bash -c "$BUILD" >"$OUT/build.log" 2>&1; then
     tail -n 30 "$OUT/build.log"
@@ -85,8 +86,10 @@ fi
 export COPYFILE_DISABLE=1
 echo "This is not a program" >"$OUT/bin/invalid"
 (cd "$OUT" && tar --format=ustar -b 1 -cf user.tar vga.ko ata.ko ext2.ko vfat.ko bin)
-if [ "$(wc -c <"$OUT/user.tar")" -gt 261120 ]; then
-    echo "The ramdisk is too large, it would overlap the video memory" >&2
+# The next page after the kernel, and 1 KB at the end for the data of the multiboot
+FREE=$((0xA0000 - 1024 - (0x$(cat "$OUT/end.txt") + 4095) / 4096 * 4096))
+if [ "$(wc -c <"$OUT/user.tar")" -gt $FREE ]; then
+    echo "The ramdisk is too large ($(wc -c <"$OUT/user.tar") bytes, limit $FREE), it would overlap the video memory" >&2
     exit 1
 fi
 

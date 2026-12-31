@@ -125,7 +125,7 @@ directories inside the build tree (defaults to the source tree).
 make                   # Build the kernel (freestanding, requires cross-compiler)
 make check             # Build and run all hosted unit tests (scripts/check.sh)
 make check TESTS="fs_ext2 net_ip0"  # Only some scenarios
-scripts/test-libc.sh   # Check signals and processes of kora-libc (C89), the same way
+scripts/test-libc.sh   # Check signals, files and sockets of kora-libc, the same way
 scripts/test-libm.sh   # Check openlibm and the FPU on the kernel, the same way
 scripts/test-user.sh   # Run programs on the kernel, under QEMU (needs Docker), `-c 4` for 4 processors
 scripts/run-app.sh calc  # Run a graphical program of kora-utils alone, under QEMU (needs Docker and xorriso)
@@ -347,12 +347,14 @@ The network subsystem is designed around a per-stack-instance model
   protocol registry, daemon thread (`net_deamon()`).
 - `skb.c` — socket kernel buffer (tx: `net_packet()` + `net_skb_write()`
   + `net_skb_send()`; rx: `net_skb_recv()` enqueues to the daemon).
-- `sock.c` — socket lifecycle and send/recv.
+- `sock.c` — socket lifecycle and send/recv. `net_iter_t` reads or writes the buffers
+  of a message, which can be on the memory of a program (`netmsg_t.user`).
 - `eth.c` — Ethernet (802.3) framing, registered as protocol `NET_AF_ETH`.
 - `lo.c` — loopback device (`NET_AF_LO`).
 
 IPv4 and higher protocols live in `drivers/net/ip4/`:
 - `ip4.c` / `ip4_mod.c` — IPv4 routing and receive dispatch
+- `frag.c` — puts the received fragments together
 - `ip4_sock.c` — port allocation and socket lookup
 - `arp.c` — ARP (request / reply / cache)
 - `icmp.c` — ICMP echo request/reply (ping)
@@ -375,6 +377,15 @@ Rules of the network:
   wakes a task, see `e1000_task()`.
 - `socket_t.refs` keeps a socket while someone uses it: `ip4_lookfor_socket()`
   gives one to release. The network doesn't depend on the VFS.
+- A packet can have many parts (`skb_t.parts`, IPv4 fragments): read it with
+  `net_skb_read()`, `net_skb_copy()` and `net_skb_left()`, only the headers are sure to be
+  on the first one. Always release it by `net_skb_free()`, never `kfree()`.
+- What waits for more packets needs limits: `frag.c` keeps 256 KB at most, for 30 seconds,
+  and refuses fragments which overlap. A socket also limits the memory of its queue.
+- A protocol over IPv4 sends with `ip4_send()`, it cuts the message when it's too long.
+- The sockets of the programs are on `src/core/scall_net.c`: an inode without any name
+  owns a reference of the `socket_t`. The port is free as soon as the last descriptor is
+  closed (`usage`), the memory once nobody uses the file (`destroy`).
 - `kprintf(KL_NET, ...)` tells each packet, it's hidden on `src/core/common.c`.
 
 ### `src/tasks` — Scheduler and task management
@@ -428,6 +439,8 @@ TS_RUNNING → TS_ABORTED`.
   names and files. `struct filemeta` is shared with the libc: `mode` and `links` are
   only written with `STAT_FULL`, a new field needs a new flag
 - **`scall_io.c`** — `sys_read`, `sys_write`, `sys_seek`
+- **`scall_net.c`** — `sys_socket`, `sys_bind`, `sys_connect`, `sys_sendmsg`,
+  `sys_recvmsg`, `sys_sockname`, `sys_sockopt`
 - **`scall_mem.c`** — `sys_mmap`, `sys_munmap`, `sys_mprotect`
 - **`scall_sys.c`** — `sys_ginfo`, `sys_sinfo`, `sys_xtime`
 - **`scall_task.c`** — `sys_exit`, `sys_spawn`, `sys_thread`,
@@ -469,7 +482,8 @@ The driver `vga.ko` is on the ramdisk for the `screen:` tests.
 with `e2fsck` and `fsck.fat`.  The mode `files` of `tests/user/child.c` changes the
 same few files from several threads, run it after a change of `src/vfs/fnode.c`.
 QEMU puts the ramdisk right after the kernel (`-initrd`): both together must stay
-under the video memory (0xA0000), so 255 KB for the ramdisk. Strip the drivers.
+under the video memory (0xA0000), else programs crash without any reason. The drivers
+are stripped, and the script refuses a ramdisk larger than what the kernel leaves.
 Run it with `-c 1`, `-c 2` and `-c 4` after a change of the scheduler, the memory
 or a lock: it also checks that the tasks use all those processors.
 
