@@ -78,6 +78,7 @@ syscall_info_t __syscalls_info[] = {
     [SYS_KILL] = SCALL_ENTRY(kill, ARG_INT, ARG_INT, ARG_FLG, 0, 0, ARG_INT, 3),
     [SYS_SIGACTION] = SCALL_ENTRY(sigaction, ARG_INT, ARG_PTR, ARG_PTR, 0, 0, ARG_INT, 3),
     [SYS_SIGPROCMASK] = SCALL_ENTRY(sigprocmask, ARG_INT, ARG_PTR, ARG_PTR, 0, 0, ARG_INT, 3),
+    [SYS_ALARM] = SCALL_ENTRY(alarm, ARG_PTR, ARG_PTR, 0, 0, 0, ARG_INT, 1),
 
     [SYS_XTIME] = SCALL_ENTRY(xtime, ARG_INT, ARG_PTR, 0, 0, 0, ARG_INT, 1),
 

@@ -207,6 +207,14 @@ task_t *task_next(size_t pid)
 }
 
 
+/* Threads are known by their process */
+size_t task_process(task_t *task)
+{
+    while (task->is_thread && task->parent != NULL)
+        task = task->parent;
+    return task->pid;
+}
+
 /* Size of an array of strings and its NULL, everything is aligned */
 static size_t strarray_length(const char **array, int *count)
 {
@@ -399,7 +407,7 @@ void task_abort(unsigned signum, bool clean)
 }
 
 /* Wake up a task blocked by task_wait(), the scheduler must be locked */
-static void task_notify(scheduler_t *sch, task_t *parent)
+void task_notify(scheduler_t *sch, task_t *parent)
 {
     if (parent != NULL && parent->waiting) {
         parent->waiting = false;
@@ -430,11 +438,25 @@ void task_ended(task_t *task)
         child->parent = heir;
         if (child->ended)
             task_notify(sch, heir);
+        else if ((heir == NULL || heir->signals == NULL) && signal_stopped(child)) {
+            // Nobody else will do it
+            task_raise(child, SIGHUP, NULL);
+            task_raise(child, SIGCONT, NULL);
+        }
     }
 
-    if (!task->is_thread)
-        task_raise(task->parent, SIGCHLD);
+    if (!task->is_thread) {
+        sigcause_t cause = { .code = CLD_EXITED, .pid = task->pid, .value = task->ret_code };
+        if (task->ret_signum != 0) {
+            cause.code = CLD_KILLED;
+            cause.value = task->ret_signum;
+        }
+        task_raise(task->parent, SIGCHLD, &cause);
+    }
     task_notify(sch, task->parent);
+    // The process might only wait for this thread to be stopped
+    if (task->signals != NULL)
+        signal_halted(task->signals);
     splock_unlock(&sch->lock);
 }
 
@@ -449,7 +471,8 @@ static bool task_wait_match(task_t *task, long pid, int flags)
 
 /* Look for an ended child and release it. Returns its id, or zero when none is
  * ready with WAIT_NOHANG. The id can be -1 for any process. A signal stops the wait
- * with EINTR. */
+ * with EINTR. With WAIT_STOPPED or WAIT_CONTINUED, a child which has just been
+ * stopped or continued is given too, but not released. */
 long task_wait(long pid, struct exitinfo *info, int flags)
 {
     scheduler_t *sch = &__scheduler;
@@ -463,10 +486,24 @@ long task_wait(long pid, struct exitinfo *info, int flags)
         if (task != NULL)
             break;
 
+        bool found = false;
         task = bbtree_first(&sch->task_tree, task_t, node);
-        while (task != NULL && !task_wait_match(task, pid, flags))
-            task = bbtree_next(&task->node, task_t, node);
-        if (task == NULL && !(flags & TWAIT_ALL)) {
+        for (; task != NULL; task = bbtree_next(&task->node, task_t, node)) {
+            if (!task_wait_match(task, pid, flags))
+                continue;
+            found = true;
+            int signum = signal_status(task, flags);
+            if (signum == 0)
+                continue;
+            pid = task->pid;
+            splock_unlock(&sch->lock);
+            if (info != NULL) {
+                info->code = signum == SIGCONT ? WAIT_CONTINUED : WAIT_STOPPED;
+                info->signum = signum;
+            }
+            return pid;
+        }
+        if (!found && !(flags & TWAIT_ALL)) {
             splock_unlock(&sch->lock);
             errno = ECHILD;
             return -1;

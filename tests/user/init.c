@@ -550,12 +550,12 @@ static void test_signals()
     success = failed(signal(SIGKILL, SIG_IGN, 0, 0), EINVAL) && failed(signal(0, SIG_IGN, 0, 0), EINVAL);
     success = success && failed(signal(32, SIG_IGN, 0, 0), EINVAL) && failed(signal(-1, SIG_IGN, 0, 0), EINVAL);
     success = success && failed(syscall(SYS_SIGACTION, SIGUSR1, (long)&action, 0, 0, 0), EINVAL);
-    success = success && failed(signal(SIGUSR1, SIG_IGN, 0, 4), EINVAL);
+    success = success && failed(signal(SIGUSR1, SIG_IGN, 0, 0x100), EINVAL);
     success = success && failed(syscall(SYS_SIGPROCMASK, 5, (long)&action, 0, 0, 0), EINVAL);
     report("signal: wrong actions", success);
     success = failed(kill(99999, 0), ESRCH) && failed(kill(1, SIGKILL), EPERM) && failed(kill(-1, SIGTERM), EPERM);
     success = success && failed(kill(me, 32), EINVAL) && failed(kill(me, -1), EINVAL);
-    success = success && failed(kill(-99999, SIGTERM), ESRCH) && failed(kill(me, SIGSTOP), ENOSYS);
+    success = success && failed(kill(-99999, SIGTERM), ESRCH);
     success = success && failed(kill_thread(1, SIGTERM), ESRCH) && kill(me, 0) == 0 && kill(0, 0) == 0;
     report("signal: wrong targets", success);
 
@@ -1560,6 +1560,8 @@ static void test_pointers()
     } calls[] = {
         { "sleep", SYS_SLEEP, 1, "R0" },
         { "sleep (remain)", SYS_SLEEP, 2, "PW" },
+        { "alarm", SYS_ALARM, 2, "R0" },
+        { "alarm (remain)", SYS_ALARM, 2, "PW" },
         { "futex_wait", SYS_FUTEX_WAIT, 4, "R0P0" },
         { "futex_wait (timeout)", SYS_FUTEX_WAIT, 4, "P0R0" },
         { "futex_requeue", SYS_FUTEX_REQUEUE, 5, "R0000" },
@@ -2386,6 +2388,342 @@ static void test_pty_signals()
     close(fd);
 }
 
+/* -- Stop and continue ----------------------------------------------------- */
+
+/* The next change of a child */
+static int changed(long pid, int code, int signum)
+{
+    struct exitinfo info = { -1, -1 };
+    return wait(pid, &info, WAIT_STOPPED | WAIT_CONTINUED) == pid && info.code == code && info.signum == signum;
+}
+
+static int stopped(long pid, int signum)
+{
+    return changed(pid, WAIT_STOPPED, signum);
+}
+
+static int continued(long pid)
+{
+    return kill(pid, SIGCONT) == 0 && changed(pid, WAIT_CONTINUED, SIGCONT);
+}
+
+/* Continue it until its end: it might come before we look at it, so there isn't
+ * always WAIT_CONTINUED */
+static int finished(long pid, int code)
+{
+    struct exitinfo info = { -1, -1 };
+    return kill(pid, SIGCONT) == 0 && wait(pid, &info, 0) == pid && info.signum == 0 && info.code == code;
+}
+
+/* `in` and `out` are our sides of its pipes */
+static long start_stopped(const char *mode, int *in, int *out)
+{
+    int a[2], b[2];
+    pipe(a);
+    pipe(b);
+    const char *args[] = { "stopped", mode, 0 };
+    int streams[] = { a[0], b[1], b[1] };
+    long pid = spawn_flags(child_path, args, streams, SPW_SIGDFL);
+    close(b[1]);
+    close(a[0]);
+    *in = a[1];
+    *out = b[0];
+    return pid;
+}
+
+/* The child waits for something, and doesn't see that it has been stopped */
+static int stopped_twice(const char *mode, int signum)
+{
+    int in, out;
+    char ch;
+    long pid = start_stopped(mode, &in, &out);
+    int success = pid > 0 && read(out, &ch, 1) == 1;
+    sleep_us(20 * MSEC);
+    success = success && kill(pid, signum) == 0 && stopped(pid, signum) && continued(pid);
+    success = success && kill(pid, signum) == 0 && stopped(pid, signum);
+    sleep_us(120 * MSEC);
+    write(in, "\003", 1);
+    success = success && wait(pid, 0, WAIT_NOHANG) == 0 && finished(pid, 3);
+    close(in);
+    close(out);
+    return success;
+}
+
+/* Is there nothing more to read? What was already there doesn't count. */
+static int silent(int fd)
+{
+    char buf[100];
+    xtime_t start = now(), last = start;
+    signal(SIGALRM, on_signal, 0, 0);
+    alarm_us(100 * MSEC);
+    while (read(fd, buf, sizeof(buf)) > 0 && last - start < 100 * MSEC)
+        last = now();
+    alarm_us(0);
+    signal(SIGALRM, SIG_DFL, 0, 0);
+    return last - start < 50 * MSEC;
+}
+
+static void test_stop()
+{
+    int in, out;
+    char ch;
+    struct exitinfo info = { -1, -1 };
+    collect();
+    long pid = start_stopped("ticks", &in, &out);
+    int success = pid > 0 && read(out, &ch, 1) == 1;
+    success = success && kill(pid, SIGSTOP) == 0 && stopped(pid, SIGSTOP);
+    success = success && silent(out);
+    report("stop: a process and its thread", success);
+    success = wait(pid, 0, WAIT_NOHANG | WAIT_STOPPED | WAIT_CONTINUED) == 0;
+    kill(pid, SIGSTOP);
+    kill(pid, SIGTSTP);
+    sleep_us(20 * MSEC);
+    report("stop: told only once", success && wait(pid, 0, WAIT_NOHANG | WAIT_STOPPED) == 0);
+    success = continued(pid);
+    report("stop: continue", success && !silent(out));
+
+    /* The other signals wait, but not SIGKILL */
+    success = kill(pid, SIGSTOP) == 0 && stopped(pid, SIGSTOP) && kill(pid, SIGTERM) == 0;
+    sleep_us(30 * MSEC);
+    success = success && wait(pid, 0, WAIT_NOHANG) == 0 && kill(pid, SIGCONT) == 0;
+    report("stop: another signal waits", success && wait(pid, &info, 0) == pid && info.signum == SIGTERM);
+    close(in);
+    close(out);
+    pid = start_stopped("ticks", &in, &out);
+    success = read(out, &ch, 1) == 1 && kill(pid, SIGSTOP) == 0 && stopped(pid, SIGSTOP);
+    report("stop: kill a stopped process", success && kill(pid, SIGKILL) == 0
+           && wait(pid, &info, WAIT_STOPPED | WAIT_CONTINUED) == pid && info.signum == SIGKILL && info.code == -SIGKILL);
+    close(in);
+    close(out);
+
+    /* A program which never calls the kernel, many times */
+    pid = start_quiet("signal", "spin");
+    success = 1;
+    for (int i = 0; i < 50 && success; ++i)
+        success = kill(pid, SIGSTOP) == 0 && stopped(pid, SIGSTOP) && continued(pid);
+    report("stop: 50 times", success);
+    for (int i = 0; i < 500; ++i) { // Without any wait
+        kill(pid, SIGSTOP);
+        kill(pid, SIGCONT);
+    }
+    wait(pid, 0, WAIT_NOHANG | WAIT_STOPPED | WAIT_CONTINUED);
+    success = kill(pid, SIGSTOP) == 0 && stopped(pid, SIGSTOP);
+    report("stop: 500 times at once", success && kill(pid, SIGKILL) == 0 && wait(pid, 0, 0) == pid);
+
+    report("stop: during a read", stopped_twice("read", SIGSTOP) && stopped_twice("read", SIGTSTP));
+    report("stop: during a sleep", stopped_twice("sleep", SIGTTIN));
+    report("stop: during a futex", stopped_twice("futex", SIGTTOU));
+
+    /* What comes during the stop isn't taken */
+    int fds[2];
+    pipe(fds);
+    const char *args[] = { "stopped", "read", 0 };
+    int streams[] = { fds[0], 1, 1 };
+    pid = spawn_flags(child_path, args, streams, SPW_SIGDFL);
+    sleep_us(30 * MSEC);
+    success = kill(pid, SIGSTOP) == 0 && stopped(pid, SIGSTOP) && write(fds[1], "a", 1) == 1;
+    sleep_us(30 * MSEC);
+    success = success && read(fds[0], &ch, 1) == 1 && ch == 'a' && continued(pid);
+    sleep_us(20 * MSEC);
+    success = success && write(fds[1], "b", 1) == 1 && wait(pid, &info, 0) == pid && info.code == 'b';
+    report("stop: a stopped process takes nothing", success);
+    close_pipe(fds);
+
+    /* Blocked, caught or ignored */
+    pid = start_stopped("blocked", &in, &out);
+    success = read(out, &ch, 1) == 1 && stopped(pid, SIGTSTP);
+    report("stop: blocked before", success && finished(pid, 3));
+    close(in);
+    close(out);
+    report("stop: forgotten after SIGCONT", run_child("stopped", "cancel") == 3);
+    pid = start_stopped("caught", &in, &out);
+    success = read(out, &ch, 1) == 1 && kill(pid, SIGTSTP) == 0 && read(out, &ch, 1) == 1 && ch == 'h';
+    sleep_us(20 * MSEC);
+    success = success && kill(pid, SIGSTOP) == 0 && stopped(pid, SIGSTOP) && kill(pid, SIGCONT) == 0;
+    report("stop: with handlers", success && wait(pid, &info, 0) == pid && info.code == 3);
+    close(in);
+    close(out);
+    success = failed(signal(SIGSTOP, SIG_IGN, 0, 0), EINVAL) && failed(wait(-1, 0, 4), EINVAL);
+    report("stop: wrong parameters", success);
+
+    /* The parent */
+    signals = 0;
+    signal(SIGCHLD, on_signal, 0, SA_RESTART);
+    pid = start_quiet("signal", "spin");
+    success = kill(pid, SIGSTOP) == 0 && stopped(pid, SIGSTOP) && continued(pid) && signals == 2;
+    signal(SIGCHLD, on_signal, 0, SA_RESTART | SA_NOCLDSTOP);
+    success = success && kill(pid, SIGSTOP) == 0 && stopped(pid, SIGSTOP) && signals == 2;
+    success = success && kill(pid, SIGKILL) == 0 && wait(pid, 0, 0) == pid && signals == 3;
+    signal(SIGCHLD, SIG_DFL, 0, 0);
+    report("stop: SIGCHLD and SA_NOCLDSTOP", success);
+    pid = start_stopped("parent", &in, &out);
+    success = wait(pid, &info, 0) == pid && info.code == 3 && read(out, &ch, 1) == 1 && read(out, &ch, 1) == 0;
+    report("stop: the parent ends, so its stopped child too", success);
+    close(in);
+    close(out);
+    pid = start_stopped("orphans", &in, &out);
+    success = wait(pid, &info, 0) == pid && info.code == 3 && read(out, &ch, 1) == 1 && ch == 'o';
+    report("stop: Ctrl+Z does nothing without a parent", success);
+    close(in);
+    close(out);
+}
+
+static long spawn_tty(int slave, const char *mode, int flags)
+{
+    const char *args[] = { "stopped", mode, 0 };
+    int streams[] = { slave, slave, slave };
+    return spawn_flags(child_path, args, streams, flags | SPW_SIGDFL);
+}
+
+/* As a shell does: it's the first group of the terminal, then it gives the terminal
+ * to its commands */
+static void test_pty_stop()
+{
+    int slave;
+    struct exitinfo info = { -1, -1 };
+    int fd = open_pty(&slave);
+    long shell = spawn_tty(slave, "shell", SPW_GROUP);
+    fcntl(fd, TIOCSPGRP, (long)&shell);
+    int success = reads(fd, "r");
+    type(fd, "\x1a");
+    success = success && reads(fd, "^Z");
+    sleep_us(30 * MSEC);
+    report("pty: ^Z doesn't stop the shell", success && wait(shell, 0, WAIT_NOHANG | WAIT_STOPPED) == 0);
+
+    long pid = spawn_tty(slave, "read", SPW_GROUP);
+    success = stopped(pid, SIGTTIN) && reads(fd, "r");
+    report("pty: a read in background stops", success);
+    fcntl(fd, TIOCSPGRP, (long)&pid); // fg
+    success = success && continued(pid);
+    sleep_us(20 * MSEC);
+    type(fd, "\x1a");
+    success = success && stopped(pid, SIGTSTP) && reads(fd, "^Z");
+    report("pty: ^Z stops a program", success);
+    fcntl(fd, TIOCSPGRP, (long)&shell);
+    // bg: it can be stopped again before we look at it
+    success = success && kill(pid, SIGCONT) == 0 && wait(pid, &info, WAIT_STOPPED) == pid && info.signum == SIGTTIN;
+    fcntl(fd, TIOCSPGRP, (long)&pid);
+    success = success && continued(pid);
+    type(fd, "k\n");
+    report("pty: fg and bg", success && wait(pid, &info, 0) == pid && info.code == 'k' && reads(fd, "k\r\n"));
+    fcntl(slave, TCFLSH, 0); // The end of the line
+
+    long first = spawn_tty(slave, "sleep", SPW_GROUP);
+    fcntl(fd, TIOCSPGRP, (long)&first);
+    pid = spawn_tty(slave, "tty", SPW_GROUP);
+    success = wait(pid, &info, 0) == pid && info.code == 3;
+    report("pty: EIO in background if SIGTTIN is ignored", success);
+    struct termios tio;
+    fcntl(slave, TCGETS, (long)&tio);
+    wait(first, 0, 0);
+    success = reads(fd, "r"); // Of the first one
+    pid = spawn_tty(slave, "tostop", SPW_GROUP);
+    success = success && wait(pid, &info, 0) == pid && info.code == 3;
+    first = spawn_tty(slave, "read", SPW_GROUP);
+    fcntl(fd, TIOCSPGRP, (long)&first);
+    success = success && reads(fd, "wr");
+    tio.c_lflag |= TOSTOP;
+    fcntl(slave, TCSETS, (long)&tio);
+    pid = spawn_tty(slave, "tostop", SPW_GROUP);
+    success = success && stopped(pid, SIGTTOU);
+    fcntl(fd, TIOCSPGRP, (long)&pid);
+    report("pty: TOSTOP", success && finished(pid, 3));
+
+    /* The window is closed while a program is stopped. It was reading when the other
+     * one took the terminal. */
+    success = stopped(first, SIGTTIN);
+    fcntl(fd, TIOCSPGRP, (long)&first);
+    close(slave);
+    close(fd);
+    report("pty: close it, the stopped programs end", success && wait(first, &info, 0) == first && info.signum == SIGHUP);
+    kill(shell, SIGKILL);
+    wait(shell, 0, 0);
+
+    /* A shell which reads while the terminal is for someone else */
+    fd = open_pty(&slave);
+    shell = spawn_tty(slave, "read", SPW_GROUP);
+    fcntl(fd, TIOCSPGRP, (long)&shell);
+    first = spawn_tty(slave, "shell", SPW_GROUP);
+    sleep_us(20 * MSEC);
+    fcntl(fd, TIOCSPGRP, (long)&first);
+    report("pty: the shell isn't stopped by its read", wait(shell, &info, 0) == shell && info.code == 1);
+    close(slave);
+    close(fd);
+    wait(first, 0, 0);
+}
+
+static struct siginfo last_info;
+
+static void on_info(int signum, struct siginfo *info, void *context)
+{
+    signals += info->signo == signum && context == 0;
+    last_info = *info;
+}
+
+static int info_is(int code, long pid, int status)
+{
+    return last_info.code == code && last_info.pid == pid && last_info.status == status;
+}
+
+static void test_signal_info()
+{
+    int me = getpid();
+    signals = 0;
+    signal_info(SIGUSR1, on_info, 0);
+    int success = kill(me, SIGUSR1) == 0 && signals == 1 && info_is(SI_USER, me, 0);
+    success = success && kill_thread(0, SIGUSR1) == 0 && signals == 2 && info_is(SI_USER, me, 0);
+    signal(SIGUSR1, SIG_DFL, 0, 0);
+    report("siginfo: who sent it", success);
+
+    signals = 0;
+    signal_info(SIGCHLD, on_info, SA_RESTART);
+    success = run_child("exit", "3") == 3 && signals == 1 && info_is(CLD_EXITED, last_info.pid, 3);
+    long pid = start_quiet("signal", "spin");
+    success = success && kill(pid, SIGSTOP) == 0 && stopped(pid, SIGSTOP) && info_is(CLD_STOPPED, pid, SIGSTOP);
+    success = success && continued(pid) && info_is(CLD_CONTINUED, pid, SIGCONT);
+    success = success && kill(pid, SIGKILL) == 0 && wait(pid, 0, 0) == pid && info_is(CLD_KILLED, pid, SIGKILL);
+    signal(SIGCHLD, SIG_DFL, 0, 0);
+    report("siginfo: what a child did", success && signals == 4);
+
+    static const char *kinds[] = { "missing", "readonly", "kernel", "illegal", "divide", "float" };
+    success = 1;
+    for (int i = 0; i < 6; ++i) {
+        if (run_child("info", kinds[i]) != 0) {
+            success = 0;
+            write(1, kinds[i], 4);
+        }
+    }
+    report("siginfo: address and reason of a fault", success);
+}
+
+static void test_alarm()
+{
+    signals = 0;
+    signal(SIGALRM, on_signal, 0, 0);
+    xtime_t start = now();
+    int success = alarm_us(50 * MSEC) == 0;
+    sleep_us(1000 * MSEC);
+    xtime_t elapsed = now() - start;
+    success = success && signals == 1 && last_signal == SIGALRM && elapsed >= 50 * MSEC && elapsed < 300 * MSEC;
+    report("alarm: interrupts a sleep", success && alarm_us(0) == 0);
+
+    alarm_us(5000 * MSEC);
+    xtime_t left = alarm_us(40 * MSEC);
+    success = left > 4500 * MSEC && left <= 5000 * MSEC;
+    left = alarm_us(0);
+    success = success && left > 0 && left <= 40 * MSEC;
+    sleep_us(80 * MSEC);
+    report("alarm: replace it, then remove it", success && signals == 1);
+
+    xtime_t wrong = -1;
+    success = failed(syscall(SYS_ALARM, (long)&wrong, 0, 0, 0, 0), EINVAL);
+    signal(SIGALRM, SIG_DFL, 0, 0);
+    struct exitinfo info = { -1, -1 };
+    long pid = start_quiet("stopped", "alarm");
+    success = success && wait(pid, &info, 0) == pid && info.signum == SIGALRM;
+    report("alarm: ends a process", success);
+}
+
 static int print_leak(const char *name, struct resources *a, struct resources *b)
 {
     const struct {
@@ -2739,6 +3077,16 @@ static int leak_signal_handler()
     return signals == 1 ? 0 : -1;
 }
 
+static int leak_stop()
+{
+    return stopped_twice("read", SIGSTOP) ? 0 : -1;
+}
+
+static int leak_alarm()
+{
+    return run_child("stopped", "alarm-end") == 3 ? 0 : -1;
+}
+
 static int leak_thread()
 {
     long pid = thread(end_thread, 5);
@@ -2850,6 +3198,8 @@ static void test_leaks()
     test_leak("run a handler", leak_signal_handler);
     test_leak("kill a process which reads", leak_signal_read);
     test_leak("kill a process with threads", leak_signal_threads);
+    test_leak("stop and continue a process", leak_stop);
+    test_leak("end with an alarm", leak_alarm);
 }
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
@@ -3049,6 +3399,10 @@ int main(int argc, char **argv)
     test_signals();
     test_signal_process();
     test_pty_signals();
+    test_stop();
+    test_pty_stop();
+    test_signal_info();
+    test_alarm();
     test_closed();
     test_calls();
     test_processors();

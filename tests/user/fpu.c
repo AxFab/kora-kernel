@@ -267,8 +267,8 @@ static int do_divide(int simd, int catch)
 /* Give wrong registers to the kernel at the end of a handler */
 static void on_corrupt(int signum)
 {
-    // 12 values on the frame before the registers, see x86sigframe
-    unsigned *area = (unsigned *)__builtin_frame_address(0) + 2 + 12;
+    // 14 values on the frame before the registers, see x86sigframe
+    unsigned *area = (unsigned *)__builtin_frame_address(0) + 2 + 14;
     (void)signum;
     for (int i = 0; i < 128; ++i)
         area[i] = ~0u;

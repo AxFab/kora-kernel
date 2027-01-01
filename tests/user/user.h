@@ -71,6 +71,7 @@ enum {
     SYS_POWER = 46,
     SYS_INSMOD = 47,
     SYS_RMMOD = 48,
+    SYS_ALARM = 56,
 };
 
 typedef long long xtime_t;
@@ -139,6 +140,8 @@ struct dirent {
 #define FT_ACCESSED 4
 
 #define WAIT_NOHANG 1
+#define WAIT_STOPPED 2
+#define WAIT_CONTINUED 8
 
 #define SPW_GROUP 1
 #define SPW_SIGDFL 2
@@ -148,6 +151,7 @@ struct dirent {
 #define SIGINT 2
 #define SIGQUIT 3
 #define SIGILL 4
+#define SIGTRAP 5
 #define SIGABRT 6
 #define SIGFPE 8
 #define SIGKILL 9
@@ -155,13 +159,20 @@ struct dirent {
 #define SIGSEGV 11
 #define SIGUSR2 12
 #define SIGPIPE 13
+#define SIGALRM 14
 #define SIGTERM 15
 #define SIGCHLD 17
+#define SIGCONT 18
 #define SIGSTOP 19
+#define SIGTSTP 20
+#define SIGTTIN 21
+#define SIGTTOU 22
 #define SIGWINCH 28
 #define SIGBIT(n) (1u << ((n) - 1))
 #define SIG_DFL ((void (*)(int))0)
 #define SIG_IGN ((void (*)(int))1)
+#define SA_NOCLDSTOP 1
+#define SA_SIGINFO 4
 #define SA_RESTART 0x10000000
 #define SA_NODEFER 0x40000000
 #define SA_RESETHAND 0x80000000
@@ -250,6 +261,7 @@ struct sigact {
 #define TCGETS 0x5401
 #define TCSETS 0x5402
 #define TCSETSF 0x5404
+#define TCFLSH 0x540B
 #define TIOCGPGRP 0x540F
 #define TIOCSPGRP 0x5410
 #define TIOCGWINSZ 0x5413
@@ -262,6 +274,7 @@ struct sigact {
 #define ISIG 0000001
 #define ICANON 0000002
 #define ECHO 0000010
+#define TOSTOP 0000400
 struct termios {
     unsigned c_iflag;
     unsigned c_oflag;
@@ -373,6 +386,41 @@ static inline long signal(int signum, void (*handler)(int), unsigned mask, unsig
 {
     struct sigact action = { handler, mask, flags, signal_restorer };
     return syscall(SYS_SIGACTION, signum, (long)&action, 0, 0, 0);
+}
+
+struct siginfo {
+    int signo;
+    int err;
+    int code;
+    int pid;
+    int uid;
+    int status;
+    void *addr;
+};
+
+#define SI_USER 0
+#define SI_KERNEL 0x80
+#define ILL_ILLOPN 2
+#define FPE_INTDIV 1
+#define FPE_FLTDIV 3
+#define SEGV_MAPERR 1
+#define SEGV_ACCERR 2
+#define CLD_EXITED 1
+#define CLD_KILLED 2
+#define CLD_STOPPED 5
+#define CLD_CONTINUED 6
+
+static inline long signal_info(int signum, void (*handler)(int, struct siginfo *, void *), unsigned flags)
+{
+    return signal(signum, (void (*)(int))handler, 0, flags | SA_SIGINFO);
+}
+
+/* Send SIGALRM after a delay, returns the time left before the previous one */
+static inline xtime_t alarm_us(xtime_t delay)
+{
+    xtime_t remain = -1;
+    syscall(SYS_ALARM, (long)&delay, (long)&remain, 0, 0, 0);
+    return remain;
 }
 
 /* Change the blocked signals, returns those which were blocked */

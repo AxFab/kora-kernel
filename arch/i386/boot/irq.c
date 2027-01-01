@@ -62,6 +62,7 @@ struct x86fault {
     int raise;
     const char *name;
     const char *mnemonic;
+    int code; // See x86_signal_code()
 };
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
@@ -78,13 +79,13 @@ static void dump_x86_regs(regs_t *regs)
 }
 
 x86fault_t x86_exceptions[] = {
-    { .name = "Divide by zero", .mnemonic = "#DE", .raise = SIGFPE }, // 0 - FAULT
-    { .name = "Debug", .mnemonic = "#DB", .raise = SIGTRAP }, // 1 - FAULT / TRAP
+    { .name = "Divide by zero", .mnemonic = "#DE", .raise = SIGFPE, .code = FPE_INTDIV }, // 0 - FAULT
+    { .name = "Debug", .mnemonic = "#DB", .raise = SIGTRAP, .code = TRAP_TRACE }, // 1 - FAULT / TRAP
     { .name = "Non-maskable Interrupt", .mnemonic = NULL, .raise = SIGFPE }, // 2 - Interrupt
-    { .name = "Breakpoint", .mnemonic = "#BP", .raise = SIGTRAP }, // 3 - TRAP
+    { .name = "Breakpoint", .mnemonic = "#BP", .raise = SIGTRAP, .code = TRAP_BRKPT }, // 3 - TRAP
     { .name = "Overflow", .mnemonic = "#OF", .raise = SIGTRAP }, // 4 - TRAP
     { .name = "Bound Range Exceeded", .mnemonic = "#BR", .raise = SIGABRT }, // 5 - FAULT
-    { .name = "Invalid Opcode", .mnemonic = "#UD", .raise = SIGILL }, // 6 - FAULT
+    { .name = "Invalid Opcode", .mnemonic = "#UD", .raise = SIGILL, .code = ILL_ILLOPN }, // 6 - FAULT
     { .name = "Device Not Available", .mnemonic = "#NM", .raise = SIGFPE }, // 7 - FAULT
     { .name = "Double Fault", .mnemonic = "#DF", .raise = SIGKILL }, // 8 - ABORT, ERR_CODE
     { .name = "Coprocessor Segment Overrun", .mnemonic = NULL, .raise = SIGABRT }, // 9 - FAULT
@@ -110,6 +111,17 @@ x86fault_t x86_exceptions[] = {
      * instruction which caused the exception. */
 };
 
+#define x86_FAULT_MF 16
+#define x86_FAULT_XF 19
+
+/* Why there was a fault, for `struct siginfo` */
+static int x86_signal_code(int no, const x86fault_t *fault)
+{
+    if (no == x86_FAULT_MF || no == x86_FAULT_XF)
+        return fpu_error(no == x86_FAULT_XF);
+    return fault->code != 0 ? fault->code : SI_KERNEL;
+}
+
 /* Did the fault come from the code of an application? */
 static bool is_usermode(uint32_t cs)
 {
@@ -131,7 +143,9 @@ struct x86iret {
  * returns to the restorer, which calls SYS_SIGRETURN to put all this back. */
 struct x86sigregs {
     uint32_t restorer; // Return address of the handler
-    uint32_t signum; // Its parameter
+    uint32_t signum; // Its parameters, the last two are zero without SA_SIGINFO
+    uint32_t info;
+    uint32_t context;
     uint32_t mask;
     uint32_t edi, esi, ebp, ebx, edx, ecx, eax;
     uint32_t eip, eflags, esp;
@@ -140,6 +154,7 @@ struct x86sigregs {
 struct x86sigframe {
     struct x86sigregs regs;
     uint8_t fpu[FPU_AREA_SIZE];
+    struct siginfo info;
 };
 
 /* The flags an application can change: CF PF AF ZF SF TF DF OF AC ID */
@@ -161,8 +176,9 @@ static void signal_handle(regs_t *regs, uint32_t *back, const uint32_t *restart)
     irq_reset(true);
     for (;;) {
         sigact_t action;
+        sigcause_t cause;
         uint32_t mask;
-        unsigned signum = signal_next(&action, &mask);
+        unsigned signum = signal_next(&action, &cause, &mask);
         if (restart != NULL && (signum == 0 || action.flags & SA_RESTART)) {
             regs->eax = restart[0];
             regs->edx = restart[1];
@@ -175,9 +191,17 @@ static void signal_handle(regs_t *regs, uint32_t *back, const uint32_t *restart)
         // As for any function call, the stack is aligned before the return address
         size_t top = (iret->esp - sizeof(struct x86sigframe)) & ~15;
         struct x86sigframe *frame = (struct x86sigframe *)(top - sizeof(uint32_t));
+        struct siginfo info = {
+            .signo = signum,
+            .code = cause.code,
+            .pid = cause.pid,
+            .status = signum == SIGCHLD ? cause.value : 0,
+            .addr = signum != SIGCHLD ? (void *)cause.value : NULL,
+        };
         struct x86sigregs copy = {
             .restorer = (uint32_t)action.restorer,
             .signum = signum,
+            .info = action.flags & SA_SIGINFO ? (uint32_t)&frame->info : 0,
             .mask = mask,
             .edi = regs->edi,
             .esi = regs->esi,
@@ -190,10 +214,11 @@ static void signal_handle(regs_t *regs, uint32_t *back, const uint32_t *restart)
             .eflags = iret->eflags,
             .esp = iret->esp,
         };
-        if (copy_to_user(&frame->regs, &copy, sizeof(copy)) != 0 || fpu_push(frame->fpu) != 0) {
+        if (copy_to_user(&frame->regs, &copy, sizeof(copy)) != 0 || fpu_push(frame->fpu) != 0
+            || copy_to_user(&frame->info, &info, sizeof(info)) != 0) {
             // The stack is full, or lost
             signal_return(~0u);
-            signal_fault(SIGSEGV);
+            signal_fault(SIGSEGV, SI_KERNEL, 0);
         }
         iret->eip = (uint32_t)action.handler;
         iret->esp = (uint32_t)frame;
@@ -210,7 +235,7 @@ static void signal_restore(regs_t *regs)
     irq_reset(true);
     if (copy_from_user(&copy, &frame->regs, sizeof(copy)) != 0 || fpu_pull(frame->fpu) != 0) {
         signal_return(~0u);
-        signal_fault(SIGSEGV);
+        signal_fault(SIGSEGV, SI_KERNEL, 0);
     }
     regs->edi = copy.edi;
     regs->esi = copy.esi;
@@ -229,7 +254,7 @@ void x86_fault(int no, regs_t *regs)
 {
     x86fault_t *fault = &x86_exceptions[MIN(0x17, (unsigned)no)];
     dump_x86_regs(regs);
-    irq_fault(fault->name, fault->raise, is_usermode(regs->cs));
+    irq_fault(fault->name, fault->raise, is_usermode(regs->cs), x86_signal_code(no, fault), regs->eip);
     signal_handle(regs, &regs->eip, NULL);
 }
 
@@ -251,7 +276,8 @@ void x86_error(int no, int code, regs_t *regs)
     x86fault_t *fault = &x86_exceptions[MIN(0x17, (unsigned)no)];
     kprintf(-1, "\033[31m#GP: %d\033[0m\n", code);
     dump_x86_error_regs(regs);
-    irq_fault(fault->name, fault->raise, is_usermode((&regs->eip)[2]));
+    // The processor doesn't tell which address is wrong
+    irq_fault(fault->name, fault->raise, is_usermode((&regs->eip)[2]), x86_signal_code(no, fault), 0);
     signal_handle(regs, &regs->eip + 1, NULL);
 }
 
@@ -294,7 +320,7 @@ void x86_pgflt(size_t vaddr, int code, regs_t *regs)
         *eip = (size_t)cpu_copy_user_fault;
     } else if (ret != 0 && errno == ENOMEM && (code & x86_PFEC_USR)) {
         // It's not the fault of this program, but it can't continue
-        irq_fault("Out of memory", SIGKILL, true);
+        irq_fault("Out of memory", SIGKILL, true, SI_KERNEL, 0);
         signal_handle(regs, &regs->eip + 1, NULL);
     } else if (ret != 0) {
         x86fault_t *fault = &x86_exceptions[14];
@@ -306,7 +332,8 @@ void x86_pgflt(size_t vaddr, int code, regs_t *regs)
         if (memory_uspace())
             vmsp_display(memory_uspace());
         dump_x86_error_regs(regs);
-        irq_fault(fault->name, fault->raise, code & x86_PFEC_USR);
+        int reason = !forbidden && vmsp != NULL && vmsp_mapped(vmsp, vaddr) ? SEGV_ACCERR : SEGV_MAPERR;
+        irq_fault(fault->name, fault->raise, code & x86_PFEC_USR, reason, vaddr);
         signal_handle(regs, &regs->eip + 1, NULL);
     } else
         errno = err;

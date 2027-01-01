@@ -65,13 +65,17 @@ struct resources {
     unsigned zombies;     // Ended, but not released
 };
 
-/* How a task ended */
+/* How a task ended. With a signal, the code is negative. If the child is still there
+ * the code is WAIT_STOPPED or WAIT_CONTINUED, with the signal which did it. */
 struct exitinfo {
     int code;   // Given to exit()
-    int signum; // The signal which stopped it, or zero
+    int signum; // The signal which ended it, or zero
 };
 
+/* Options of sys_wait() */
 #define WAIT_NOHANG 1 // Return zero if there is nothing to collect yet
+#define WAIT_STOPPED 2 // Also report the processes stopped by a signal, once
+#define WAIT_CONTINUED 8 // Also report those which go on after that, once
 
 /* Options of sys_spawn() */
 #define SPW_GROUP 1  // Start a new group of processes, its id is the one of the process
@@ -82,10 +86,22 @@ struct exitinfo {
 
 /* What to do with a signal, that's `struct sigaction` on the C library */
 struct sigact {
-    void (*handler)(int); // Or SIG_DFL or SIG_IGN
+    void (*handler)(int); // Or SIG_DFL or SIG_IGN, see also SA_SIGINFO
     uint32_t mask; // Signals to block during the handler
     uint32_t flags;
     void (*restorer)(void); // Calls SYS_SIGRETURN at the end of the handler
+};
+
+/* What a handler receives with SA_SIGINFO: its parameters are the signal, the address
+ * of this, and NULL (the registers aren't given). */
+struct siginfo {
+    int signo;
+    int err; // Always zero
+    int code; // SI_USER, or the reason known by the kernel
+    int pid; // The sender, or the child for SIGCHLD
+    int uid; // Always zero, there are no users yet
+    int status; // SIGCHLD only: exit code, or signal
+    void *addr; // Address of the fault, for the signals caused by one
 };
 
 enum sys_vars {
@@ -180,6 +196,8 @@ enum syscall_no {
     SYS_RECVMSG,
     SYS_SOCKNAME,
     SYS_SOCKOPT, // 55
+
+    SYS_ALARM,
 };
 
 /* What to do with sys_power() */
@@ -242,6 +260,7 @@ long sys_thread(const char *name, void *entry, void *params, size_t len, int fla
 long sys_kill(int pid, int signum, int flags);
 long sys_sigaction(int signum, const struct sigact *action, struct sigact *previous);
 long sys_sigprocmask(int how, const uint32_t *set, uint32_t *previous);
+long sys_alarm(const xtime_t *delay, xtime_t *remain);
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 // Memory

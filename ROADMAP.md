@@ -15,15 +15,6 @@ writable filesystem**.
 These items must be resolved before the kernel can run any real userspace
 program reliably.
 
-### TASKS-1 — Stop and continue a process
-
-The signals are delivered (`src/tasks/signals.c`), but a process can't be stopped:
-`SIGSTOP` is refused, `SIGTSTP`, `SIGTTIN`, `SIGTTOU` and `SIGCONT` do nothing by
-default. The shell needs them for `^Z`, `fg` and `bg`, with a `wait` which reports
-the stopped children. `SA_SIGINFO` and `alarm` are missing too.
-
----
-
 ### MEM-2 — Page bitmap zones are allocated with `kalloc` before the heap exists
 
 `page_range()` in `src/mem/pages.c` calls `kalloc()` to allocate
@@ -304,7 +295,7 @@ File: `docs/Home.md`.
 ### v0.1 — "Can run krish"
 
 - [x] Signal delivery
-- [ ] Stop and continue a process (TASKS-1)
+- [x] Stop and continue a process
 - [x] Zombie reaping
 - [x] `waitpid`
 - [x] Fix `valloc` bug

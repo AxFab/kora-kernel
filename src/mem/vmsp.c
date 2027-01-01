@@ -706,6 +706,14 @@ int vmsp_fault(const char *message, size_t address)
     return -1;
 }
 
+bool vmsp_mapped(vmsp_t *vmsp, size_t address)
+{
+    splock_lock(&vmsp->lock);
+    bool mapped = vmsp_find_area(vmsp, address) != NULL;
+    splock_unlock(&vmsp->lock);
+    return mapped;
+}
+
 int vmsp_resolve(vmsp_t *vmsp, size_t address, bool missing, bool write)
 {
     if (vmsp == NULL)

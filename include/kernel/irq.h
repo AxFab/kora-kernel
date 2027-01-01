@@ -35,7 +35,7 @@ void irq_ack(int no);
 
 void irq_enter(int no);
 void irq_sched(void);
-void irq_fault(const char *name, unsigned signum, bool usermode);
+void irq_fault(const char *name, unsigned signum, bool usermode, int code, size_t addr);
 long irq_syscall(unsigned no, long a1, long a2, long a3, long a4, long a5);
 
 

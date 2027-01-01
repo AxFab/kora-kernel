@@ -207,7 +207,7 @@ size_t task_start(const char *name, void *func, void *arg);
 
 void task_stop(int code);
 
-void task_raise(task_t *task, unsigned signum);
+void task_raise(task_t *task, unsigned signum, const sigcause_t *cause);
 
 
 char *__clock_time_str(xtime_t time, char *buf)
@@ -434,7 +434,7 @@ int do_kill(void *ctx, size_t *params)
     if (signum == 0)
         return cli_error("Undefined signal number %s", signal);
 
-    task_raise(task, signum);
+    task_raise(task, signum, NULL);
     return 0;
 }
 

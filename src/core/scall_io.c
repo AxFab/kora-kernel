@@ -269,7 +269,7 @@ long sys_write(int fd, const char *buf, int len)
     if (ret < 0 && err == EPIPE) {
         // Most of the programs don't look at the result, and would never end
         splock_lock(&__scheduler.lock);
-        task_raise_thread(__current, SIGPIPE);
+        task_raise_thread(__current, SIGPIPE, NULL);
         splock_unlock(&__scheduler.lock);
     }
     errno = err;

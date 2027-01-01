@@ -65,12 +65,31 @@
 # undef _NSIG
 # undef SIGRTMIN
 # undef SIGRTMAX
+# undef SA_NOCLDSTOP
+# undef SA_SIGINFO
 # undef SA_RESTART
 # undef SA_NODEFER
 # undef SA_RESETHAND
 # undef SIG_BLOCK
 # undef SIG_UNBLOCK
 # undef SIG_SETMASK
+# undef SI_USER
+# undef SI_KERNEL
+# undef ILL_ILLOPN
+# undef FPE_INTDIV
+# undef FPE_FLTDIV
+# undef FPE_FLTOVF
+# undef FPE_FLTUND
+# undef FPE_FLTRES
+# undef FPE_FLTINV
+# undef SEGV_MAPERR
+# undef SEGV_ACCERR
+# undef TRAP_BRKPT
+# undef TRAP_TRACE
+# undef CLD_EXITED
+# undef CLD_KILLED
+# undef CLD_STOPPED
+# undef CLD_CONTINUED
 #endif
 
 /* Type of a signal handler.  */
@@ -140,6 +159,8 @@ typedef void (*sighandler_t)(int);
 #define SIGBIT(n)   (1u << ((n) - 1))
 
 /* Flags of `struct sigact` */
+#define SA_NOCLDSTOP    0x00000001  /* No SIGCHLD when a child stops or continues.  */
+#define SA_SIGINFO      0x00000004  /* The handler also receives a `struct siginfo`.  */
 #define SA_RESTART      0x10000000  /* Start again the interrupted system call.  */
 #define SA_NODEFER      0x40000000  /* Not blocked during its own handler.  */
 #define SA_RESETHAND    0x80000000  /* Use the handler only once.  */
@@ -148,6 +169,25 @@ typedef void (*sighandler_t)(int);
 #define SIG_BLOCK       0
 #define SIG_UNBLOCK     1
 #define SIG_SETMASK     2
+
+/* Why a signal was sent, field `code` of `struct siginfo` */
+#define SI_USER         0       /* By a process, with sys_kill() */
+#define SI_KERNEL       0x80    /* By the kernel, without any detail */
+#define ILL_ILLOPN      2
+#define FPE_INTDIV      1       /* Integer divided by zero */
+#define FPE_FLTDIV      3       /* Floating-point number divided by zero */
+#define FPE_FLTOVF      4
+#define FPE_FLTUND      5
+#define FPE_FLTRES      6
+#define FPE_FLTINV      7
+#define SEGV_MAPERR     1       /* Nothing at this address */
+#define SEGV_ACCERR     2       /* Not allowed at this address */
+#define TRAP_BRKPT      1
+#define TRAP_TRACE      2
+#define CLD_EXITED      1
+#define CLD_KILLED      2
+#define CLD_STOPPED     5
+#define CLD_CONTINUED   6
 
 
 #endif /* _KERNEL_SIGNUM_H */

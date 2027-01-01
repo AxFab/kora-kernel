@@ -43,12 +43,13 @@ void sys_exit(int code)
 
 /* Wait for the end of a child, and release it. With -1, that's the first process
  * to end. A thread is only a child of the task which created it, and must be
- * asked by its own id. */
+ * asked by its own id. WAIT_STOPPED and WAIT_CONTINUED also report the processes
+ * which are stopped or go on, those aren't released. */
 long sys_wait(int pid, struct exitinfo *info, int flags)
 {
     if (info != NULL && check_user(info, sizeof(struct exitinfo), VM_WR) != 0)
         return -1;
-    if (pid == 0 || pid < -1 || (flags & ~WAIT_NOHANG) != 0) {
+    if (pid == 0 || pid < -1 || (flags & ~(WAIT_NOHANG | WAIT_STOPPED | WAIT_CONTINUED)) != 0) {
         errno = EINVAL;
         return -1;
     }
@@ -261,13 +262,10 @@ long sys_kill(int pid, int signum, int flags)
         errno = EPERM;
         return -1;
     }
-    if (signum == SIGSTOP) { // A process can't be stopped yet
-        errno = ENOSYS;
-        return -1;
-    }
 
+    sigcause_t cause = { .code = SI_USER, .pid = task_process(__current) };
     if (pid < 0 || (pid == 0 && flags == 0)) {
-        if (task_raise_group(pid != 0 ? (size_t)-pid : signal_group(__current), signum))
+        if (task_raise_group(pid != 0 ? (size_t)-pid : signal_group(__current), signum, &cause))
             return 0;
         errno = ESRCH;
         return -1;
@@ -285,9 +283,9 @@ long sys_kill(int pid, int signum, int flags)
     else if (task->signals == NULL)
         err = EPERM; // A task of the kernel
     else if (signum != 0 && flags & KILL_THREAD)
-        task_raise_thread(task, signum);
+        task_raise_thread(task, signum, &cause);
     else if (signum != 0)
-        task_raise(task, signum);
+        task_raise(task, signum, &cause);
     splock_unlock(&sch->lock);
     errno = err;
     return err == 0 ? 0 : -1;
@@ -302,7 +300,8 @@ long sys_sigaction(int signum, const struct sigact *action, struct sigact *previ
         if (copy_from_user(&copy, action, sizeof(copy)) != 0)
             return -1;
         bool caught = copy.handler != SIG_DFL && copy.handler != SIG_IGN;
-        if ((copy.flags & ~(SA_RESTART | SA_NODEFER | SA_RESETHAND)) != 0 || (caught && copy.restorer == NULL)) {
+        const uint32_t known = SA_NOCLDSTOP | SA_SIGINFO | SA_RESTART | SA_NODEFER | SA_RESETHAND;
+        if ((copy.flags & ~known) != 0 || (caught && copy.restorer == NULL)) {
             errno = EINVAL;
             return -1;
         }
@@ -331,4 +330,22 @@ long sys_sigprocmask(int how, const uint32_t *set, uint32_t *previous)
     if (set != NULL)
         signal_return(how == SIG_BLOCK ? blocked | value : how == SIG_UNBLOCK ? blocked & ~value : value);
     return 0;
+}
+
+/* Send SIGALRM to this process after a delay. There is only one alarm: it replaces
+ * the previous one, and zero only removes it. `remain` is the time which was left, or
+ * zero. */
+long sys_alarm(const xtime_t *delay, xtime_t *remain)
+{
+    xtime_t value;
+    if (copy_from_user(&value, delay, sizeof(value)) != 0)
+        return -1;
+    if (remain != NULL && check_user(remain, sizeof(*remain), VM_WR) != 0)
+        return -1;
+    if (value < 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    xtime_t rest = signal_alarm(value);
+    return remain != NULL ? copy_to_user(remain, &rest, sizeof(rest)) : 0;
 }

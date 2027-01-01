@@ -19,6 +19,7 @@
  */
 #include <kernel/stdc.h>
 #include <kernel/tasks.h>
+#include <kernel/signum.h>
 #include <string.h>
 
 /* The registers of the FPU (x87, MMX and SSE) belong to the applications: the
@@ -160,6 +161,28 @@ int fpu_push(void *ptr)
     fpu_init(&state, false);
     fpu_load(&state);
     return 0;
+}
+
+/* Which exception stopped the application? Returns the code for `struct siginfo`. */
+int fpu_error(bool sse)
+{
+    uint32_t flags = 0;
+    if (sse && mxcsr_mask != 0) {
+        uint32_t mxcsr = 0;
+        asm volatile("stmxcsr %0" : "=m"(mxcsr));
+        flags = mxcsr & ~(mxcsr >> 7) & FPU_FLAGS;
+    } else if (!sse && has_fpu) {
+        uint16_t fcw = 0, fsw = 0;
+        asm volatile("fnstcw %0; fnstsw %1" : "=m"(fcw), "=m"(fsw));
+        flags = fsw & ~fcw & FPU_FLAGS;
+    }
+    // Invalid, denormal, divided by zero, overflow, underflow, precision
+    static const int codes[] = { FPE_FLTINV, FPE_FLTUND, FPE_FLTDIV, FPE_FLTOVF, FPE_FLTUND, FPE_FLTRES };
+    for (int i = 0; i < 6; ++i) {
+        if (flags & (1 << i))
+            return codes[i];
+    }
+    return SI_KERNEL;
 }
 
 /* Take back those registers. The application might have changed them. */

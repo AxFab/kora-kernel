@@ -61,6 +61,7 @@ typedef enum task_status task_status_t;
 typedef struct scheduler scheduler_t;
 typedef struct sigtable sigtable_t; /* See signals.c */
 typedef struct sigact sigact_t;
+typedef struct sigcause sigcause_t;
 
 typedef struct task_params task_params_t;
 typedef struct masterclock masterclock_t;
@@ -100,6 +101,13 @@ struct masterclock {
 
 #define SCLOG_SIZE 160
 
+/* Who sent a signal and why, see `struct siginfo` */
+struct sigcause {
+    int code;
+    int pid;
+    size_t value; /* Address of a fault, or status of a child */
+};
+
 struct task {
     size_t pid;
     char *name;
@@ -124,7 +132,9 @@ struct task {
     sigtable_t *signals; /* Shared with the threads, NULL for the kernel */
     uint32_t raised; /* Signals for this thread */
     uint32_t blocked;
+    sigcause_t causes[32]; /* For each one of `raised` */
     bool interruptible; /* Blocked, but a signal can wake it up */
+    bool frozen; /* Waits until its process continues */
 
     char sc_log[SCLOG_SIZE]; // System call in progress, see irq_syscall()
 
@@ -202,6 +212,7 @@ void fpu_load(const fpu_state_t *state);
 /* Around a signal handler, on the memory of the application */
 int fpu_push(void *ptr);
 int fpu_pull(const void *ptr);
+int fpu_error(bool sse);
 
 
 // int task_fork(const char *name, void *func, void *arg, int flags);
@@ -209,17 +220,25 @@ task_t *task_search(size_t pid);
 task_t *task_next(size_t pid);
 size_t task_start(const char *name, void *func, void *arg);
 bool task_code_used(size_t start, size_t length);
-/* Signals: the scheduler must be locked for the first two */
-void task_raise(task_t *task, unsigned signum);
-void task_raise_thread(task_t *task, unsigned signum);
-bool task_raise_group(size_t group, unsigned signum);
+/* Signals: the scheduler must be locked for the first two. The cause can be NULL
+ * when it comes from the kernel. */
+void task_raise(task_t *task, unsigned signum, const sigcause_t *cause);
+void task_raise_thread(task_t *task, unsigned signum, const sigcause_t *cause);
+bool task_raise_group(size_t group, unsigned signum, const sigcause_t *cause);
+void task_suspend_group(size_t group, bool shell);
 void signal_setup(task_t *task, task_t *parent, int flags);
 void signal_release(task_t *task);
-void signal_fault(unsigned signum);
-unsigned signal_next(sigact_t *action, uint32_t *mask);
+void signal_fault(unsigned signum, int code, size_t addr);
+unsigned signal_next(sigact_t *action, sigcause_t *cause, uint32_t *mask);
 void signal_return(uint32_t mask);
 int signal_action(unsigned signum, const sigact_t *action, sigact_t *previous);
 size_t signal_group(task_t *task);
+bool signal_background(unsigned signum);
+/* Those need the lock of the scheduler */
+void signal_halted(sigtable_t *set);
+bool signal_stopped(task_t *task);
+int signal_status(task_t *task, int flags);
+xtime_t signal_alarm(xtime_t delay);
 int task_raise_all(unsigned signum);
 bool task_pause(bool intr);
 void task_stop(int code);
@@ -227,6 +246,8 @@ void task_stop(int code);
 fs_anchor_t *task_fsa();
 void task_abort(unsigned signum, bool clean);
 void task_ended(task_t *task);
+void task_notify(scheduler_t *sch, task_t *parent);
+size_t task_process(task_t *task);
 long task_wait(long pid, struct exitinfo *info, int flags);
 // void task_fatal(const char *msg, unsigned signum);
 
@@ -267,6 +288,7 @@ int futex_requeue(int *addr, int val, int val2, int *addr2, int flags);
 int futex_wake(int *addr, int val, int flags);
 
 void itimer_create(inode_t *ino, long delay, long interval);
+xtime_t advent_alarm(advent_t *advent, xtime_t delay);
 xtime_t sleep_timer(xtime_t timeout);
 xtime_t sleep_timer_intr(xtime_t timeout);
 

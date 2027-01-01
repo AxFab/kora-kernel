@@ -565,7 +565,13 @@ to be used as the streams of a program: there is no `/dev/pts`, nor `/dev/tty`.
   has been read), slaves read zero and write with `EIO` once the master is closed.
 - `^C`, `^\` and `^Z` forget the line and send `SIGINT`, `SIGQUIT`, `SIGTSTP` to
   the group of `TIOCSPGRP`. A new size sends `SIGWINCH`, the end of the master
-  `SIGHUP`. Without any group (the default) nobody gets them.
+  `SIGHUP`, then `SIGCONT`. Without any group (the default) nobody gets them.
+- The first group given to a terminal is its shell: nobody could continue it, so
+  `^Z` only goes there to the programs with a handler. A shell which wants job
+  control starts each command with `SPW_GROUP` and gives it the terminal
+  (`TIOCSPGRP`), then takes it back.
+- A read from another group sends it `SIGTTIN`, or fails with `EIO` if that has no
+  effect; with `TOSTOP` a write sends `SIGTTOU`. The commands (`ioctl`) never do.
 
 ### Signals (`src/tasks/signals.c`)
 
@@ -579,7 +585,22 @@ to be used as the streams of a program: there is no `/dev/pts`, nor `/dev/tty`.
 - What can block for long must give up with `EINTR`: `cnd_wait_intr()`, or
   `task_pause()`. `read`, `write`, `wait` and `fcntl` start again when no
   handler was called or with `SA_RESTART`, but never `sleep` and `futex_wait`.
-- Order of the locks: `sch->lock`, then the one of `sigtable_t`, then `sch_lock`.
+- Stop: `sigtable_t::stopped` is set when the signal is sent. Each thread freezes
+  before it goes back to the program, or at the end of `task_pause(true)`: a wait
+  isn't interrupted, and takes nothing meanwhile. So never hold a mutex during a
+  wait which can be interrupted. The parent is told by `signal_halted()`, once no
+  thread can run.
+- Only `SIGCONT` and `SIGKILL` act on a stopped process, the others wait. `SIGTSTP`,
+  `SIGTTIN` and `SIGTTOU` don't stop a process started by the kernel, or whose parent
+  has ended. If the parent ends after the stop, it gets `SIGHUP` and `SIGCONT`.
+- `sys_wait` reports it with `WAIT_STOPPED` and `WAIT_CONTINUED`: `exitinfo::code` is
+  that flag, and `signum` the signal.
+- `SA_SIGINFO`: give a `sigcause_t` to `task_raise()`, NULL means `SI_KERNEL`. The
+  third parameter of the handler is NULL. The start of `x86sigframe` is known by
+  `tests/user/` (`child.c`, `fpu.c`).
+- `sys_alarm` uses one timer for each process, on its `sigtable_t`.
+- Order of the locks: `sch->lock`, then the one of `sigtable_t`, then `sch_lock`. The
+  one of the clock can't be held when the first is taken.
 - `SPW_GROUP` puts a new process in its own group. Ignored and blocked signals are
   kept by the children, unless `SPW_SIGDFL`.
 
@@ -775,8 +796,8 @@ report one page then.
 - **NTP**: Not implemented.
 - **SMP**: Tested under QEMU up to 4 processors, never on a real computer. No
   affinity, and the times by state (`elapsed_counters`) aren't exact.
-- **Signals**: no stop nor continue (`SIGSTOP` is refused, `SIGTSTP` does nothing
-  by default), no `SA_SIGINFO`, no alarm.
+- **Signals**: no sessions, and `sys_wait` can't wait for a group. No queue (only the
+  first cause is kept), no registers with `SA_SIGINFO`, no repeated alarm.
 - **Process end**: `exit` only ends the calling task, the other threads of
   the process continue.  A thread nobody waits for stays a zombie until its
   creator ends.  A fault inside the kernel loses the resources of the task.

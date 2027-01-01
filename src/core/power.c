@@ -46,6 +46,7 @@ bool power_stopping(void)
 static bool power_end(unsigned signum, long delay)
 {
     int count = task_raise_all(signum);
+    task_raise_all(SIGCONT); // Those which are stopped must see it
     if (count != 0)
         kprintf(KL_MSG, "Send the signal %d to %d task(s)\n", signum, count);
     xtime_t limit = xtime_read(XTIME_CLOCK) + MSEC_TO_USEC(delay);

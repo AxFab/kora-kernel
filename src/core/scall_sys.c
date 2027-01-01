@@ -63,10 +63,7 @@ static int copypid(char *buf, size_t len)
         return -1;
     }
     // Threads are known by their process
-    task_t *task = __current;
-    while (task->is_thread && task->parent != NULL)
-        task = task->parent;
-    int pid = task->pid;
+    int pid = task_process(__current);
     return copy_to_user(buf, &pid, sizeof(int));
 }
 

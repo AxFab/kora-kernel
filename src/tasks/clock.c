@@ -317,6 +317,22 @@ void itimer_create(inode_t *ino, long delay, long interval)
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
+/* Start a timer again, or only stop it without any delay. Returns the time which was
+ * left, or zero. Its function `wake` must be set before. */
+xtime_t advent_alarm(advent_t *advent, xtime_t delay)
+{
+    splock_lock(&__clock.lock);
+    // Without the tick added by advent_register()
+    xtime_t rest = advent->until != 0 ? MAX(1, advent->until - __clock.monotonic - CLOCK_TICK) : 0;
+    advent_unregister(&__clock, advent);
+    if (delay > 0)
+        advent_register(&__clock, advent, delay);
+    splock_unlock(&__clock.lock);
+    return rest;
+}
+
+/* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
+
 /* The clock is updated by an interruption, and a 32 bits cpu needs two reads */
 static xtime_t clock_load(const xtime_t *time)
 {

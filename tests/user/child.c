@@ -247,6 +247,7 @@ static void do_seat(const char *mode)
 
 /* -- Signals --------------------------------------------------------------- */
 static volatile int signals = 0;
+static void wait_futex(long value);
 static volatile char *broken;
 
 static void on_signal(int signum)
@@ -273,6 +274,127 @@ static void on_fault_again(int signum)
     (void)signum;
     signals++;
     *(volatile int *)0x10 = 1;
+}
+
+/* Give what is known of a fault: one byte for each thing which is right */
+static void *info_addr;
+static int info_code;
+
+static void on_info(int signum, struct siginfo *info, void *context)
+{
+    exit(info->signo == signum && info->code == info_code && info->addr == info_addr && context == 0 ? 0 : 2);
+}
+
+static int do_info(const char *kind)
+{
+    for (int i = SIGILL; i <= SIGSEGV; ++i)
+        signal_info(i, on_info, 0);
+    if (equals(kind, "missing")) {
+        info_code = SEGV_MAPERR;
+        info_addr = (void *)0x10;
+        *(volatile int *)0x10 = 1;
+    } else if (equals(kind, "readonly")) {
+        char *page = mmap(4096);
+        mprotect(page, 4096, PROT_READ);
+        info_code = SEGV_ACCERR;
+        info_addr = &page[7];
+        *(volatile char *)&page[7] = 1;
+    } else if (equals(kind, "kernel")) {
+        info_code = SEGV_MAPERR;
+        info_addr = (void *)0xC0100000;
+        *(volatile int *)0xC0100000 = 1;
+    } else if (equals(kind, "illegal")) {
+        info_code = ILL_ILLOPN;
+        __asm__ volatile("call 1f; 1: pop %0; add $(2f - 1b), %0; mov %0, %1; 2: ud2" : "=&r"(info_addr), "=m"(info_addr));
+    } else if (equals(kind, "divide")) {
+        info_code = FPE_INTDIV;
+        __asm__ volatile("call 1f; 1: pop %%ecx; add $(2f - 1b), %%ecx; mov %%ecx, %0; xor %%ecx, %%ecx; xor %%edx, %%edx; 2: div %%ecx"
+                         : "=m"(info_addr) : : "eax", "ecx", "edx");
+    } else if (equals(kind, "float")) {
+        // The exception comes with the next instruction of the FPU
+        unsigned short fcw = 0x037B;
+        info_code = FPE_FLTDIV;
+        __asm__ volatile("fldcw %1; call 1f; 1: pop %%ecx; add $(2f - 1b), %%ecx; mov %%ecx, %0; fld1; fldz; fdivrp; 2: fwait"
+                         : "=m"(info_addr) : "m"(fcw) : "ecx");
+    }
+    return 1;
+}
+
+/* Programs to be stopped and continued */
+static int do_stopped(const char *mode, const char *program)
+{
+    char ch = 'r';
+    if (equals(mode, "ticks")) { // Writes all the time, with a thread which does nothing
+        thread(wait_futex, 0);
+        for (;;) {
+            write(1, "t", 1);
+            sleep_us(5 * MSEC);
+        }
+    } else if (equals(mode, "sleep")) { // It must not see that it was stopped
+        xtime_t delay = 100 * MSEC, remain = 0;
+        write(1, &ch, 1);
+        return syscall(SYS_SLEEP, (long)&delay, (long)&remain, 0, 0, 0) == 0 ? 3 : 1;
+    } else if (equals(mode, "futex")) {
+        write(1, &ch, 1);
+        return futex_wait(&data[1], data[1], 100 * MSEC) == -1 && sys_errno == ETIMEDOUT ? 3 : 1;
+    } else if (equals(mode, "read")) {
+        write(1, &ch, 1);
+        return read(0, &ch, 1) == 1 ? ch : 1;
+    } else if (equals(mode, "shell")) { // Does nothing
+        write(1, &ch, 1);
+        for (;;)
+            sleep_us(1000 * MSEC);
+    } else if (equals(mode, "blocked")) { // Stopped only once it's possible
+        block(SIG_BLOCK, SIGBIT(SIGTSTP));
+        kill(getpid(), SIGTSTP);
+        write(1, &ch, 1);
+        block(SIG_SETMASK, 0);
+        return 3;
+    } else if (equals(mode, "cancel")) { // SIGCONT forgets it
+        block(SIG_BLOCK, SIGBIT(SIGTSTP));
+        kill(getpid(), SIGTSTP);
+        kill(getpid(), SIGCONT);
+        block(SIG_SETMASK, 0);
+        return 3;
+    } else if (equals(mode, "caught")) {
+        signal(SIGTSTP, on_signal, 0, 0);
+        signal(SIGCONT, on_signal, 0, 0);
+        write(1, &ch, 1);
+        for (int i = 0; i < 2; ++i) { // SIGTSTP, then SIGCONT after SIGSTOP
+            if (read(0, &ch, 1) != -1 || sys_errno != EINTR)
+                return 1;
+            write(1, "h", 1);
+        }
+        return signals == 2 ? 3 : 1;
+    } else if (equals(mode, "parent")) { // Ends before its child, which is stopped
+        const char *args[] = { "stopped", "read", 0 };
+        int streams[] = { 0, 1, 1 };
+        struct exitinfo info;
+        long pid = spawn(program, args, streams);
+        sleep_us(20 * MSEC);
+        kill(pid, SIGSTOP);
+        return wait(pid, &info, WAIT_STOPPED) == pid ? 3 : 1;
+    } else if (equals(mode, "orphan")) { // Nobody could continue it
+        sleep_us(50 * MSEC); // Our parent has ended
+        kill(getpid(), SIGTSTP);
+        write(1, "o", 1);
+    } else if (equals(mode, "orphans")) {
+        const char *args[] = { "stopped", "orphan", 0 };
+        int streams[] = { 0, 1, 1 };
+        return spawn(program, args, streams) > 0 ? 3 : 1;
+    } else if (equals(mode, "tty")) { // The signals of the terminal are ignored
+        signal(SIGTTIN, SIG_IGN, 0, 0);
+        return read(0, &ch, 1) == -1 && sys_errno == EIO ? 3 : 1;
+    } else if (equals(mode, "tostop")) {
+        return write(1, "w", 1) == 1 ? 3 : 1;
+    } else if (equals(mode, "alarm")) {
+        alarm_us(30 * MSEC);
+        sleep_us(1000 * MSEC);
+    } else if (equals(mode, "alarm-end")) { // The alarm isn't there anymore
+        alarm_us(1000 * MSEC);
+        return 3;
+    }
+    return 1;
 }
 
 static int overflow(int value)
@@ -321,10 +443,11 @@ static void fake_return(unsigned eip, unsigned eflags)
 {
     static unsigned frame[32 + 128];
     static unsigned stack[1024];
-    // signum, mask, edi, esi, ebp, ebx, edx, ecx, eax, eip, eflags, esp, then the FPU
-    frame[11] = eip;
-    frame[12] = eflags;
-    frame[13] = (unsigned)&stack[1000];
+    // signum, info, context, mask, edi, esi, ebp, ebx, edx, ecx, eax, eip, eflags, esp,
+    // then the FPU
+    frame[13] = eip;
+    frame[14] = eflags;
+    frame[15] = (unsigned)&stack[1000];
     __asm__ volatile("mov %0, %%esp; int $0x40" : : "r"(&frame[2]), "a"(SYS_SIGRETURN));
 }
 
@@ -800,6 +923,10 @@ static void do_stop(int polite)
 int main(int argc, char **argv)
 {
     const char *mode = argc > 1 ? argv[1] : "";
+    if (equals(mode, "info"))
+        return do_info(argv[2]);
+    if (equals(mode, "stopped"))
+        return do_stopped(argv[2], argv[0]);
     if (equals(mode, "memory"))
         do_memory(argv[2][0]);
     else if (equals(mode, "spin"))

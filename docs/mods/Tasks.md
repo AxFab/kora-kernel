@@ -150,11 +150,15 @@ A signal wakes up the thread if it waits for something which can be interrupted
 default action ends the process, or a handler is called on the stack of the program.
 The handler returns to the `restorer` of the libc, which calls `SYS_SIGRETURN`.
 
+`SIGSTOP`, `SIGTSTP`, `SIGTTIN` and `SIGTTOU` stop the process: its threads don't go
+back to the program until `SIGCONT`. The parent receives `SIGCHLD`, and `sys_wait`
+reports it with `WAIT_STOPPED` or `WAIT_CONTINUED`. `sys_alarm` sends `SIGALRM` after
+a delay.
+
 ---
 
 ## Known issues
 
-- A process can't be stopped nor continued by a signal (`SIGSTOP`, `SIGCONT`).
 - Zombie reaping (`sch_zombie` list) never frees task memory (TASKS-2).
 - Elapsed time accounting in `scheduler_switch` is TODO (TASKS-3).
 - SMP: tested under QEMU only, with a single queue for all the processors

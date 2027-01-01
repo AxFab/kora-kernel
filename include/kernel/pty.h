@@ -78,6 +78,7 @@
 #define ECHOE 0000020
 #define ECHOK 0000040
 #define ECHONL 0000100
+#define TOSTOP 0000400 /* SIGTTOU when a process in background writes */
 #define ECHOCTL 0001000
 #define IEXTEN 0100000
 

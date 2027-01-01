@@ -218,7 +218,8 @@ void irq_sched(void)
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
-void irq_fault(const char *name, unsigned signum, bool usermode)
+/* `code` and `addr` are for `struct siginfo` */
+void irq_fault(const char *name, unsigned signum, bool usermode, int code, size_t addr)
 {
     if (__current == NULL) {
         kprintf(KL_ERR, "Fault on CPU%d: %s\n", cpu_no(), name);
@@ -227,7 +228,7 @@ void irq_fault(const char *name, unsigned signum, bool usermode)
 
     kprintf(KL_ERR, "Task.%d] Failure on CPU%d: %s\n", __current->pid, cpu_no(), name);
     if (signum != 0 && usermode)
-        signal_fault(signum); // Returns if there is a handler to run
+        signal_fault(signum, code, addr); // Returns if there is a handler to run
     else if (signum != 0)
         task_abort(signum, false);
     else

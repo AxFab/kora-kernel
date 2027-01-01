@@ -47,6 +47,7 @@ struct pty {
     int files[2]; // Descriptors of each side
     bool used; // A slave has been opened
     int group; // Processes which receive the signals, or zero
+    int shell; // The first group, nobody could continue it: see pty_type()
 
     struct termios tio;
     struct winsize size;
@@ -200,7 +201,10 @@ static bool pty_type(pty_t *pty, unsigned char c)
     if (tio->c_lflag & ISIG && c != 0 && (c == cc[VINTR] || c == cc[VQUIT] || c == cc[VSUSP])) {
         pty_echo(pty, c);
         pty->in_count = pty->in_ready;
-        task_raise_group(pty->group, c == cc[VINTR] ? SIGINT : c == cc[VQUIT] ? SIGQUIT : SIGTSTP);
+        if (c == cc[VINTR] || c == cc[VQUIT])
+            task_raise_group(pty->group, c == cc[VINTR] ? SIGINT : SIGQUIT, NULL);
+        else // A shell must put a command in another group before it can be stopped
+            task_suspend_group(pty->group, pty->group == pty->shell);
         return true;
     }
 
@@ -285,11 +289,25 @@ static int pty_master_write(pty_t *pty, const char *buf, size_t len)
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 /* Side of the programs */
 
+/* The terminal is used by another group than ours */
+static bool pty_background(pty_t *pty)
+{
+    return pty->group != 0 && signal_group(__current) != (size_t)pty->group;
+}
+
 static int pty_slave_read(pty_t *pty, char *buf, size_t len, int flags)
 {
     if (len == 0)
         return 0;
-    while (pty->in_ready == 0) {
+    for (;;) {
+        // What is typed isn't for us. Once continued, the read starts again.
+        if (pty_background(pty) && pty->files[PTY_MASTER] > 0) {
+            bool stop = signal_group(__current) != (size_t)pty->shell && signal_background(SIGTTIN);
+            errno = stop ? EINTR : EIO;
+            return -1;
+        }
+        if (pty->in_ready > 0)
+            break;
         if (pty->files[PTY_MASTER] == 0)
             return 0;
         if (flags & IO_NOBLOCK) {
@@ -342,6 +360,11 @@ static int pty_slave_read(pty_t *pty, char *buf, size_t len, int flags)
 static int pty_slave_write(pty_t *pty, const char *buf, size_t len, int flags)
 {
     size_t bytes = 0;
+    if (pty->tio.c_lflag & TOSTOP && pty_background(pty) && pty->files[PTY_MASTER] > 0
+        && signal_group(__current) != (size_t)pty->shell && signal_background(SIGTTOU)) {
+        errno = EINTR;
+        return -1;
+    }
     while (bytes < len) {
         if (pty->files[PTY_MASTER] == 0) {
             errno = EIO;
@@ -480,7 +503,7 @@ static int pty_ioctl(inode_t *ino, int cmd, void **params)
         break;
     case TIOCSWINSZ:
         if (memcmp(&pty->size, &data.size, sizeof(data.size)) != 0)
-            task_raise_group(pty->group, SIGWINCH);
+            task_raise_group(pty->group, SIGWINCH, NULL);
         pty->size = data.size;
         break;
     case TIOCGPGRP:
@@ -488,12 +511,16 @@ static int pty_ioctl(inode_t *ino, int cmd, void **params)
         break;
     case TIOCSPGRP:
         // Zero is for nobody
-        if (data.group < 0 || (data.group > 0 && !task_raise_group(data.group, 0))) {
+        if (data.group < 0 || (data.group > 0 && !task_raise_group(data.group, 0, NULL))) {
             errno = data.group < 0 ? EINVAL : EPERM;
             ret = -1;
             break;
         }
         pty->group = data.group;
+        if (pty->shell == 0)
+            pty->shell = data.group;
+        // Some readers might be in background now
+        cnd_broadcast(&pty->in_filled);
         break;
     case TIOCGPTPEER:
         if (ino->no % 2 == PTY_MASTER) {
@@ -555,8 +582,10 @@ static void pty_usage(inode_t *ino, int flags, int use)
         cnd_broadcast(&pty->in_filled);
         cnd_broadcast(&pty->out_filled);
         cnd_broadcast(&pty->out_freed);
-        if (side == PTY_MASTER)
-            task_raise_group(pty->group, SIGHUP);
+        if (side == PTY_MASTER) {
+            task_raise_group(pty->group, SIGHUP, NULL);
+            task_raise_group(pty->group, SIGCONT, NULL); // To see it, even if it's stopped
+        }
     }
     mtx_unlock(&pty->mutex);
 }

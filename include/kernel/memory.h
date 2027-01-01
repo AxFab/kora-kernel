@@ -73,6 +73,8 @@ typedef struct page_sharing page_sharing_t;
 
 ///* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 vma_t *vmsp_find_area(vmsp_t *vmsp, size_t address);
+/* Is there something at this address, even if it can't be used? */
+bool vmsp_mapped(vmsp_t *vmsp, size_t address);
 bool vmsp_is_shared(vmsp_t *vmsp, size_t address);
 size_t vmsp_map(vmsp_t *vmsp, size_t address, size_t length, void *ptr, xoff_t offset, int flags);
 int vmsp_unmap(vmsp_t *vmsp, size_t base, size_t length);
