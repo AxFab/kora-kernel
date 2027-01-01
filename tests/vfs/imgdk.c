@@ -130,7 +130,7 @@ struct vhd_info {
             ((v & 0xff000000000000) >> 40) |  \
             ((v & 0xff00000000000000) >> 48) )
 
-int imgdk_open(const char *path, const char *name)
+int imgdk_open(const char *path, const char *name, int block)
 {
     int fd = open(path, O_RDWR | O_BINARY);
     if (fd == -1)
@@ -147,7 +147,7 @@ int imgdk_open(const char *path, const char *name)
             if (ret == 0)
                 ino->length = st.st_size;
         }
-        ino->dev->block = 512;
+        ino->dev->block = block;
         if (ino->length == 1440 * 1024)
             ino->dev->model = kstrdup("Floppy-img");
         else
@@ -520,6 +520,108 @@ void imgdk_create(const char *name, size_t size)
     } else
         kprintf(-1, "Unable to create image disk %s\n", name);
 }
+
+/* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
+/* Partition tables */
+
+static void put_le(uint8_t *buf, uint64_t value, int bytes)
+{
+    for (int i = 0; i < bytes; ++i)
+        buf[i] = (value >> (i * 8)) & 0xff;
+}
+
+static void put_mbr(uint8_t *sector, int idx, int type, uint64_t start, uint64_t length)
+{
+    uint8_t *entry = &sector[446 + idx * 16];
+    entry[4] = type;
+    put_le(&entry[8], start, 4);
+    put_le(&entry[12], length, 4);
+    put_le(&sector[510], 0xAA55, 2);
+}
+
+static void put_gpt(int fd, uint8_t *entries, uint64_t lba, uint64_t other, uint64_t table, uint64_t disk, int block)
+{
+    uint8_t *head = calloc(block, 1);
+    memcpy(head, "EFI PART", 8);
+    put_le(&head[8], 0x10000, 4);
+    put_le(&head[12], 92, 4);
+    put_le(&head[24], lba, 8);
+    put_le(&head[32], other, 8);
+    put_le(&head[40], 2 + 16384 / block, 8);
+    put_le(&head[48], disk - 2 - 16384 / block, 8);
+    memset(&head[56], 0xD5, 16);
+    put_le(&head[72], table, 8);
+    put_le(&head[80], 128, 4);
+    put_le(&head[84], 128, 4);
+    put_le(&head[88], crc32_r(0xFFFFFFFF, entries, 16384), 4);
+    put_le(&head[16], crc32_r(0xFFFFFFFF, head, 92), 4);
+    pwrite(fd, head, block, lba * block);
+    pwrite(fd, entries, 16384, table * block);
+    free(head);
+}
+
+/* Write a partition table. Each part is `NO:TYPE:FIRST:SECTORS[:NAME]`, they are separated
+ * by commas. The type is in hexadecimal. On a MBR, what follows an extended partition
+ * with a number above 4 is a logical one: its table is on the sector before. */
+void imgdk_table(const char *path, const char *kind, const char *parts, int block)
+{
+    int fd = open(path, O_RDWR | O_BINARY);
+    if (fd == -1)
+        return;
+    uint64_t disk = lseek(fd, 0, SEEK_END) / block;
+    bool gpt = strncmp(kind, "gpt", 3) == 0;
+    uint8_t *mbr = calloc(block, 1);
+    uint8_t *ebr = calloc(block, 1);
+    uint8_t *entries = calloc(16384, 1);
+    uint64_t extended = 0, table = 0;
+    put_mbr(mbr, 0, gpt ? 0xEE : 0, gpt ? 1 : 0, gpt ? disk - 1 : 0);
+
+    while (parts != NULL && *parts != '\0') {
+        char *end;
+        int no = strtol(parts, &end, 10);
+        int type = strtol(end + 1, &end, 16);
+        uint64_t first = strtoull(end + 1, &end, 10);
+        uint64_t count = strtoull(end + 1, &end, 10);
+        if (gpt) {
+            uint8_t *entry = &entries[(no - 1) * 128];
+            entry[0] = type;
+            for (int i = 0; i < 16; ++i)
+                entry[16 + i] = no * 16 + i;
+            put_le(&entry[32], first, 8);
+            put_le(&entry[40], first + count - 1, 8);
+            if (*end == ':')
+                for (int i = 0; i < 36 && *++end != ',' && *end != '\0'; ++i)
+                    entry[56 + i * 2] = *end;
+        } else if (no <= 4) {
+            put_mbr(mbr, no - 1, type, first, count);
+            if (type == 0x05 || type == 0x0F)
+                extended = table = first;
+        } else {
+            if (first - 1 != table) { // Link with the previous one
+                put_mbr(ebr, 1, 5, first - 1 - extended, count + 1);
+                pwrite(fd, ebr, block, table * block);
+            }
+            memset(ebr, 0, block);
+            table = first - 1;
+            put_mbr(ebr, 0, type, 1, count);
+            pwrite(fd, ebr, block, table * block);
+        }
+        parts = strchr(end, ',');
+        parts = parts != NULL ? parts + 1 : NULL;
+    }
+
+    pwrite(fd, mbr, block, 0);
+    if (gpt) {
+        put_gpt(fd, entries, 1, disk - 1, 2, disk, block);
+        put_gpt(fd, entries, disk - 1, 1, disk - 1 - 16384 / block, disk, block);
+    }
+    free(mbr);
+    free(ebr);
+    free(entries);
+    close(fd);
+}
+
+/* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
 void vhd_create_dyn(const char *name, uint64_t size)
 {

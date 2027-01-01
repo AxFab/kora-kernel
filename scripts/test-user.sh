@@ -66,7 +66,7 @@ if ! $SKIP; then
 fi
 BUILD="$BUILD
     for file in tests/user/*.c; do
-        ${CROSS}gcc -std=gnu99 -Os -Wall -ffreestanding -fPIC -fvisibility=hidden -fno-asynchronous-unwind-tables -mpreferred-stack-boundary=2 \\
+        ${CROSS}gcc -std=gnu99 -Os -fno-inline -Wall -ffreestanding -fPIC -fvisibility=hidden -fno-asynchronous-unwind-tables -mpreferred-stack-boundary=2 \\
             -nostdlib -shared -Wl,-Bsymbolic -Wl,-e,_start -Wl,-s \\
             -o $OUT/bin/\$(basename \$file .c) \$file
     done

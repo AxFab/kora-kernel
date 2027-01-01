@@ -134,6 +134,7 @@ struct dirent {
 #define FL_CHR 4
 #define FL_LNK 7
 #define FL_DIR 9
+#define BLKRRPART 0x125F
 #define FT_MODIFIED 2
 #define FT_ACCESSED 4
 

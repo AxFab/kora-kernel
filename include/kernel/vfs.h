@@ -94,6 +94,9 @@ enum {
     FD_RDONLY = (1 << 5),
 };
 
+/* Command of ioctl for a disk: its partition table has changed (same value as Linux) */
+#define BLKRRPART 0x125F
+
 enum {
     FT_CREATED = 1,
     FT_MODIFIED = 2,
@@ -141,7 +144,7 @@ struct device {
     atomic_int rcu;
     size_t block;
     const ino_ops_t *ops; /* Of its first inode, they tell which driver it belongs to */
-    inode_t *underlying;
+    inode_t *underlying; /* The device of a volume, or the disk of a partition */
     llnode_t node;
     mtx_t dual_lock;
 };
@@ -281,6 +284,8 @@ int vfs_chdir(fs_anchor_t *fsanchor, const char *path, user_t *user, bool root);
 // VOLUME SYSCALLS
 int vfs_format(const char *name, inode_t *dev, const char *options);
 bool vfs_is_volume(inode_t *dev);
+int vfs_rescan(inode_t *disk);
+int vfs_rescan_locked(inode_t *disk);
 int vfs_shutdown(void);
 int vfs_mount(fs_anchor_t *fsanchor, const char *dev, const char *fstype, const char *path, user_t *user, const char *options);
 int vfs_umount(fs_anchor_t *fsanchor, const char *path, user_t *user, int flags);
@@ -303,6 +308,7 @@ void vfs_rmdev(const char *name);
 void vfs_addfs(const char *name, fsmount_t mount, fsformat_t format);
 void vfs_rmfs(const char *name);
 int vfs_code_users(size_t start, size_t length);
+inode_t *vfs_disk_of(device_t *dev);
 char *vfs_inokey(inode_t *ino, char *buf);
 inode_t *vfs_inode(unsigned no, ftype_t type, device_t *dev, const ino_ops_t *ops);
 
@@ -400,6 +406,13 @@ fnode_t *vfs_fsnode_from(fnode_t *parent, const char *name);
 
 // int block_read(inode_t *ino, char *buf, size_t len, xoff_t off, int flags);
 // int block_write(inode_t *ino, const char *buf, size_t len, xoff_t off, int flags);
+
+/* Devices on `/dev` */
+int devfs_register(inode_t *ino, const char *name);
+void devfs_unregister(const char *name);
+void devfs_remove_parts(inode_t *disk);
+bool devfs_parts_used(inode_t *disk);
+int devfs_name_of(inode_t *ino, char *buf);
 
 int vfs_early_mount(inode_t *ino, const char *name);
 

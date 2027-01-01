@@ -31,8 +31,8 @@ DELAY=180
 # The scenarios to run. Others files of tests/ are parts, included by those.
 SCENARIOS="mm_start mm_elf net_ip0 net_ping0 net_ping1 net_udp0 net_udp1
 net_frag0 net_dhcp0 net_dns0 net_fuzz0 tsk_main"
-SCENARIOS="$SCENARIOS fs_main fs_walk fs_tmpfs fs_ext2 fs_ext2img fs_tarfs fs_isofs
-fs_fat12 fs_fat16 fs_fat32 fs_fatimg"
+SCENARIOS="$SCENARIOS fs_main fs_walk fs_tmpfs fs_ext2 fs_ext2img fs_tarfs fs_isofs fs_parts
+fs_fat12 fs_fat16 fs_fat32 fs_fatimg fs_partsimg"
 
 while getopts "b:o:m:t:h" opt; do
     case "$opt" in
@@ -51,6 +51,7 @@ VALGRIND="valgrind --error-exitcode=9 --leak-check=full
 
 # With homebrew, those tools aren't on the PATH
 for dir in /opt/homebrew/opt/e2fsprogs/sbin /usr/local/opt/e2fsprogs/sbin \
+    /opt/homebrew/opt/util-linux/sbin /usr/local/opt/util-linux/sbin \
     /opt/homebrew/sbin /usr/local/sbin; do
     [ -d "$dir" ] && PATH="$PATH:$dir"
 done
@@ -170,6 +171,46 @@ img4k 64 -F 16 -S 4096 -s 1
 EOF
 }
 
+# Disks whose partitions are created by the Linux tools, with an ext2 volume on them
+make_parts() {
+    local i
+    make_tree
+    for i in partmbr:64 partgpt:64 partbig:3145728; do
+        dd if=/dev/zero of="${i%:*}.img" bs=1048576 count=0 seek="${i#*:}" 2>/dev/null
+    done
+    sfdisk -q partmbr.img <<EOF || return 1
+label: dos
+start=2048, size=8192, type=c, bootable
+start=10240, type=5
+start=12288, size=32768, type=83
+size=10000, type=82
+type=83
+EOF
+    sfdisk -q partgpt.img <<EOF || return 1
+label: gpt
+first-lba: 34
+start=2048, size=8192, type=U, name="Système_€", uuid=01234567-89AB-CDEF-0123-456789ABCDEF
+start=40, size=8, type=21686148-6449-6E6F-744E-656564454649
+start=10240, name="Kora"
+EOF
+    sfdisk -q partbig.img <<EOF || return 1
+label: gpt
+start=2048, size=6000000000
+start=6000002048, size=8192
+EOF
+    mke2fs -q -t ext2 -b 1024 -d tree -E offset=6291456 partmbr.img 16384 || return 1
+    mke2fs -q -t ext2 -b 4096 -d tree -E offset=5242880 partgpt.img 14000
+}
+
+# Check those volumes and the tables once the scenario is over
+check_parts() {
+    dd if=partmbr.img of=part.ext2 bs=512 skip=12288 count=32768 2>/dev/null || return 1
+    e2fsck -fn part.ext2 || return 1
+    dd if=partgpt.img of=part.ext2 bs=512 skip=10240 count=112000 2>/dev/null || return 1
+    e2fsck -fn part.ext2 || return 1
+    sfdisk --verify partmbr.img && sfdisk --verify partgpt.img
+}
+
 # Fill MISSING with the reason when a scenario can't run
 prepare() {
     MISSING=
@@ -179,6 +220,12 @@ prepare() {
                 MISSING="needs mkfs.fat and mcopy, from dosfstools and mtools"
             else
                 make_fat >fat.log 2>&1 || MISSING="mkfs.fat failed, see $OUT/fat.log"
+            fi ;;
+        fs_partsimg)
+            if ! command -v sfdisk >/dev/null || ! command -v mke2fs >/dev/null; then
+                MISSING="needs sfdisk and mke2fs, from util-linux and e2fsprogs"
+            else
+                make_parts >parts.log 2>&1 || MISSING="sfdisk or mke2fs failed, see $OUT/parts.log"
             fi ;;
         mm_elf)
             # An i386 module, from a build of the kernel
@@ -240,6 +287,10 @@ show() {
 # images of the previous scenarios are still there.
 check_images() {
     local img
+    if [ "$1" = fs_partsimg ]; then
+        check_parts >>"$1.log" 2>&1
+        return
+    fi
     for img in ./*.img; do
         case "$1:$img" in
             fs_ext2:./hdd* | fs_ext2img:./ext*)

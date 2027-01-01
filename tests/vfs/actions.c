@@ -707,7 +707,8 @@ int do_img_open(vfs_ctx_t *ctx, size_t *param)
         vfs_scavenge(0);
     char *path = (char *)param[0];
     char *name = (char *)param[1];
-    int ret = imgdk_open(path, name);
+    char *block = (char *)param[2]; // Size of the sectors
+    int ret = imgdk_open(path, name, block != NULL ? strtol(block, NULL, 10) : 512);
     if (ret != 0)
         return cli_error("Unable to open disk image '%s': [%d - %s]\n", path, errno, strerror(errno));
     return 0;
@@ -753,6 +754,55 @@ int do_img_remove(vfs_ctx_t *ctx, size_t *param)
         printf("\033[31mUnable to remove disk image '%s': [%d - %s]\033[0m\n", path, errno, strerror(errno));
     else
         printf("Sucessfuly removed disk image %s\n", path);
+    return 0;
+}
+
+int do_img_table(vfs_ctx_t *ctx, size_t *param)
+{
+    const char *kind = (char *)param[1];
+    imgdk_table((char *)param[0], kind, (char *)param[2], strstr(kind, "4k") != NULL ? 4096 : 512);
+    return 0;
+}
+
+int do_img_poke(vfs_ctx_t *ctx, size_t *param)
+{
+    long long off = strtoll((char *)param[1], NULL, 0);
+    uint8_t value = strtol((char *)param[2], NULL, 0);
+    int fd = open((char *)param[0], O_RDWR | O_BINARY);
+    if (fd == -1)
+        return cli_error("Unable to open file %s\n", (char *)param[0]);
+    lseek(fd, off, off < 0 ? SEEK_END : SEEK_SET);
+    int ret = write(fd, &value, 1);
+    close(fd);
+    return ret == 1 ? 0 : cli_error("Unable to write on %s\n", (char *)param[0]);
+}
+
+int do_rescan(vfs_ctx_t *ctx, size_t *param)
+{
+    inode_t *ino = vfs_search_ino(ctx->fsa, (char *)param[0], ctx->user, true);
+    if (ino == NULL)
+        return cli_error("Unable to find %s\n", (char *)param[0]);
+    void *args[2] = { NULL, NULL };
+    int ret = vfs_ioctl(ino, BLKRRPART, args);
+    int err = errno;
+    vfs_close_inode(ino);
+    errno = err;
+    return ret == 0 ? 0 : cli_error("Unable to read the partitions of %s\n", (char *)param[0]);
+}
+
+int do_part(vfs_ctx_t *ctx, size_t *param)
+{
+    long long first = strtoll((char *)param[1], NULL, 10);
+    long long sectors = strtoll((char *)param[2], NULL, 10);
+    inode_t *ino = vfs_search_ino(ctx->fsa, (char *)param[0], ctx->user, true);
+    if (ino == NULL)
+        return cli_error("Unable to find %s\n", (char *)param[0]);
+    long long lba = ino->lba;
+    long long length = ino->length / ino->dev->block;
+    bool disk = vfs_disk_of(ino->dev) != NULL;
+    vfs_close_inode(ino);
+    if (!disk || lba != first || length != sectors)
+        return cli_error("The partition %s is at %lld, of %lld sectors\n", (char *)param[0], lba, length);
     return 0;
 }
 

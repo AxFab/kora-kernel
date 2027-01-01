@@ -33,8 +33,6 @@ inode_t *devfs_setup();
 void devfs_sweep();
 void tmpfs_setup(void);
 void tmpfs_sweep(void);
-int devfs_register(inode_t *ino, const char *name);
-void devfs_unregister(const char *name);
 int devfs_code_nodes(size_t start, size_t length);
 
 fs_anchor_t *vfs_init()
@@ -121,7 +119,7 @@ int vfs_shutdown(void)
     splock_lock(&__vfs_share->lock);
     device_t *vol = ll_first(&__vfs_share->dev_list, device_t, node);
     for (; vol != NULL; vol = ll_next(&vol->node, device_t, node)) {
-        if (vol->underlying == NULL)
+        if (vol->underlying == NULL || vfs_disk_of(vol) != NULL)
             continue;
         kprintf(KL_ERR, "The volume %s is still used\n", vol->devname ? vol->devname : "-");
         count++;
@@ -163,12 +161,7 @@ int vfs_sweep(fs_anchor_t *fsanchor)
     return 0;
 }
 
-int vfs_mkdev(/* fnode_t *parent, */inode_t *ino, const char *name)
-{
-    return devfs_register(ino, name);
-}
-EXPORT_SYMBOL(vfs_mkdev, 0);
-
+/* Remove a device, and the partitions of a disk */
 void vfs_rmdev(const char *name)
 {
     devfs_unregister(name);
@@ -210,30 +203,53 @@ int vfs_code_users(size_t start, size_t length)
     splock_lock(&__vfs_share->lock);
     device_t *dev = ll_first(&__vfs_share->dev_list, device_t, node);
     for (; dev != NULL; dev = ll_next(&dev->node, device_t, node)) {
-        if ((size_t)dev->ops - start >= length)
+        // A partition holds a reference on its disk, which isn't a user by itself
+        inode_t *disk = vfs_disk_of(dev);
+        if (disk == NULL && (size_t)dev->ops - start >= length)
             continue;
-        int refs = 0;
+        if (disk != NULL && (size_t)disk->dev->ops - start >= length)
+            continue;
+        int refs = disk != NULL ? -1 : 0;
         splock_lock(&dev->lock);
         inode_t *ino = bbtree_first(&dev->btree, inode_t, bnode);
         for (; ino != NULL; ino = bbtree_next(&ino->bnode, inode_t, bnode))
             refs += ino->rcu;
         splock_unlock(&dev->lock);
-        count += MAX(1, refs); // Without any inode, the driver is closing the last one
+        count += disk != NULL ? refs : MAX(1, refs); // Without any inode, the driver is closing the last one
     }
     splock_unlock(&__vfs_share->lock);
     return count - devfs_code_nodes(start, length);
 }
 
+/* With the lock of `__vfs_share`. During the umount, `underlying` might be already
+ * closed: it can only be compared. */
+static bool vfs_has_volume(inode_t *dev)
+{
+    device_t *vol = ll_first(&__vfs_share->dev_list, device_t, node);
+    while (vol != NULL && (vol->underlying != dev || vfs_disk_of(vol) != NULL))
+        vol = ll_next(&vol->node, device_t, node);
+    return vol != NULL;
+}
+
 /* Is there a file system using this device? Even after the umount, that's the case
- * until its last file is closed. The caller must hold `mount_lock`. */
+ * until its last file is closed. A partition is also used when its disk is, and the
+ * other way round. The caller must hold `mount_lock`. */
 bool vfs_is_volume(inode_t *dev)
 {
     splock_lock(&__vfs_share->lock);
-    device_t *vol = ll_first(&__vfs_share->dev_list, device_t, node);
-    while (vol != NULL && vol->underlying != dev)
-        vol = ll_next(&vol->node, device_t, node);
+    inode_t *disk = vfs_disk_of(dev->dev);
+    bool used = vfs_has_volume(dev) || (disk != NULL && vfs_has_volume(disk));
+    device_t *part = ll_first(&__vfs_share->dev_list, device_t, node);
+    for (; part != NULL && !used; part = ll_next(&part->node, device_t, node)) {
+        if (vfs_disk_of(part) != dev)
+            continue;
+        splock_lock(&part->lock);
+        inode_t *ino = bbtree_first(&part->btree, inode_t, bnode);
+        splock_unlock(&part->lock);
+        used = ino != NULL && vfs_has_volume(ino);
+    }
     splock_unlock(&__vfs_share->lock);
-    return vol != NULL;
+    return used;
 }
 
 int vfs_format(const char *name, inode_t *dev, const char *options)
@@ -249,6 +265,10 @@ int vfs_format(const char *name, inode_t *dev, const char *options)
         errno = EBUSY;
     else
         ret = fs->format(dev, options);
+    if (ret == 0 && dev->type == FL_BLK && vfs_disk_of(dev->dev) == NULL) {
+        vfs_rescan_locked(dev); // The table might have been erased
+        errno = 0;
+    }
     mtx_unlock(&__vfs_share->mount_lock);
     return ret;
 }

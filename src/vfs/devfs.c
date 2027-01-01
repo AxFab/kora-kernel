@@ -390,8 +390,14 @@ int devfs_register(inode_t *ino, const char *name)
     return 0;
 }
 
-/* Remove a device, those who have already opened it can still use it */
-void devfs_unregister(const char *name)
+/* Is it a partition of this disk, which has a name? */
+static bool devfs_is_part(dfs_entry_t *entry, inode_t *disk)
+{
+    return (entry->flags & DF_USAGE) == DF_USED && entry->dev != NULL && vfs_disk_of(entry->dev->dev) == disk;
+}
+
+/* Release the entry of a device, given by its name or else the first partition of `disk` */
+static inode_t *devfs_take(const char *name, inode_t *disk)
 {
     dfs_info_t *info = DEV_INO->drv_data;
     dfs_entry_t *entry;
@@ -400,7 +406,9 @@ void devfs_unregister(const char *name)
     for (int idx = 0; ino == NULL && (entry = devfs_entry(info, idx)) != NULL; ++idx) {
         if ((entry->flags & DF_USAGE) != DF_USED || entry->dev == NULL || entry->dev == DEV_INO)
             continue;
-        if ((entry->show & DF_ROOT) == 0 || strcmp(entry->name, name) != 0)
+        if (name == NULL && !devfs_is_part(entry, disk))
+            continue;
+        if (name != NULL && ((entry->show & DF_ROOT) == 0 || strcmp(entry->name, name) != 0))
             continue;
         ino = entry->dev;
         int no = entry->ino;
@@ -408,10 +416,59 @@ void devfs_unregister(const char *name)
         entry->ino = no;
     }
     mtx_unlock(&info->mutex);
+    return ino;
+}
+
+/* Remove all the partitions of a disk */
+void devfs_remove_parts(inode_t *disk)
+{
+    inode_t *part;
+    while ((part = devfs_take(NULL, disk)) != NULL) {
+        vfs_scavenge(0);
+        vfs_close_inode(part);
+    }
+}
+
+/* Remove a device, those who have already opened it can still use it */
+void devfs_unregister(const char *name)
+{
+    inode_t *ino = devfs_take(name, NULL);
     if (ino == NULL)
         return;
+    if (ino->type == FL_BLK)
+        devfs_remove_parts(ino);
     vfs_scavenge(0); // Its name was kept
     vfs_close_inode(ino);
+}
+
+/* Is there someone using a partition of this disk? */
+bool devfs_parts_used(inode_t *disk)
+{
+    bool used = false;
+    dfs_info_t *info = DEV_INO->drv_data;
+    dfs_entry_t *entry;
+    mtx_lock(&info->mutex);
+    for (int idx = 0; !used && (entry = devfs_entry(info, idx)) != NULL; ++idx)
+        used = devfs_is_part(entry, disk) && entry->dev->rcu > 1;
+    mtx_unlock(&info->mutex);
+    return used;
+}
+
+/* Find the name of a device, on a buffer of 32 bytes */
+int devfs_name_of(inode_t *ino, char *buf)
+{
+    int ret = -1;
+    dfs_info_t *info = DEV_INO->drv_data;
+    dfs_entry_t *entry;
+    mtx_lock(&info->mutex);
+    for (int idx = 0; ret != 0 && (entry = devfs_entry(info, idx)) != NULL; ++idx) {
+        if ((entry->flags & DF_USAGE) != DF_USED || entry->dev != ino)
+            continue;
+        strcpy(buf, entry->name);
+        ret = 0;
+    }
+    mtx_unlock(&info->mutex);
+    return ret;
 }
 
 /* Count the devices of a driver, see vfs_code_users() */
@@ -422,7 +479,11 @@ int devfs_code_nodes(size_t start, size_t length)
     dfs_entry_t *entry;
     mtx_lock(&info->mutex);
     for (int idx = 0; (entry = devfs_entry(info, idx)) != NULL; ++idx) {
-        if ((entry->flags & DF_USAGE) == DF_USED && entry->dev != NULL && (size_t)entry->dev->dev->ops - start < length)
+        if ((entry->flags & DF_USAGE) != DF_USED || entry->dev == NULL)
+            continue;
+        inode_t *disk = vfs_disk_of(entry->dev->dev);
+        device_t *dev = disk != NULL ? disk->dev : entry->dev->dev;
+        if ((size_t)dev->ops - start < length)
             count++;
     }
     mtx_unlock(&info->mutex);

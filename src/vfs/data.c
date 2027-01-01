@@ -141,6 +141,8 @@ EXPORT_SYMBOL(vfs_truncate, 0);
 int vfs_ioctl(inode_t *ino, int cmd, void **args)
 {
     assert(ino != NULL);
+    if (cmd == BLKRRPART && ino->type == FL_BLK)
+        return vfs_rescan(ino);
     if (ino->ops == NULL || ino->ops->ioctl == NULL) {
         errno = ENOSYS;
         return -1;

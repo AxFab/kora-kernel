@@ -1429,6 +1429,35 @@ static const char *driver(const char *name)
     return driver_path;
 }
 
+/* Write a partition table on /sdb, which is lost by the next format */
+static void test_partitions()
+{
+    static char table[512];
+    struct filemeta meta;
+    static const unsigned char entry[16] = { 0, 0, 0, 0, 0x83, 0, 0, 0, 63, 0, 0, 0, 0, 8, 0, 0 };
+    for (int i = 0; i < 16; ++i)
+        table[446 + i] = entry[i];
+    table[510] = 0x55;
+    table[511] = (char)0xAA;
+
+    int fd = open("/sdb", O_RDWR);
+    int success = fd >= 0 && write(fd, table, 512) == 512 && missing("/sdb1") && fcntl(fd, BLKRRPART, 0) == 0;
+    success = success && lstat("/sdb1", &meta) == 0 && meta.ftype == FL_BLK && meta.size == 2048 * 512;
+    report("partitions: read a new table", success);
+    int part = open("/sdb1", O_RDWR);
+    success = part >= 0 && failed(fcntl(fd, BLKRRPART, 0), EBUSY) && write(part, "sector 63", 9) == 9;
+    close(fd);
+    success = success && failed(rmmod("ide_ata", 0), EBUSY) && close(part) == 0;
+    report("partitions: used by a program", success);
+
+    success = rmmod("ide_ata", 0) == 0 && missing("/sdb") && missing("/sdb1") && insmod(driver("ata.ko")) == 0;
+    part = open("/sdb1", O_RDONLY);
+    success = success && part >= 0 && read(part, table, 512) == 512 && table[0] == 's' && table[8] == '3';
+    report("partitions: remove the disks and find them again", success && close(part) == 0);
+    success = mkfs("/sdb", "vfat") == 0 && missing("/sdb1");
+    report("partitions: format the whole disk", success);
+}
+
 static void test_drivers()
 {
     struct filemeta meta;
@@ -1515,6 +1544,7 @@ static void test_files()
     /* It keeps `Kah/file`, for the tests below */
     report("files: umount", umount("/mnt/disk") == 0);
     test_drivers();
+    test_partitions();
 }
 
 /* All the ways to give a wrong pointer to the kernel */

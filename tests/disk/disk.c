@@ -20,7 +20,8 @@
 /* Driver used by scripts/test-disk.sh, to check the real disk drivers.
  *
  * It writes on the disks `sda` (an ext2 volume), `sdb` (raw data) and `sdc`, which
- * is formatted as FAT. Only load it on a virtual machine, with images created for this test. */
+ * is formatted as FAT, and on the partitions of `sdd`. Only load it on a virtual
+ * machine, with images created for this test. */
 #include <kernel/vfs.h>
 #include <kernel/mods.h>
 #include <kernel/tasks.h>
@@ -134,6 +135,7 @@ static void worker(void *arg)
     task_stop(0);
 }
 
+/* Write files on a volume, mounted on /mnt/disk */
 static void test_workers()
 {
     __ended = 0;
@@ -214,12 +216,112 @@ static void test_fat()
     kfree(buf);
 }
 
+/* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
+
+static bool has_part(const char *name, size_t lba, xoff_t sectors)
+{
+    inode_t *ino = vfs_open(__fsa, name, NULL, 0, O_RDONLY);
+    bool ok = ino != NULL && ino->type == FL_BLK && ino->lba == lba && ino->length == sectors * 512;
+    vfs_close_inode(ino);
+    return ok;
+}
+
+static bool format(const char *name, const char *fs)
+{
+    inode_t *dev = vfs_open(__fsa, name, NULL, 0, O_RDWR);
+    int ret = dev != NULL ? vfs_format(fs, dev, "") : -1;
+    vfs_close_inode(dev);
+    return ret == 0;
+}
+
+static int rescan(const char *name)
+{
+    inode_t *dev = vfs_open(__fsa, name, NULL, 0, O_RDWR);
+    void *args[2] = { NULL, NULL };
+    int ret = dev != NULL ? vfs_ioctl(dev, BLKRRPART, args) : -1;
+    int err = errno;
+    vfs_close_inode(dev);
+    return ret == 0 ? 0 : err;
+}
+
+/* The table of `sdd` was there when the driver started: a partition which isn't on
+ * the boundary of a page, and a logical one */
+static void test_mbr()
+{
+    check(has_part("/sdd1", 63, 60001) && has_part("/sdd5", 61063, 60000), "Partitions of a MBR");
+    check(format("/sdd1", "ext2") && format("/sdd5", "vfat"), "Format two partitions");
+
+    int ret = vfs_mount(__fsa, "sdd1", "ext2", "/mnt/disk", NULL, "");
+    check(ret == 0, "Mount the partition of ext2");
+    if (ret != 0)
+        return;
+    test_workers();
+    check(rescan("/sdd") == EBUSY && !format("/sdd", "vfat"), "The disk is busy");
+    check(vfs_umount(__fsa, "/mnt/disk", NULL, 0) == 0, "Unmount");
+
+    ret = vfs_mount(__fsa, "sdd5", "vfat", "/mnt/disk", NULL, "");
+    check(ret == 0, "Mount the partition of FAT");
+    if (ret != 0)
+        return;
+    test_workers();
+    check(vfs_umount(__fsa, "/mnt/disk", NULL, 0) == 0, "Unmount");
+    check(rescan("/sdd") == 0 && has_part("/sdd5", 61063, 60000), "Read the table again");
+}
+
+/* A GPT on the disk of 160 Gb, its second partition is after 128 Gb */
+static void test_gpt()
+{
+    static const uint64_t parts[] = { 2048, 264241152, 264241153, 335544286 };
+    char *buf = kalloc(CHUNK); // Sectors 0 to 7, the entries are on the sector 2
+    uint64_t *head = (uint64_t *)&buf[512];
+    buf[450] = 0xEE;
+    buf[454] = 1;
+    buf[458] = 1;
+    *(uint16_t *)&buf[510] = 0xAA55;
+    for (int i = 0; i < 2; ++i) {
+        buf[1024 + i * 128] = 1;
+        ((uint64_t *)&buf[1024 + i * 128])[4] = parts[i * 2];
+        ((uint64_t *)&buf[1024 + i * 128])[5] = parts[i * 2 + 1];
+    }
+    memcpy(head, "EFI PART", 8);
+    head[1] = 0x5C00010000ULL;
+    head[3] = 1;
+    head[4] = 335544319;
+    head[5] = 34;
+    head[6] = 335544286;
+    head[9] = 2;
+    head[10] = 0x8000000004ULL; // 4 entries of 128 bytes
+    *(uint32_t *)&head[11] = crc32_r(0xFFFFFFFF, &buf[1024], 512);
+    *(uint32_t *)&head[2] = crc32_r(0xFFFFFFFF, head, 92);
+
+    inode_t *ino = vfs_open(__fsa, "/sdb", NULL, 0, O_RDWR);
+    bool ok = ino != NULL && vfs_write(ino, buf, CHUNK, 0, 0) == CHUNK;
+    ok = ok && vfs_ioctl(ino, BLKRRPART, (void **)buf) == 0;
+    check(ok && has_part("/sdb1", 2048, 264239105) && has_part("/sdb2", 264241153, 71303134), "Partitions of a GPT");
+
+    inode_t *part = vfs_open(__fsa, "/sdb2", NULL, 0, O_RDWR);
+    fill((uint32_t *)buf, 21);
+    ok = part != NULL && vfs_write(part, buf, CHUNK, 10 * CHUNK, 0) == CHUNK;
+    memset(buf, 0, CHUNK);
+    ok = ok && ino->ops->read(ino, buf, CHUNK, 264241153LL * 512 + 10 * CHUNK, 0) == 0;
+    check(ok && verify((uint32_t *)buf, 21), "Write on a partition after 128 Gb");
+    ok = ok && part->ops->read(part, buf, 512, part->length - 512, 0) == 0;
+    ok = ok && part->ops->read(part, buf, 512, part->length, 0) != 0;
+    ok = ok && part->ops->write(part, buf, CHUNK, part->length - 512, 0) != 0;
+    check(ok, "Nothing after the end of the partition");
+    vfs_close_inode(part);
+    vfs_close_inode(ino);
+    kfree(buf);
+}
+
 void disk_setup()
 {
     __fsa = task_fsa();
     test_raw();
     test_ext2();
     test_fat();
+    test_mbr();
+    test_gpt();
     kprintf(-1, "[DONE] %s\n", __failed == 0 ? "success" : "failure");
 }
 

@@ -175,6 +175,5 @@ empty the reader blocks.  Auto-extension to 64 KB is noted as a TODO.
 
 ## Known issues
 
-- Device teardown (`vfs_rmdev`) is incomplete.
-- The partitions (`parts.c`) are disabled.
+- Partitions (`parts.c`) are only read, no program creates a table yet.
 - Programs have no system call to create, rename or remove a directory entry.

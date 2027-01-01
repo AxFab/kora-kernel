@@ -340,7 +340,7 @@ Key source files:
   only released when both have left it
 - `tarfs.c` — read-only in-memory tarball filesystem
 - `framebuffer.c` — framebuffer inode
-- `parts.c` — MBR / GPT partition scanning
+- `parts.c` — MBR / GPT partitions, each one is a virtual block device (see below)
 - `device.c` — device registry
 - `directory.c` — generic directory helpers
 - `data.c` — data I/O helpers
@@ -627,7 +627,7 @@ to be used as the streams of a program: there is no `/dev/pts`, nor `/dev/tty`.
 - Without `bin/init`, the kernel starts `terminal` from the CD-ROM, or else
   `krish`. The CD-ROM is the root: `PATH=/bin:/usr/bin:/`.
 
-`scripts/test-disk.sh` checks the ata, ext2 and vfat drivers on the kernel, with the
+`scripts/test-disk.sh` checks the ata, ext2 and vfat drivers and the partitions on the kernel, with the
 module of `tests/disk/` and disk images created for the test.
 
 The images written by `fs_ext2` and `fs_ext2img` are checked with `e2fsck`;
@@ -636,6 +636,26 @@ The FAT volumes are checked with `fsck.fat` when it is there, and `fs_fatimg` is
 skipped without `mkfs.fat` and `mcopy` (`brew install dosfstools mtools`).
 `cli-vfs` drops the unused inodes between the commands, `CACHE ON` keeps them
 as the kernel does.
+
+About the partitions (`src/vfs/parts.c`):
+
+- `vfs_mkdev()` reads the table of each new block device, drivers have nothing to do:
+  `sda` gives `sda1`, `sda2`... (`hd0` gives `hd0p1`). Logical partitions start at 5,
+  an extended one has no device. `vfs_rmdev()` of the disk removes them.
+- A partition only adds an offset to the `read` and `write` of its disk: it has its own
+  page cache, and doesn't see what is written on `/dev/sda` at the same place.
+- `dev->underlying` is the disk for a partition, and the device for a volume: use
+  `vfs_disk_of()` to know which one it is.
+- A mounted partition makes the disk busy, and the other way round (`vfs_is_volume()`).
+- After a change of the table, the ioctl `BLKRRPART` on the disk (`vfs_rescan()`) reads it
+  again. It gives `EBUSY` when a partition is used. `vfs_format()` of a disk does it too.
+- `mount_lock` protects the table: `vfs_mkdev()` takes it for a block device, so it can't be
+  called by the `mount` or `format` of a file system.
+- Everything read on the disk is checked: what is out of the disk, or overlaps another
+  partition, is ignored with a message. A GPT needs a valid checksum, else its copy at
+  the end of the disk is used. Devices with sectors of 2 Kb (CD-ROM) are skipped.
+- `fs_parts` writes its own tables (`IMG_TABLE`, `IMG_POKE`), `fs_partsimg` needs `sfdisk` and
+  is skipped without it (`brew install util-linux` on macOS).
 
 About `drivers/fs/vfat`:
 
@@ -767,6 +787,7 @@ report one page then.
 - **Power**: ACPI only (tested under QEMU). Without it, the kernel unmounts the
   volumes, then waits.
 - **Swap**: Not implemented.
+- **Partitions**: only read, no program creates a table yet. No RAID.
 - **VMA merging**: Adjacent VMAs are not merged after unmap/protect.
 - **`vmsp_clone()`**: Only works on the host tests, `mmu_set()` is a stub on
   i386 (there is no fork).

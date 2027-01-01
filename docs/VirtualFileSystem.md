@@ -37,7 +37,7 @@ This mean that data can be referenced by addresses and you don't have to read th
 Block devices have usually a fixed size, however nothing prevent a device to play around this rule.
 As they often serve as storage, they are often mounted as a file system.
 
-> The most common block device is the hard drive. Second is the volume. A volume us usually a virtual chunk of a physical drive. However the handling of devices build over other devices is not handle well on the kernel yet. At this moment MGR and GPT are supported but only hard-pluged into the VFS after the creation of each block device. This is not ideal architecture as new partitions rule can't be easly plugged into the kernel. This is under study as it might be handy for software RAID or crytographic modules.
+> The most common block device is the hard drive. Second is the volume. A volume us usually a virtual chunk of a physical drive. However the handling of devices build over other devices is not handle well on the kernel yet. At this moment MBR and GPT are supported (`src/vfs/parts.c`) but only hard-pluged into the VFS after the creation of each block device. This is not ideal architecture as new partitions rule can't be easly plugged into the kernel. This is under study as it might be handy for software RAID or crytographic modules.
 
 Character devices are not addressable, providing only stream of data. This include every event based devices like keyboard, mise but also printers and pseudo devices.
 

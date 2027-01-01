@@ -72,6 +72,10 @@ int do_img_open(vfs_ctx_t *ctx, size_t *param);
 int do_img_create(vfs_ctx_t *ctx, size_t *param);
 int do_img_copy(vfs_ctx_t *ctx, size_t *param);
 int do_img_remove(vfs_ctx_t *ctx, size_t *param);
+int do_img_table(vfs_ctx_t *ctx, size_t *param);
+int do_img_poke(vfs_ctx_t *ctx, size_t *param);
+int do_rescan(vfs_ctx_t *ctx, size_t *param);
+int do_part(vfs_ctx_t *ctx, size_t *param);
 int do_tar_mount(vfs_ctx_t *ctx, size_t *param);
 int do_format(vfs_ctx_t *ctx, size_t *param);
 int do_chmod(vfs_ctx_t *ctx, size_t *param);
@@ -93,10 +97,10 @@ void ext2_setup();
 void ext2_teardown();
 #endif
 
-int imgdk_open(const char *path, const char *name);
+int imgdk_open(const char *path, const char *name, int block);
+void imgdk_table(const char *path, const char *kind, const char *parts, int block);
 void imgdk_create(const char *name, size_t size);
 void vhd_create_dyn(const char *name, uint64_t size);
-uint32_t crc32_r(uint32_t checksum, const void *buf, size_t len);
 
 
 

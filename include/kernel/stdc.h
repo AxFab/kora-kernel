@@ -89,6 +89,7 @@ void kunmap(void *ptr, size_t len);
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 /* String manipulations */
 char *sztoa(int64_t lg);
+uint32_t crc32_r(uint32_t checksum, const void *buf, size_t len);
 char *sztoa_r(int64_t number, char *sz_format);
 
 #ifndef snprintf

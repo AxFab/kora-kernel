@@ -180,6 +180,14 @@ cli_cmd_t __commands[] = {
 	{ "IMG_OPEN", "", { ARG_STR, ARG_STR, ARG_STR, 0, 0 }, (void *)do_img_open, 2 },
 	{ "IMG_CREATE", "", { ARG_STR, ARG_STR, ARG_STR, 0, 0 }, (void *)do_img_create, 2 },
 	{ "IMG_COPY", "", { ARG_STR, ARG_STR, ARG_INT, 0, 0 }, (void *)do_img_copy, 2 },
+	/* IMG_TABLE file.img mbr|gpt[4k] parts, see imgdk_table() */
+	{ "IMG_TABLE", "", { ARG_STR, ARG_STR, ARG_STR, 0, 0 }, (void *)do_img_table, 3 },
+	/* IMG_POKE file.img offset value: change one byte, a negative offset is from the end */
+	{ "IMG_POKE", "", { ARG_STR, ARG_STR, ARG_STR, 0, 0 }, (void *)do_img_poke, 3 },
+	/* RESCAN disk: read the partitions again */
+	{ "RESCAN", "", { ARG_STR, 0, 0, 0, 0 }, (void *)do_rescan, 1 },
+	/* PART device first_sector sectors: check a partition */
+	{ "PART", "", { ARG_STR, ARG_STR, ARG_STR, 0, 0 }, (void *)do_part, 3 },
 	{ "IMG_RM", "",  { ARG_STR, 0, 0, 0, 0 }, (void *)do_img_remove, 1 },
 
 	{ "TAR", "", { ARG_STR, ARG_STR, 0, 0, 0 }, (void *)do_tar_mount, 2 },
