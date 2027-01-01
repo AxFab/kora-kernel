@@ -40,6 +40,14 @@ static uint16_t ip4_readport(const uint8_t *addr)
     return (addr[4] << 8) | addr[5];
 }
 
+static const uint8_t ip4_any[IP4_ALEN] = { 0 };
+
+/* Does a socket with the address `bind` get what is sent to `target` */
+static bool ip4_match(const uint8_t *bind, const uint8_t *target)
+{
+    return memcmp(bind, ip4_any, IP4_ALEN) == 0 || memcmp(bind, target, IP4_ALEN) == 0;
+}
+
 /* Give a port to a socket, unless somebody uses it. The lock must be held */
 static int ip4_take_port(bbtree_t *tree, ip4_port_t *nport, socket_t *sock, uint16_t port, const uint8_t *addr)
 {
@@ -56,8 +64,7 @@ static int ip4_take_port(bbtree_t *tree, ip4_port_t *nport, socket_t *sock, uint
 /* Bind a socket to a local port in order to redirect incoming packet */
 int ip4_socket_bind(ip4_master_t *master, bbtree_t *tree, socket_t *sock, const uint8_t *addr)
 {
-    static const uint8_t any[IP4_ALEN] = { 0 };
-    if (memcmp(addr, any, IP4_ALEN) != 0 && !ip4_islocal(sock->stack, addr)) {
+    if (memcmp(addr, ip4_any, IP4_ALEN) != 0 && !ip4_islocal(sock->stack, addr)) {
         errno = EADDRNOTAVAIL;
         return -1;
     }
@@ -68,14 +75,26 @@ int ip4_socket_bind(ip4_master_t *master, bbtree_t *tree, socket_t *sock, const 
     ip4_port_t *nport = kalloc(sizeof(ip4_port_t));
     hmp_init(&nport->clients, 8);
     splock_lock(&master->plock);
-    int ret = ip4_take_port(tree, nport, sock, port, addr);
-    splock_unlock(&master->plock);
-    if (ret != 0) {
-        hmp_destroy(&nport->clients);
-        kfree(nport);
-        errno = EADDRINUSE;
+    bool taken = ip4_take_port(tree, nport, sock, port, addr) == 0;
+    bool reused = false;
+    if (!taken && sock->flags & NET_SOCK_REUSE) {
+        // A server starts again, while the connections of the previous one aren't all over
+        ip4_port_t *iport = bbtree_search_eq(tree, port, ip4_port_t, bnode);
+        reused = iport->sock == NULL;
+        if (reused) {
+            iport->sock = sock;
+            memcpy(iport->bind, addr, IP4_ALEN);
+        }
     }
-    return ret;
+    splock_unlock(&master->plock);
+    if (taken)
+        return 0;
+    hmp_destroy(&nport->clients);
+    kfree(nport);
+    if (reused)
+        return 0;
+    errno = EADDRINUSE;
+    return -1;
 }
 
 /* Look for an ephemeral port on UDP or TCP */
@@ -142,17 +161,18 @@ int ip4_socket_close(ip4_master_t *master, bbtree_t *tree, socket_t *sock)
  * The socket must be released after usage. */
 socket_t *ip4_lookfor_socket(ip4_master_t *master, bbtree_t *tree, const uint8_t *target, uint16_t port, const uint8_t *raddr)
 {
-    static const uint8_t any[IP4_ALEN] = { 0 };
     splock_lock(&master->plock);
     ip4_port_t *iport = bbtree_search_eq(tree, port, ip4_port_t, bnode);
-    if (iport == NULL || (memcmp(iport->bind, any, IP4_ALEN) != 0 && memcmp(iport->bind, target, IP4_ALEN) != 0)) {
+    if (iport == NULL) {
         splock_unlock(&master->plock);
         return NULL;
     }
 
     // Is this a new client, or one we know already
     socket_t *sock = hmp_get(&iport->clients, (const char *)raddr, 6);
-    if (sock == NULL)
+    if (sock != NULL)
+        sock = ip4_match(sock->laddr, target) ? sock : NULL;
+    else if (ip4_match(iport->bind, target))
         sock = iport->sock;
     // A connected socket only listens to its peer
     if (sock != NULL && (sock->flags & NET_ADDR_CONNECTED) && memcmp(sock->raddr, raddr, 6) != 0)

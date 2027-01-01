@@ -88,7 +88,7 @@ The interactive netowrk test program is capable to instantiate several network s
 > _Update on 2023-05-11_: Currently I tested DHCP, ARP and ping command of ICMP. I also have a proper implementation for UDP sockets.
 
 
-The scenarios `net_udp1`, `net_ping1`, `net_dhcp0`, `net_dns0` and `net_fuzz0` cover the sizes of the messages, the lost packets, the leases, the domains and the damaged packets.
+The scenarios `net_udp1`, `net_ping1`, `net_dhcp0`, `net_dns0` and `net_fuzz0` cover the sizes of the messages, the lost packets, the leases, the domains and the damaged packets. For TCP, `net_tcp0` has the connections and their errors, `net_tcp1` a network which loses packets or sends them late, `net_tcp2` damaged packets, and `net_tcp3` the servers: the clients who wait, `shutdown()` and a server which starts again.
 
 `scripts/test-net.sh` checks the same stack on the kernel, with the driver e1000. The packets are saved on `build/net/network.pcap`, to be read with Wireshark.
 

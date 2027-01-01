@@ -4,7 +4,7 @@
 # Run three programs of kora-libc on the kernel, under QEMU:
 #   spec/signal.c   functions of C89 which need the signals and the processes
 #   spec/files.c    changes on files, on a disk (a file of build/libc/)
-#   spec/socket.c   UDP messages, on the loopback and with the servers of QEMU
+#   spec/socket.c   UDP and TCP, on the loopback and with the servers of QEMU
 #
 # The kernel, kora-libc, kora-krish (for system()) and the programs are built
 # inside the axfab/kora-gcc Docker image, from the repositories next to this one.
@@ -102,6 +102,10 @@ for name in signal files socket; do
     cp "$OUT/krish/bin/krish" "$OUT/sys/lib/libc.so" "$OUT/$name/"
     $MKISO -quiet -R -o "$OUT/$name.iso" "$OUT/$name" >"$OUT/iso.log" 2>&1 || { cat "$OUT/iso.log" >&2; exit 1; }
 done
+# A server which says hello, its command can't have any space
+HELLO="$OUT/hello.sh"
+printf '#!/bin/sh\necho hello\n' >"$HELLO"
+chmod +x "$HELLO"
 dd if=/dev/zero of="$OUT/disk.img" bs=1048576 count=0 seek=32 2>/dev/null
 
 # -- Run -----------------------------------------------------------------------
@@ -126,7 +130,7 @@ for name in signal files socket; do
     NETWORK="-net none"
     if [ $name = socket ]; then
         INITRD="$OUT/network.tar"
-        NETWORK="-netdev user,id=net0,tftp=$OUT/tftp -device e1000,netdev=net0"
+        NETWORK="-netdev user,id=net0,tftp=$OUT/tftp,guestfwd=tcp:10.0.2.100:7-cmd:cat,guestfwd=tcp:10.0.2.100:8-cmd:$HELLO -device e1000,netdev=net0"
     fi
     # shellcheck disable=SC2086 # NETWORK has many words
     qemu-system-i386 -kernel bin/kora-i386.krn -initrd "$INITRD" \

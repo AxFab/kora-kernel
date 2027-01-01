@@ -37,6 +37,7 @@ int lan_connect(subnet_t *subnet, ifnet_t *ifnet);
 int lan_disconnect(subnet_t *subnet, ifnet_t *ifnet);
 void lan_lose(int count);
 void lan_shuffle(int count, int copies);
+void lan_noise(int lost, int late);
 int lan_fuzz(subnet_t *subnet, int count, unsigned seed);
 void eth_setup(netstack_t *);
 int ip4_start(netstack_t *);
@@ -61,6 +62,11 @@ static skb_t *lan_shuffled[LAN_SHUFFLED];
 static int lan_shuffle_count = 0;
 static int lan_shuffle_wait = 0;
 static int lan_shuffle_copies = 0;
+
+// Chances to lose a packet, or to send it after the next one (%)
+static int lan_noise_lost = 0;
+static int lan_noise_late = 0;
+static skb_t *lan_late = NULL;
 
 // The devices are used by the deamon of each stack
 static mtx_t lan_lock;
@@ -139,6 +145,8 @@ static int fake_eth_send(ifnet_t *net, skb_t *skb)
     bool lost = lan_lost > 0;
     if (lost)
         lan_lost--;
+    else
+        lost = rand() % 100 < lan_noise_lost;
     printf("Tx %s: %s%s\n", net->stack->hostname, skb->log, lost ? " (lost)" : "");
     if (skb->length <= LAN_MAX_PACKET) {
         int idx = lan_count++ % LAN_SAVED;
@@ -146,10 +154,19 @@ static int fake_eth_send(ifnet_t *net, skb_t *skb)
         memcpy(lan_saved[idx].buf, skb->buf, skb->length);
     }
 
+    skb_t *late = lan_late;
+    lan_late = NULL;
     if (!lost && lan_shuffle_wait > 0)
         lan_mix(subnet, skb);
-    else if (!lost)
+    else if (!lost && late == NULL && rand() % 100 < lan_noise_late) {
+        lan_late = malloc(sizeof(skb_t) + skb->length);
+        memcpy(lan_late, skb, sizeof(skb_t) + skb->length);
+    } else if (!lost)
         lan_dispatch(subnet, skb);
+    if (late != NULL) {
+        lan_dispatch(subnet, late);
+        free(late);
+    }
     mtx_unlock(&lan_lock);
     return 0;
 }
@@ -247,6 +264,17 @@ void lan_lose(int count)
     mtx_unlock(&lan_lock);
 }
 
+/* From now, some packets are lost and others are late */
+void lan_noise(int lost, int late)
+{
+    mtx_lock(&lan_lock);
+    lan_noise_lost = lost;
+    lan_noise_late = late;
+    free(lan_late);
+    lan_late = NULL;
+    mtx_unlock(&lan_lock);
+}
+
 /* The next packets will be sent together in another order, and some of them twice */
 void lan_shuffle(int count, int copies)
 {
@@ -287,6 +315,14 @@ static void lan_fix_packet(uint8_t *buf, unsigned len)
         sum = lan_checksum(data, total - hdlen, 0);
         data[2] = sum >> 8;
         data[3] = sum & 0xFF;
+    } else if (ip[9] == 6 && total >= hdlen + 20) { // TCP
+        data[16] = data[17] = 0;
+        uint32_t pseudo = 6 + total - hdlen;
+        for (int i = 12; i < 20; i += 2)
+            pseudo += (ip[i] << 8) | ip[i + 1];
+        sum = lan_checksum(data, total - hdlen, pseudo);
+        data[16] = sum >> 8;
+        data[17] = sum & 0xFF;
     } else if (ip[9] == 17) // UDP, zero means there is no checksum
         data[6] = data[7] = 0;
 }

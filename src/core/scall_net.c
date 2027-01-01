@@ -22,6 +22,7 @@
 #include <kernel/vfs.h>
 #include <kernel/net.h>
 #include <kernel/errno.h>
+#include <kernel/signum.h>
 #include <kernel/fcntl.h>
 #include <kernel/syscalls.h>
 
@@ -49,7 +50,7 @@ struct sockfile {
     socket_t *sock;
     int type;
     bool nonblock;
-    int options;
+    bool broadcast; // Only kept for who asks, it's always allowed
 };
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
@@ -86,7 +87,7 @@ static int socket_write(inode_t *ino, const char *buf, size_t len, xoff_t off, i
     if (socket_require(len) != 0)
         return -1;
     netmsg_t *msg = socket_message((char *)buf, len, flags);
-    long ret = net_socket_send(file->sock, msg, 0);
+    long ret = net_socket_send(file->sock, msg, file->nonblock || flags & IO_NOBLOCK ? NET_MSG_NOWAIT : 0);
     kfree(msg);
     return ret;
 }
@@ -192,36 +193,50 @@ static long address_to_user(void *ptr, size_t len, const uint8_t *addr)
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
-/* Create a socket, only UDP over IPv4 is written */
+/* Give a descriptor to a socket, which is closed on error. The reference of the caller
+ * is now the one released by net_socket_close(). */
+static long socket_descriptor(socket_t *sock, int type, int options)
+{
+    struct sockfile *file = kalloc(sizeof(struct sockfile));
+    file->sock = net_socket_open(sock);
+    file->type = type;
+    file->nonblock = options & SOCK_NONBLOCK;
+
+    inode_t *ino = vfs_inode(1, FL_SOCK, NULL, &socket_ino_ops);
+    ino->fl_data = file;
+    ino->fops = &socket_ops;
+    file_t *stream = file_from_inode(ino, VM_RW);
+    vfs_close_inode(ino);
+    return resx_put(__current->fset, RESX_FILE, stream, (void *)file_close);
+}
+
+/* Create a socket, for UDP or TCP over IPv4 */
 long sys_socket(int domain, int type, int protocol)
 {
+    socket_t *sock = NULL;
     int options = type & ~SOCK_TYPE_MASK;
+    int kproto = 0;
     type &= SOCK_TYPE_MASK;
     if (domain != AF_INET)
         errno = EAFNOSUPPORT;
     else if (options & ~(SOCK_NONBLOCK | SOCK_CLOEXEC))
         errno = EINVAL;
-    else if (type != SOCK_DGRAM || (protocol != 0 && protocol != IPPROTO_UDP))
+    else if (domain == AF_INET && type == SOCK_DGRAM && (protocol == 0 || protocol == IPPROTO_UDP))
+        kproto = NET_AF_UDP;
+    else if (domain == AF_INET && type == SOCK_STREAM && (protocol == 0 || protocol == IPPROTO_TCP))
+        kproto = NET_AF_TCP;
+    else
         errno = EPROTONOSUPPORT;
-    else if (page_require(1) == 0) {
-        socket_t *sock = net_socket(net_stack(), NET_AF_UDP, 0);
-        if (sock == NULL) { // The driver isn't there
-            errno = EAFNOSUPPORT;
-            return -1;
-        }
-        struct sockfile *file = kalloc(sizeof(struct sockfile));
-        file->sock = net_socket_open(sock);
-        file->type = type;
-        file->nonblock = options & SOCK_NONBLOCK;
 
-        inode_t *ino = vfs_inode(1, FL_SOCK, NULL, &socket_ino_ops);
-        ino->fl_data = file;
-        ino->fops = &socket_ops;
-        file_t *stream = file_from_inode(ino, VM_RW);
-        vfs_close_inode(ino);
-        return resx_put(__current->fset, RESX_FILE, stream, (void *)file_close);
+    if (kproto == 0 || page_require(1) != 0)
+        return -1;
+
+    sock = net_socket(net_stack(), kproto, 0);
+    if (sock == NULL) { // The driver isn't there
+        errno = EAFNOSUPPORT;
+        return -1;
     }
-    return -1;
+    return socket_descriptor(sock, type, options);
 }
 
 /* Set the local address of a socket */
@@ -249,6 +264,75 @@ long sys_connect(int fd, const void *addr, size_t len)
     long ret = address_from_user(address, addr, len);
     if (ret == 0)
         ret = net_socket_connect(sf->sock, address, IP4_ADDRESS);
+    return socket_done(file, ret);
+}
+
+/* Get ready for clients, `backlog` of them can wait for sys_accept() */
+long sys_listen(int fd, int backlog)
+{
+    struct sockfile *sf;
+    file_t *file = socket_use(fd, &sf);
+    if (file == NULL)
+        return -1;
+    return socket_done(file, net_socket_listen(sf->sock, backlog));
+}
+
+/* Wait for a client, and give a new descriptor to talk to it. `addr` can be NULL, otherwise
+ * it gets the address of the client, and `len` its length. */
+long sys_accept(int fd, void *addr, uint32_t *len, int options)
+{
+    struct sockfile *sf;
+    uint32_t length = 0;
+    if (options & ~(SOCK_NONBLOCK | SOCK_CLOEXEC)) {
+        errno = EINVAL;
+        return -1;
+    }
+    file_t *file = socket_use(fd, &sf);
+    if (file == NULL)
+        return -1;
+    if (sf->sock->proto->listen == NULL) { // UDP doesn't have any connection
+        errno = EOPNOTSUPP;
+        return socket_done(file, -1);
+    }
+
+    // Look at everything first, a client can't be accepted twice
+    if (addr != NULL) {
+        if (check_user(len, sizeof(length), VM_RW) != 0 || copy_from_user(&length, len, sizeof(length)) != 0)
+            return socket_done(file, -1);
+        if (check_user(addr, MIN(length, sizeof(struct sockaddr_ip4)), VM_WR) != 0)
+            return socket_done(file, -1);
+    }
+    if (page_require(1) != 0)
+        return socket_done(file, -1);
+
+    socket_t *client = net_socket_accept(sf->sock, sf->nonblock ? 0 : sf->sock->rtimeout);
+    if (client == NULL)
+        return socket_done(file, -1);
+    if (addr != NULL) {
+        long ret = address_to_user(addr, length, client->raddr);
+        length = ret;
+        if (ret < 0 || copy_to_user(len, &length, sizeof(length)) != 0) {
+            int err = errno;
+            net_socket_close(client);
+            errno = err;
+            return socket_done(file, -1);
+        }
+    }
+    return socket_done(file, socket_descriptor(client, sf->type, options));
+}
+
+/* End one or both directions of a connection, the descriptor is still open */
+long sys_shutdown(int fd, int how)
+{
+    struct sockfile *sf;
+    file_t *file = socket_use(fd, &sf);
+    if (file == NULL)
+        return -1;
+    long ret = -1;
+    if (how == SHUT_RD || how == SHUT_WR || how == SHUT_RDWR)
+        ret = net_socket_shutdown(sf->sock, how == SHUT_RD ? NET_SHUT_RD : how == SHUT_WR ? NET_SHUT_WR : NET_SHUT_RD | NET_SHUT_WR);
+    else
+        errno = EINVAL;
     return socket_done(file, ret);
 }
 
@@ -285,7 +369,6 @@ long sys_sendmsg(int fd, const struct msghdr *ptr, int flags)
 {
     struct sockfile *sf;
     struct msghdr header;
-    // There is always some place to send a datagram
     if (flags & ~(MSG_DONTWAIT | MSG_NOSIGNAL)) {
         errno = EOPNOTSUPP;
         return -1;
@@ -304,10 +387,16 @@ long sys_sendmsg(int fd, const struct msghdr *ptr, int flags)
     if (header.name == NULL || address_from_user(msg->addr, header.name, header.namelen) == 0) {
         msg->addrlen = header.name != NULL ? IP4_ADDRESS : 0;
         if (socket_require(total) == 0)
-            ret = net_socket_send(sf->sock, msg, 0);
+            ret = net_socket_send(sf->sock, msg, sf->nonblock || flags & MSG_DONTWAIT ? NET_MSG_NOWAIT : 0);
     }
     int err = errno;
     kfree(msg);
+    if (ret < 0 && err == EPIPE && !(flags & MSG_NOSIGNAL)) {
+        // As for write(), see sys_write()
+        splock_lock(&__scheduler.lock);
+        task_raise_thread(__current, SIGPIPE, NULL);
+        splock_unlock(&__scheduler.lock);
+    }
     errno = err;
     return socket_done(file, ret);
 }
@@ -380,7 +469,6 @@ long sys_sockopt(int fd, int option, int64_t *ptr, int set)
 
     long ret = 0;
     socket_t *sock = sf->sock;
-    int flag = option == SO_REUSEADDR ? 1 : 2;
     switch (option) {
     case SO_RCVTIMEO: // In microseconds, zero is no limit
         if (set && value < 0) {
@@ -391,17 +479,27 @@ long sys_sockopt(int fd, int option, int64_t *ptr, int set)
         else
             value = MAX(0, sock->rtimeout);
         break;
-    case SO_REUSEADDR: // A port is free as soon as its socket is closed
-    case SO_BROADCAST: // Always allowed
-        if (set)
-            sf->options = value ? sf->options | flag : sf->options & ~flag;
+    case SO_REUSEADDR: // For bind(), see ip4_socket_bind()
+        mtx_lock(&sock->lock);
+        if (!set)
+            value = sock->flags & NET_SOCK_REUSE ? 1 : 0;
+        else if (value)
+            sock->flags |= NET_SOCK_REUSE;
         else
-            value = sf->options & flag ? 1 : 0;
+            sock->flags &= ~NET_SOCK_REUSE;
+        mtx_unlock(&sock->lock);
+        break;
+    case SO_BROADCAST:
+        if (set)
+            sf->broadcast = value != 0;
+        else
+            value = sf->broadcast ? 1 : 0;
         break;
     case SO_TYPE:
     case SO_ERROR:
+    case SO_ACCEPTCONN:
         if (!set) {
-            value = option == SO_TYPE ? sf->type : 0;
+            value = option == SO_TYPE ? sf->type : option == SO_ACCEPTCONN && sock->flags & NET_SOCK_LISTING ? 1 : 0;
             break;
         }
         /* fall through */

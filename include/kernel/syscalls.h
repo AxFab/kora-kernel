@@ -198,6 +198,10 @@ enum syscall_no {
     SYS_SOCKOPT, // 55
 
     SYS_ALARM,
+
+    SYS_LISTEN, // 57
+    SYS_ACCEPT,
+    SYS_SHUTDOWN, // 59
 };
 
 /* What to do with sys_power() */
@@ -225,16 +229,26 @@ struct msghdr {
 
 /* Those are the values of the C library */
 #define AF_INET 2
-#define SOCK_DGRAM 2
+#define SOCK_STREAM     1               /* stream socket */
+#define SOCK_DGRAM      2               /* datagram socket */
+#define SOCK_RAW        3               /* raw-protocol interface */
+#define SOCK_RDM        4               /* reliably-delivered message */
+#define SOCK_SEQPACKET  5               /* sequenced packet stream */
 #define SOCK_TYPE_MASK 0xF
 #define SOCK_NONBLOCK 04000
 #define SOCK_CLOEXEC 02000000
+#define IPPROTO_TCP 6
 #define IPPROTO_UDP 17
 
 #define MSG_TRUNC 0x20 // Tell the whole length of a message, even if a part of it is lost
 #define MSG_DONTWAIT 0x40
 #define MSG_NOSIGNAL 0x4000
 
+#define SHUT_RD 0
+#define SHUT_WR 1
+#define SHUT_RDWR 2
+
+#define SO_ACCEPTCONN 0x0002
 #define SO_REUSEADDR 0x0004
 #define SO_BROADCAST 0x0020
 #define SO_RCVTIMEO 0x1006
@@ -313,6 +327,9 @@ int sys_mkfs(const char *device, const char *fstype, const char *options, int fl
 long sys_socket(int domain, int type, int protocol);
 long sys_bind(int fd, const void *addr, size_t len);
 long sys_connect(int fd, const void *addr, size_t len);
+long sys_listen(int fd, int backlog);
+long sys_accept(int fd, void *addr, uint32_t *len, int options);
+long sys_shutdown(int fd, int how);
 long sys_sendmsg(int fd, const struct msghdr *ptr, int flags);
 long sys_recvmsg(int fd, struct msghdr *ptr, int flags);
 long sys_sockname(int fd, void *addr, size_t len, int peer);

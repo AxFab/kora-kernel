@@ -197,7 +197,7 @@ int ip4_send(ip4_route_t *route, ip4_payload_t *payload)
         }
         if (offset == 0) {
             skb->offset = skb->pen - length;
-            net_log(skb, payload->protocol == IP4_UDP ? ",udp" : ",icmp");
+            net_log(skb, payload->protocol == IP4_UDP ? ",udp" : (payload->protocol == IP4_TCP ? ",tcp" : ",icmp"));
         } else
             net_log(skb, ":Fragment");
         ll_enqueue(&list, &skb->node);

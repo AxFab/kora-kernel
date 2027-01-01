@@ -39,11 +39,14 @@ File: `src/vfs/device.c`.
 
 ## Network
 
-### NET-1 — TCP has no state machine
+### NET-1 — TCP, what is missing
 
-`drivers/net/ip4/tcp.c` contains header parsing and port allocation but
-no connection state machine (SYN/SYN-ACK/ACK, data transfer, FIN/RST).
-TCP sockets cannot be used.
+The connections work on both sides, with losses, congestion control and all the ways to end.
+There is still no:
+- window scaling (RFC 7323) nor SACK: a far server will be slow, the window is 32 Kb
+- keep-alive: without anything to send, a connection never knows its peer is gone
+- delayed ACK: each packet gets its own response
+- urgent data, and the ICMP errors are ignored
 
 File: `drivers/net/ip4/tcp.c`.
 
@@ -51,11 +54,11 @@ File: `drivers/net/ip4/tcp.c`.
 
 ### NET-2 — Sockets of the programs, what is missing
 
-The programs have UDP sockets, as file descriptors (`FL_SOCK`, `src/core/scall_net.c`).
+The programs have UDP and TCP sockets, as file descriptors (`FL_SOCK`, `src/core/scall_net.c`).
 There is still no:
-- `poll()` or `select()`: a program waits for one socket at a time (or uses threads)
+- `poll()` or `select()`: a program waits for one socket at a time, a server needs a thread for each client
 - `getaddrinfo()`: `dns_resolve()` is only for the kernel
-- TCP (NET-1), `listen()` and `accept()` always fail
+- `connect()` of a TCP socket always waits, even with `O_NONBLOCK`
 - `MSG_PEEK`, a second `connect()`, multicast
 
 Files: `src/core/scall_net.c`, `src/net/sock.c`, `kora-libc/src/os/kora/socket.c`.
@@ -305,7 +308,7 @@ File: `docs/Home.md`.
 
 ### v0.2 — "Stable userspace"
 
-- [ ] TCP state machine (NET-1)
+- [x] TCP state machine
 - [ ] Full permission checks (SEC-1)
 - [ ] VMA merging (MEM-3)
 - [x] Fnode scavenging
@@ -314,6 +317,7 @@ File: `docs/Home.md`.
 ### v0.3 — "Multi-user + networking"
 
 - [x] UDP sockets for the programs
+- [x] TCP sockets for the programs, clients and servers
 - [x] IPv4 fragments
 - [ ] `poll()` and names for the programs (NET-2)
 - [ ] NTP (NET-3)

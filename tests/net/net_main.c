@@ -22,6 +22,7 @@
 #include <stdint.h>
 #include <kernel/threads.h>
 #include <kernel/net.h>
+#include <kernel/errno.h>
 #include <kernel/stdc.h>
 #include <kora/mcrs.h>
 #include <kora/time.h>
@@ -51,6 +52,7 @@ int lan_connect(subnet_t *subnet, ifnet_t *ifnet);
 int lan_disconnect(subnet_t *subnet, ifnet_t *ifnet);
 void lan_lose(int count);
 void lan_shuffle(int count, int copies);
+void lan_noise(int lost, int late);
 int lan_fuzz(subnet_t *subnet, int count, unsigned seed);
 
 struct subnet
@@ -607,6 +609,13 @@ int do_shuffle(void *cfg, size_t *params)
     return 0;
 }
 
+/* From now, a part of the packets is lost or late (%) */
+int do_noise(void *cfg, size_t *params)
+{
+    lan_noise((int)params[0], (int)params[1]);
+    return 0;
+}
+
 /* Nothing must be waiting on this socket */
 int do_nothing(void *cfg, size_t *params)
 {
@@ -618,6 +627,192 @@ int do_nothing(void *cfg, size_t *params)
         return 0;
     net_skb_free(skb);
     return cli_error("Unexpected message\n");
+}
+
+/* One of both directions of a transfer */
+struct transfer
+{
+    socket_t *from;
+    socket_t *to;
+    unsigned seed;
+    long size;
+    long sent;
+    long received;
+    bool same;
+    atomic_int over;
+};
+
+static uint8_t transfer_byte(struct transfer *tr, long pos)
+{
+    return (pos * 31 + pos / 253 + tr->seed) & 0xFF;
+}
+
+static void transfer_send(struct transfer *tr)
+{
+    char buf[5000];
+    while (tr->sent < tr->size) {
+        long len = MIN(tr->size - tr->sent, 1 + (tr->sent * 7 + tr->seed) % 5000);
+        for (long i = 0; i < len; ++i)
+            buf[i] = transfer_byte(tr, tr->sent + i);
+        if (net_socket_write(tr->from, buf, len, 0) != len)
+            break;
+        tr->sent += len;
+    }
+    atomic_inc(&tr->over);
+}
+
+static void transfer_recv(struct transfer *tr)
+{
+    char buf[3000];
+    tr->same = true;
+    while (tr->received < tr->size) {
+        long len = net_socket_read(tr->to, buf, 1 + (tr->received * 3 + tr->seed) % 3000, 0);
+        if (len <= 0)
+            break;
+        for (long i = 0; i < len; ++i)
+            tr->same = tr->same && (uint8_t)buf[i] == transfer_byte(tr, tr->received + i);
+        tr->received += len;
+    }
+    atomic_inc(&tr->over);
+}
+
+/* Send many data on both directions at once, between two connected sockets */
+int do_transfer(void *cfg, size_t *params)
+{
+    socket_t *one = cli_fetch((char *)params[0], OBJ_SOCKET);
+    socket_t *two = cli_fetch((char *)params[1], OBJ_SOCKET);
+    if (one == NULL || two == NULL)
+        return cli_error("Unknwon socket\n");
+    struct transfer trs[2] = {
+        { .from = one, .to = two, .seed = 7, .size = (long)params[2] },
+        { .from = two, .to = one, .seed = 99, .size = (long)params[2] },
+    };
+    bool success = true;
+    struct timespec sl = { .tv_sec = 0, .tv_nsec = 10 * 1000 * 1000 };
+    for (int i = 0; i < 2; ++i) {
+        task_start("Transfer send", transfer_send, &trs[i]);
+        task_start("Transfer recv", transfer_recv, &trs[i]);
+    }
+    for (int i = 0; i < 2; ++i) {
+        while (trs[i].over != 2)
+            thrd_sleep(&sl, NULL);
+        printf("Transfer: %ld sent, %ld received, %s\n", trs[i].sent, trs[i].received, trs[i].same ? "same data" : "WRONG data");
+        success = success && trs[i].same && trs[i].sent == trs[i].size && trs[i].received == trs[i].size;
+    }
+    return success ? 0 : cli_error("Wrong transfer\n");
+}
+
+/* The other side has closed the connection */
+int do_finished(void *cfg, size_t *params)
+{
+    char buf[16];
+    socket_t *sock = cli_fetch((char *)params[0], OBJ_SOCKET);
+    if (sock == NULL)
+        return cli_error("Unknwon socket\n");
+    return net_socket_read(sock, buf, 16, 0) == 0 ? 0 : cli_error("The connection isn't finished\n");
+}
+
+/* Those which must fail, with this error */
+static int check_errno(const char *name, bool success)
+{
+    static const struct { const char *name; int value; } errors[] = {
+        { "ECONNREFUSED", ECONNREFUSED }, { "ECONNRESET", ECONNRESET }, { "ETIMEDOUT", ETIMEDOUT },
+        { "EPIPE", EPIPE }, { "ENOTCONN", ENOTCONN }, { "EISCONN", EISCONN }, { "EAGAIN", EAGAIN },
+        { "EINVAL", EINVAL }, { "EHOSTUNREACH", EHOSTUNREACH }, { "EOPNOTSUPP", EOPNOTSUPP },
+    };
+    int err = errno;
+    if (success)
+        return cli_error("Should be refused\n");
+    for (unsigned i = 0; i < sizeof(errors) / sizeof(*errors); ++i) {
+        if (strcmp(errors[i].name, name) == 0 && errors[i].value == err)
+            return 0;
+    }
+    return cli_error("Error %d instead of %s\n", err, name);
+}
+
+int do_connectko(void *cfg, size_t *params)
+{
+    uint8_t haddr[NET_MAX_HWADRLEN];
+    socket_t *sock = cli_fetch((char *)params[0], OBJ_SOCKET);
+    if (sock == NULL || ip4_readaddr(haddr, (char *)params[1]) != 0)
+        return cli_error("Unknwon element\n");
+    return check_errno((char *)params[2], net_socket_connect(sock, haddr, 6) == 0);
+}
+
+int do_recvko(void *cfg, size_t *params)
+{
+    char buf[16];
+    socket_t *sock = cli_fetch((char *)params[0], OBJ_SOCKET);
+    if (sock == NULL)
+        return cli_error("Unknwon socket\n");
+    int flags = strcmp((char *)params[1], "EAGAIN") == 0 ? NET_MSG_NOWAIT : 0;
+    return check_errno((char *)params[1], net_socket_read(sock, buf, 16, flags) >= 0);
+}
+
+int do_writeko(void *cfg, size_t *params)
+{
+    socket_t *sock = cli_fetch((char *)params[0], OBJ_SOCKET);
+    if (sock == NULL)
+        return cli_error("Unknwon socket\n");
+    return check_errno((char *)params[1], net_socket_write(sock, "Hello", 5, 0) >= 0);
+}
+
+/* Fill the buffers of both sides without reading, then read everything */
+int do_fill(void *cfg, size_t *params)
+{
+    socket_t *from = cli_fetch((char *)params[0], OBJ_SOCKET);
+    socket_t *to = cli_fetch((char *)params[1], OBJ_SOCKET);
+    if (from == NULL || to == NULL)
+        return cli_error("Unknwon socket\n");
+    struct transfer tr = { .seed = 3 };
+    char buf[1000];
+    long size = 0;
+    struct timespec sl = { .tv_sec = 0, .tv_nsec = 200 * 1000 * 1000 };
+    for (int wait = 0; wait < 10;) {
+        for (int i = 0; i < 1000; ++i)
+            buf[i] = transfer_byte(&tr, size + i);
+        long len = net_socket_write(from, buf, 1000, NET_MSG_NOWAIT);
+        if (len > 0) {
+            size += len;
+            wait = 0;
+        } else if (errno != EAGAIN)
+            return cli_error("Unexpected error\n");
+        else {
+            wait++;
+            thrd_sleep(&sl, NULL);
+        }
+    }
+    printf("Both sides keep %ld bytes\n", size);
+    for (long pos = 0; pos < size;) {
+        long len = net_socket_read(to, buf, 1000, 0);
+        if (len <= 0)
+            return cli_error("Missing data\n");
+        for (long i = 0; i < len; ++i, ++pos) {
+            if ((uint8_t)buf[i] != transfer_byte(&tr, pos))
+                return cli_error("Wrong data\n");
+        }
+    }
+    return size > 0x8000 && size < 0x20000 ? 0 : -1;
+}
+
+/* Wait until a node has this number of TCP connections, with those which are closing */
+int do_connections(void *cfg, size_t *params)
+{
+    netstack_t *stack = cli_fetch((char *)params[0], OBJ_NSTACK);
+    if (stack == NULL)
+        return cli_error("Unknown stack\n");
+    ip4_master_t *master = ip4_readmaster(stack);
+    struct timespec sl = { .tv_sec = 0, .tv_nsec = 100 * 1000 * 1000 };
+    int count = 0;
+    for (int i = 0; i < 100; ++i) {
+        mtx_lock(&master->tcp_lock);
+        count = master->tcp_cnxs.count_;
+        mtx_unlock(&master->tcp_lock);
+        if (count == (int)params[1])
+            return 0;
+        thrd_sleep(&sl, NULL);
+    }
+    return cli_error("There are %d connections\n", count);
 }
 
 int do_fuzz(void *cfg, size_t *params)
@@ -739,6 +934,61 @@ int do_accept(void *cfg, size_t *params)
     return 0;
 }
 
+/* Get ready for clients */
+int do_listen(void *cfg, size_t *params)
+{
+    socket_t *sock = cli_fetch((char *)params[0], OBJ_SOCKET);
+    if (sock == NULL)
+        return cli_error("Unknwon socket\n");
+    return net_socket_listen(sock, (int)params[1]);
+}
+
+int do_listenko(void *cfg, size_t *params)
+{
+    socket_t *sock = cli_fetch((char *)params[0], OBJ_SOCKET);
+    if (sock == NULL)
+        return cli_error("Unknwon socket\n");
+    return check_errno((char *)params[1], net_socket_listen(sock, 5) == 0);
+}
+
+int do_acceptko(void *cfg, size_t *params)
+{
+    socket_t *sock = cli_fetch((char *)params[0], OBJ_SOCKET);
+    if (sock == NULL)
+        return cli_error("Unknwon socket\n");
+    return check_errno((char *)params[1], net_socket_accept(sock, 0) != NULL);
+}
+
+/* End a direction of a connection: RD, WR or RDWR */
+static int shutdown_from(size_t *params)
+{
+    const char *how = (char *)params[1];
+    socket_t *sock = cli_fetch((char *)params[0], OBJ_SOCKET);
+    if (sock == NULL)
+        return cli_error("Unknwon socket\n");
+    return net_socket_shutdown(sock, (strstr(how, "RD") ? NET_SHUT_RD : 0) | (strstr(how, "WR") ? NET_SHUT_WR : 0));
+}
+
+int do_shutdown(void *cfg, size_t *params)
+{
+    return shutdown_from(params);
+}
+
+int do_shutdownko(void *cfg, size_t *params)
+{
+    return check_errno((char *)params[2], shutdown_from(params) == 0);
+}
+
+/* A server which starts again, see NET_SOCK_REUSE */
+int do_reuse(void *cfg, size_t *params)
+{
+    socket_t *sock = cli_fetch((char *)params[0], OBJ_SOCKET);
+    if (sock == NULL)
+        return cli_error("Unknwon socket\n");
+    sock->flags |= NET_SOCK_REUSE;
+    return 0;
+}
+
 int do_ip4_config(void *cfg, size_t *params)
 {
     char *name = (char *)params[0];
@@ -830,6 +1080,21 @@ cli_cmd_t __commands[] = {
     { "LOSE", "", { ARG_INT, 0, 0, 0, 0 }, do_lose, 1 },
     { "SHUFFLE", "", { ARG_INT, ARG_INT, 0, 0, 0 }, do_shuffle, 2 },
     { "NOTHING", "", { ARG_STR, 0, 0, 0, 0 }, do_nothing, 1 },
+    { "NOISE", "", { ARG_INT, ARG_INT, 0, 0, 0 }, do_noise, 2 },
+    // TCP
+    { "LISTEN", "", { ARG_STR, ARG_INT, 0, 0, 0 }, do_listen, 2 },
+    { "LISTEN_KO", "", { ARG_STR, ARG_STR, 0, 0, 0 }, do_listenko, 2 },
+    { "ACCEPT_KO", "", { ARG_STR, ARG_STR, 0, 0, 0 }, do_acceptko, 2 },
+    { "SHUTDOWN", "", { ARG_STR, ARG_STR, 0, 0, 0 }, do_shutdown, 2 },
+    { "SHUTDOWN_KO", "", { ARG_STR, ARG_STR, ARG_STR, 0, 0 }, do_shutdownko, 3 },
+    { "REUSE", "", { ARG_STR, 0, 0, 0, 0 }, do_reuse, 1 },
+    { "TRANSFER", "", { ARG_STR, ARG_STR, ARG_INT, 0, 0 }, do_transfer, 3 },
+    { "FILL", "", { ARG_STR, ARG_STR, 0, 0, 0 }, do_fill, 2 },
+    { "FINISHED", "", { ARG_STR, 0, 0, 0, 0 }, do_finished, 1 },
+    { "CONNECT_KO", "", { ARG_STR, ARG_STR, ARG_STR, 0, 0 }, do_connectko, 3 },
+    { "RECV_KO", "", { ARG_STR, ARG_STR, 0, 0, 0 }, do_recvko, 2 },
+    { "WRITE_KO", "", { ARG_STR, ARG_STR, 0, 0, 0 }, do_writeko, 2 },
+    { "CONNECTIONS", "", { ARG_STR, ARG_INT, 0, 0, 0 }, do_connections, 2 },
     { "FUZZ", "", { ARG_STR, ARG_INT, ARG_INT, 0, 0 }, do_fuzz, 3 },
     // IP4
     { "ADDRESS", "", { ARG_STR, ARG_STR, 0, 0, 0 }, do_address, 2 },

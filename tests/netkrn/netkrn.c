@@ -21,7 +21,8 @@
  *
  * The network is the one emulated by QEMU (-nic user):
  *   - 10.0.2.2, the gateway, responds to pings and has a TFTP server
- *   - a port of the host is sent to the UDP port 7 of the kernel */
+ *   - a port of the host is sent to the port 7 of the kernel, for UDP and TCP
+ *   - 10.0.2.100 sends back what it receives on the TCP port 7 */
 #include <kernel/net.h>
 #include <kernel/mods.h>
 #include <kernel/tasks.h>
@@ -34,6 +35,8 @@
 #define TFTP_LENGTH 100000 // Size of the file, see scripts/test-net.sh
 #define TFTP_BLOCK 512
 #define ECHO_COUNT 9 // Messages sent by the script
+#define ECHO_TCP_COUNT 4 // Connections from the script
+#define TCP_LENGTH 1000000
 #define WORKERS 4
 #define PINGS 25
 
@@ -267,6 +270,142 @@ static void test_echo()
     kunmap(buf, BIG_BUFFER);
 }
 
+/* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
+
+struct stream {
+    socket_t *sock;
+    long length;
+    atomic_int over; // 1 is a success, 2 an error
+};
+
+/* Send the data of a transfer */
+static void stream_send(struct stream *stream)
+{
+    char *buf = kalloc(3000);
+    long pos = 0;
+    while (pos < stream->length) {
+        long len = MIN(stream->length - pos, 1 + pos * 7 % 3000);
+        for (long i = 0; i < len; ++i)
+            buf[i] = (pos + i) * 31 + (pos + i) / 253;
+        if (net_socket_write(stream->sock, buf, len, 0) != len)
+            break;
+        pos += len;
+    }
+    kfree(buf);
+    atomic_store(&stream->over, pos == stream->length ? 1 : 2);
+    task_stop(0);
+}
+
+/* Receive and check them */
+static bool stream_recv(socket_t *sock, long length)
+{
+    char *buf = kalloc(3000);
+    long pos = 0;
+    bool ok = true;
+    while (ok && pos < length) {
+        long len = net_socket_read(sock, buf, 3000, 0);
+        ok = len > 0;
+        for (long i = 0; i < len && ok; ++i, ++pos)
+            ok = buf[i] == (char)(pos * 31 + pos / 253);
+    }
+    kfree(buf);
+    return ok;
+}
+
+static bool stream_transfer(socket_t *from, socket_t *to, long length)
+{
+    struct stream *stream = kalloc(sizeof(struct stream));
+    stream->sock = from;
+    stream->length = length;
+    task_start("TCP sender", stream_send, stream);
+    bool ok = stream_recv(to, length);
+    while (ok && stream->over == 0)
+        sleep_timer(5000);
+    ok = ok && stream->over == 1;
+    if (ok) // Or the other task still uses it
+        kfree(stream);
+    return ok;
+}
+
+static bool tcp_connect(socket_t **sock, const uint8_t *ip, uint16_t port)
+{
+    uint8_t addr[6];
+    set_addr(addr, ip, port);
+    *sock = net_socket(net_stack(), NET_AF_TCP, 0);
+    return *sock != NULL && net_socket_connect(*sock, addr, 6) == 0;
+}
+
+static socket_t *tcp_listen(uint16_t port)
+{
+    uint8_t addr[6];
+    set_addr(addr, NULL, port);
+    socket_t *sock = net_socket(net_stack(), NET_AF_TCP, 0);
+    if (net_socket_bind(sock, addr, 6) != 0) {
+        net_socket_close(sock);
+        return NULL;
+    }
+    net_socket_listen(sock, 8);
+    return sock;
+}
+
+static void test_tcp_loopback()
+{
+    static const uint8_t localhost[] = { 127, 0, 0, 1 };
+    char buf[8];
+    socket_t *one, *two;
+    check(!tcp_connect(&one, localhost, 8000) && errno == ECONNREFUSED, "TCP, nobody on this port");
+    net_socket_close(one);
+    socket_t *srv = tcp_listen(8000);
+    bool ok = srv != NULL && tcp_connect(&one, localhost, 8000);
+    two = ok ? net_socket_accept(srv, SEC_TO_USEC(2)) : NULL;
+    check(two != NULL, "TCP connection on localhost");
+    if (two == NULL)
+        return;
+    xtime_t start = xtime_read(XTIME_CLOCK);
+    ok = stream_transfer(one, two, TCP_LENGTH) && stream_transfer(two, one, TCP_LENGTH);
+    unsigned ms = (unsigned)(xtime_read(XTIME_CLOCK) - start) / 1000;
+    kprintf(-1, "[INFO] TCP, 2 Mb on localhost in %d ms\n", ms);
+    check(ok, "TCP transfer on localhost");
+    ok = net_socket_write(one, "End", 3, 0) == 3 && net_socket_close(one) == 0;
+    ok = ok && net_socket_read(two, buf, 8, 0) == 3 && net_socket_read(two, buf, 8, 0) == 0;
+    check(ok && net_socket_close(two) == 0 && net_socket_close(srv) == 0, "TCP end of a connection");
+}
+
+static void test_tcp_network()
+{
+    static const uint8_t echo[] = { 10, 0, 2, 100 };
+    socket_t *sock;
+    check(!tcp_connect(&sock, __gateway, 1) && errno == ECONNREFUSED, "TCP connection refused by the host");
+    net_socket_close(sock);
+    bool ok = tcp_connect(&sock, echo, 7);
+    check(ok, "TCP connection to the host");
+    check(ok && stream_transfer(sock, sock, TCP_LENGTH), "TCP transfer with the host");
+    net_socket_close(sock);
+}
+
+/* The script connects itself after this line, each time it reads back its data */
+static void test_tcp_echo()
+{
+    socket_t *srv = tcp_listen(7);
+    char *buf = kalloc(3000);
+    bool ok = srv != NULL;
+    kprintf(-1, "[READY-TCP]\n");
+    for (int i = 0; ok && i < ECHO_TCP_COUNT; ++i) {
+        socket_t *sock = net_socket_accept(srv, SEC_TO_USEC(10));
+        long len = 0;
+        ok = sock != NULL;
+        while (ok && (len = net_socket_read(sock, buf, 3000, 0)) > 0)
+            ok = net_socket_write(sock, buf, len, 0) == len;
+        ok = ok && len == 0;
+        if (sock != NULL)
+            net_socket_close(sock);
+    }
+    check(ok, "TCP respond to the host");
+    kfree(buf);
+    if (srv != NULL)
+        net_socket_close(srv);
+}
+
 static const char __big[4000];
 
 static int read_heap()
@@ -293,6 +432,19 @@ static void test_leaks()
         ok = ok && ping(__gateway, i * 60);
         net_socket_close(sock);
     }
+    // Those end at once, as there are data nobody reads
+    socket_t *srv = tcp_listen(4001);
+    for (int i = 0; ok && i < 50; ++i) {
+        socket_t *one;
+        ok = tcp_connect(&one, localhost, 4001);
+        socket_t *two = net_socket_accept(srv, SEC_TO_USEC(2));
+        ok = ok && two != NULL && net_socket_write(one, __big, sizeof(__big), 0) == sizeof(__big);
+        sleep_timer(10000);
+        ok = ok && net_socket_close(two) == 0;
+        net_socket_close(one);
+    }
+    net_socket_close(srv);
+    sleep_timer(SEC_TO_USEC(1)); // See tcp_tick()
     int after = read_heap();
     kprintf(-1, "Heap used: %d, then %d\n", before, after);
     // A block might be a few bytes bigger than asked, a leak would be there at each loop
@@ -302,9 +454,11 @@ static void test_leaks()
 static void test_main()
 {
     test_loopback();
+    test_tcp_loopback();
     if (test_dhcp()) {
         test_ping();
         test_udp();
+        test_tcp_network();
         test_leaks();
         // The host might not have any DNS server, that's not an error
         uint8_t ip[IP4_ALEN];
@@ -312,6 +466,7 @@ static void test_main()
         bool found = dns_resolve(net_stack(), "kernel.org", ip) == 0;
         kprintf(-1, "[INFO] DNS, kernel.org is %s\n", found ? ip4_writeip(ip, tmp, 16) : "not found");
         test_echo();
+        test_tcp_echo();
     }
     kprintf(-1, "[DONE] %s\n", __failed == 0 ? "success" : "failure");
     task_stop(0);

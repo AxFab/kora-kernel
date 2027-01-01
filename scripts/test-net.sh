@@ -6,7 +6,8 @@
 # The kernel, the drivers and the test (tests/netkrn) are built inside the
 # axfab/kora-gcc Docker image. QEMU emulates a network with a DHCP server, a
 # gateway which responds to pings and a TFTP server. A port of this computer,
-# only reachable from itself, is sent to the kernel: we exchange some datagrams.
+# only reachable from itself, is sent to the kernel: we exchange some datagrams,
+# then we open some TCP connections.
 #
 # Usage:
 #   scripts/test-net.sh [-s] [-v] [-c CPUS] [-t SECONDS]
@@ -87,7 +88,7 @@ trap '[ -z "$QEMU" ] || kill $QEMU 2>/dev/null || true' EXIT
 for _ in 1 2 3 4 5; do
     PORT=$((20000 + RANDOM % 20000))
     qemu-system-i386 -kernel bin/kora-i386.krn -initrd "$OUT/net.tar" \
-        -netdev "user,id=net0,tftp=$OUT/tftp,hostfwd=udp:127.0.0.1:$PORT-:7" \
+        -netdev "user,id=net0,tftp=$OUT/tftp,hostfwd=udp:127.0.0.1:$PORT-:7,hostfwd=tcp:127.0.0.1:$PORT-:7,guestfwd=tcp:10.0.2.100:7-cmd:cat" \
         -device e1000,netdev=net0 \
         -object "filter-dump,id=dump0,netdev=net0,file=$OUT/network.pcap" \
         -serial "file:$LOG" -display none -no-reboot -smp "$CPUS" -m 64 \
@@ -125,11 +126,38 @@ exchange() {
     exec 3>&-
 }
 
+# The same with TCP, on one connection for each size. The writer is another process, as
+# the kernel stops to read when nobody reads what it sends.
+exchange_tcp() {
+    local size reader writer ret=0
+    for size in 1 1460 30000 1000000; do
+        exec 4<>"/dev/tcp/127.0.0.1/$PORT" || return 1
+        head -c "$size" /dev/urandom >"$OUT/sent"
+        cat "$OUT/sent" >&4 &
+        writer=$!
+        head -c "$size" <&4 >"$OUT/received" &
+        reader=$!
+        for _ in $(seq 200); do
+            kill -0 $reader 2>/dev/null || break
+            sleep 0.05
+        done
+        kill $reader $writer 2>/dev/null || true
+        wait $reader $writer 2>/dev/null || true
+        cmp -s "$OUT/sent" "$OUT/received" || ret=1
+        exec 4>&-
+    done
+    return $ret
+}
+
 HOST=""
+HOST_TCP=""
 END=$((SECONDS + DELAY))
 while [ $SECONDS -lt $END ] && kill -0 $QEMU 2>/dev/null; do
     if [ -z "$HOST" ] && grep -aq '\[READY\]' "$LOG"; then
         if exchange; then HOST="[ OK ]"; else HOST="[FAIL]"; fi
+    fi
+    if [ -z "$HOST_TCP" ] && grep -aq '\[READY-TCP\]' "$LOG"; then
+        if exchange_tcp; then HOST_TCP="[ OK ]"; else HOST_TCP="[FAIL]"; fi
     fi
     grep -aq '\[DONE\]\|Assertion failed' "$LOG" && break
     sleep 0.2
@@ -152,8 +180,9 @@ if ! grep -aq '\[DONE\]' "$LOG"; then
     exit 1
 fi
 echo "${HOST:-[FAIL]} Messages from the host"
+echo "${HOST_TCP:-[FAIL]} TCP connections from the host"
 
-if [ "$HOST" = "[ OK ]" ] && grep -aq '\[DONE\] success' "$LOG"; then
+if [ "$HOST" = "[ OK ]" ] && [ "$HOST_TCP" = "[ OK ]" ] && grep -aq '\[DONE\] success' "$LOG"; then
     echo "==> Success"
     exit 0
 fi

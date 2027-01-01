@@ -43,7 +43,7 @@ kora-kernel/
 │   │   ├── isofs/     # ISO 9660 read-only
 │   │   └── vfat/      # FAT12/16/32, long names, format
 │   ├── misc/vbox/     # VirtualBox guest additions
-│   ├── net/ip4/       # IPv4 stack: ARP, DHCP, ICMP, UDP, DNS (working); TCP (stub)
+│   ├── net/ip4/       # IPv4 stack: ARP, DHCP, ICMP, UDP, TCP, DNS
 │   └── pc/
 │       ├── ata/       # PATA/PATAPI block driver
 │       ├── e1000/     # Intel e1000 NIC driver
@@ -367,7 +367,7 @@ IPv4 and higher protocols live in `drivers/net/ip4/`:
 - `icmp.c` — ICMP echo request/reply (ping)
 - `dhcp.c` — DHCP client (retries, renewal, end of the lease) and a small server
 - `udp.c` — UDP sockets (working)
-- `tcp.c` — TCP **stub** (headers only, no state machine)
+- `tcp.c` — TCP sockets, for clients and servers (RFC 9293)
 - `dns.c` — `dns_resolve()`, the IPv4 address of a domain (no cache)
 - `route.c` — selects the interface, our address and the hardware address
 
@@ -390,6 +390,18 @@ Rules of the network:
 - What waits for more packets needs limits: `frag.c` keeps 256 KB at most, for 30 seconds,
   and refuses fragments which overlap. A socket also limits the memory of its queue.
 - A protocol over IPv4 sends with `ip4_send()`, it cuts the message when it's too long.
+- TCP: the deamon runs the state machine (`tcp_receive()`, `tcp_tick()`), the sockets only
+  add or take data and wait on `cnx->cnd`. Locks are taken in this order: `sock->lock`,
+  `master->tcp_lock`, `cnx->mtx` (a listening socket is the last). The deamon never uses
+  `sock->lock`, and nobody waits or reads the memory of a program with the two others.
+- A server calls `net_socket_listen()` first (`nproto_t.listen`), only a protocol without
+  connections (UDP) can skip it. `net_socket_shutdown()` ends one direction: TIME_WAIT and
+  the delay of FIN_WAIT_2 are only for who has called `close()`.
+- A port still used by the clients of a closed server can only be taken again with
+  `NET_SOCK_REUSE` (SO_REUSEADDR), see `ip4_socket_bind()`.
+- A TCP connection goes on after `close()`: the list `master->tcp_cnxs` keeps a reference of
+  the socket, and the port is busy until the end of TIME_WAIT (60 seconds). `socket_t.data`
+  belongs to the protocol, which frees it in `nproto_t.release`.
 - The sockets of the programs are on `src/core/scall_net.c`: an inode without any name
   owns a reference of the `socket_t`. The port is free as soon as the last descriptor is
   closed (`usage`), the memory once nobody uses the file (`destroy`).
@@ -446,8 +458,8 @@ TS_RUNNING → TS_ABORTED`.
   names and files. `struct filemeta` is shared with the libc: `mode` and `links` are
   only written with `STAT_FULL`, a new field needs a new flag
 - **`scall_io.c`** — `sys_read`, `sys_write`, `sys_seek`
-- **`scall_net.c`** — `sys_socket`, `sys_bind`, `sys_connect`, `sys_sendmsg`,
-  `sys_recvmsg`, `sys_sockname`, `sys_sockopt`
+- **`scall_net.c`** — `sys_socket`, `sys_bind`, `sys_connect`, `sys_listen`,
+  `sys_accept`, `sys_shutdown`, `sys_sendmsg`, `sys_recvmsg`, `sys_sockname`, `sys_sockopt`
 - **`scall_mem.c`** — `sys_mmap`, `sys_munmap`, `sys_mprotect`
 - **`scall_sys.c`** — `sys_ginfo`, `sys_sinfo`, `sys_xtime`
 - **`scall_task.c`** — `sys_exit`, `sys_spawn`, `sys_thread`,
@@ -790,9 +802,9 @@ report one page then.
 
 ## Known limitations and incomplete areas
 
-- **TCP**: Header parsing present, no connection state machine.
-- **IPv4**: No fragments (a datagram is limited to 1472 bytes), no routing table
-  nor multicast. Programs have no access to the sockets yet.
+- **TCP**: No window scaling, SACK, keep-alive nor urgent data. Without `poll()`, a server needs
+  a thread for each client.
+- **IPv4**: No routing table nor multicast.
 - **NTP**: Not implemented.
 - **SMP**: Tested under QEMU up to 4 processors, never on a real computer. No
   affinity, and the times by state (`elapsed_counters`) aren't exact.

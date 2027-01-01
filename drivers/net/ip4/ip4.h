@@ -152,8 +152,6 @@ void udp_proto(nproto_t* proto);
 // ICMP
 /* Handle an ICMP package and respond if required */
 int icmp_receive(skb_t *skb, const ip4_header_t *ip, unsigned length, bool broadcast);
-/* Write an TCP header on a packet using the provided parameters */
-int tcp_header(skb_t *skb, ip4_route_t *route, unsigned length, uint16_t rport, uint16_t lport);
 /* Send a PING request to the following IP route, `icmp_wait` must follow if there is a query */
 int icmp_ping(ip4_route_t *route, const char *buf, unsigned len, net_qry_t *qry);
 /* Wait for the response of a PING request, and forget the query */
@@ -249,6 +247,9 @@ struct ip4_master {
     splock_t rlock;
     llhead_t subnets;
     uint8_t dns[IP4_ALEN];
+
+    mtx_t tcp_lock;
+    llhead_t tcp_cnxs; // Connections, even those their socket has closed
 
     mtx_t flock;
     llhead_t fragments; // Incomplete packets, the oldest is the first

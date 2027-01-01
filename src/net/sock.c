@@ -55,6 +55,9 @@ void net_socket_release(socket_t *sock)
     skb_t *skb;
     while ((skb = ll_dequeue(&sock->lskb, skb_t, node)) != NULL)
         net_skb_free(skb);
+
+    if (sock->proto->release)
+        sock->proto->release(sock);
     sem_destroy(&sock->rsem);
     mtx_destroy(&sock->lock);
     kfree(sock);
@@ -202,15 +205,18 @@ int net_socket_connect(socket_t *sock, uint8_t *addr, size_t len)
         mtx_unlock(&sock->lock);
         return -1;
     }
-    if (sock->proto->connect && sock->proto->connect(sock, addr, len) != 0) {
-        mtx_unlock(&sock->lock);
-        return -1;
+    // The protocol might wait, and the socket be closed meanwhile
+    net_socket_open(sock);
+    int ret = sock->proto->connect ? sock->proto->connect(sock, addr, len) : 0;
+    int err = errno;
+    if (ret == 0) {
+        memcpy(sock->raddr, addr, len);
+        sock->flags |= NET_ADDR_CONNECTED;
     }
-
-    memcpy(sock->raddr, addr, len);
-    sock->flags |= NET_ADDR_CONNECTED;
     mtx_unlock(&sock->lock);
-    return 0;
+    net_socket_release(sock);
+    errno = err;
+    return ret == 0 ? 0 : -1;
 }
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
@@ -286,7 +292,9 @@ long net_socket_send(socket_t *sock, const netmsg_t *msg, int flags)
     net_iter_t iter;
     size_t len = net_iter_init(&iter, msg);
 
+    // The protocol might wait, and the socket be closed meanwhile
     long ret = -1;
+    net_socket_open(sock);
     mtx_lock(&sock->lock);
     if (sock->flags & NET_SOCK_CLOSED)
         errno = EBADF;
@@ -295,8 +303,11 @@ long net_socket_send(socket_t *sock, const netmsg_t *msg, int flags)
     else if (sock->flags & NET_ADDR_CONNECTED)
         ret = sock->proto->send(sock, sock->raddr, &iter, len, flags);
     else
-        errno = EDESTADDRREQ;
+        errno = sock->proto->next != NULL ? ENOTCONN : EDESTADDRREQ;
     mtx_unlock(&sock->lock);
+    int err = errno;
+    net_socket_release(sock);
+    errno = err;
     return ret;
 }
 
@@ -350,19 +361,66 @@ long net_socket_read(socket_t *sock, char *buf, size_t len, int flags)
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
 
-/* Turn the socket into listening mode and look for a client socket */
+/* Turn the socket into listening mode, or change the number of clients who can wait */
+int net_socket_listen(socket_t *sock, int backlog)
+{
+    int ret = -1;
+    mtx_lock(&sock->lock);
+    if (sock->flags & NET_SOCK_CLOSED)
+        errno = EBADF;
+    else if (sock->proto->listen == NULL)
+        errno = EOPNOTSUPP;
+    else
+        ret = sock->proto->listen(sock, backlog);
+    if (ret == 0)
+        sock->flags |= NET_SOCK_LISTING;
+    mtx_unlock(&sock->lock);
+    return ret;
+}
+
+/* End one or both directions of a connection */
+int net_socket_shutdown(socket_t *sock, int how)
+{
+    int ret = -1;
+    mtx_lock(&sock->lock);
+    if (sock->flags & NET_SOCK_CLOSED)
+        errno = EBADF;
+    else if (sock->proto->shutdown == NULL)
+        errno = EOPNOTSUPP;
+    else
+        ret = sock->proto->shutdown(sock, how);
+    mtx_unlock(&sock->lock);
+    return ret;
+}
+
+/* Look for a client socket */
 socket_t *net_socket_accept(socket_t *sock, xtime_t timeout)
 {
-    // TODO -- Check the socket is elligble
-    if ((sock->flags & NET_ADDR_BINDED) == 0)
+    if (sock->proto->next == NULL && sock->proto->accept == NULL) {
+        errno = EOPNOTSUPP;
         return NULL;
+    }
 
+    // Without connections, any packet can be a new client
     mtx_lock(&sock->lock);
-    sock->flags |= NET_SOCK_LISTING;
+    if (sock->proto->next == NULL && sock->flags & NET_ADDR_BINDED)
+        sock->flags |= NET_SOCK_LISTING;
+    bool listing = sock->flags & NET_SOCK_LISTING;
     mtx_unlock(&sock->lock);
+    if (!listing) {
+        errno = EINVAL;
+        return NULL;
+    }
 
     socket_t *client = NULL;
     net_socket_open(sock);
+    if (sock->proto->next != NULL) {
+        client = sock->proto->next(sock, timeout);
+        int err = errno;
+        net_socket_release(sock);
+        errno = err;
+        return client;
+    }
     while (client == NULL) {
         // Listen for incoming packet
         skb_t *skb = net_socket_pull(sock, NULL, 0, timeout);
@@ -431,6 +489,8 @@ EXPORT_SYMBOL(net_iter_read, 0);
 EXPORT_SYMBOL(net_iter_write, 0);
 EXPORT_SYMBOL(net_socket_write, 0);
 EXPORT_SYMBOL(net_socket_read, 0);
+EXPORT_SYMBOL(net_socket_listen, 0);
+EXPORT_SYMBOL(net_socket_shutdown, 0);
 EXPORT_SYMBOL(net_socket_accept, 0);
 EXPORT_SYMBOL(net_socket_pull, 0);
 EXPORT_SYMBOL(net_socket_push, 0);

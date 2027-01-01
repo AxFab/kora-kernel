@@ -154,15 +154,19 @@ struct nproto {
     unsigned addrlen;
     int (*socket)(socket_t*, int);
     int (*receive)(skb_t*);
+    int (*listen)(socket_t *, int); // Get ready for clients, with the number of those who can wait
     int (*accept)(socket_t *, socket_t *, skb_t *);
+    socket_t *(*next)(socket_t *, xtime_t); // Wait for a client, instead of `accept` when the protocol has connections
     int(*bind)(socket_t *, const uint8_t *, size_t);
     int(*connect)(socket_t *, const uint8_t *, size_t);
     long (*send)(socket_t*, const uint8_t*, net_iter_t*, size_t, int);
     long (*recv)(socket_t*, uint8_t*, net_iter_t*, size_t, int); // Gives the length of the message, even if a part is lost
+    int (*shutdown)(socket_t *, int); // End a direction or both, NET_SHUT_RD and NET_SHUT_WR
     int(*close)(socket_t*);
     char *(*paddr)(const uint8_t*, char *, int);
     int (*clear)(netstack_t *, ifnet_t *);
     int (*teardown)(netstack_t *);
+    void (*release)(socket_t *); // The last reference of a socket is gone
     void (*tick)(netstack_t *); // Called by the deamon, for the delays
     void* data;
 };
@@ -182,6 +186,7 @@ struct socket {
     xtime_t rtimeout; // Time to wait for a packet, or -1
     size_t rmemory; // Used by the packets of `lskb`
     llhead_t lskb;
+    void *data; // Of the protocol
 };
 
 // Device event handler
@@ -239,8 +244,17 @@ enum {
     // Tell the socket is closed, nothing will come anymore
     NET_SOCK_CLOSED = (1 << 19),
 
+    // Option of a socket: take a port still used by the clients of another one, now closed
+    NET_SOCK_REUSE = (1 << 20),
+
     // Option to send or receive: don't wait
     NET_MSG_NOWAIT = (1 << 24),
+};
+
+// Directions of a connection, see net_socket_shutdown()
+enum {
+    NET_SHUT_RD = 1,
+    NET_SHUT_WR = 2,
 };
 
 // List of defined device event
@@ -339,7 +353,12 @@ long net_socket_recv(socket_t* sock, netmsg_t* msg, int flags);
 long net_socket_write(socket_t* sock, const char* buf, size_t len, int flags);
 /* Reading data from a socket */
 long net_socket_read(socket_t* sock, char* buf, size_t len, int flags);
-/* Turn the socket into listening mode and look for a client socket */
+/* Turn the socket into listening mode, `backlog` clients can wait for net_socket_accept() */
+int net_socket_listen(socket_t* sock, int backlog);
+/* End one or both directions of a connection, the socket must still be closed */
+int net_socket_shutdown(socket_t* sock, int how);
+/* Look for a client socket. Only those of a protocol without connections don't need
+ * net_socket_listen() first. */
 socket_t* net_socket_accept(socket_t* sock, xtime_t timeout);
 /* Take or give the next bytes of a message, it fails if the application gave a wrong buffer */
 int net_iter_read(net_iter_t *iter, void *buf, size_t len);

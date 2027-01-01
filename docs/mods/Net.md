@@ -65,7 +65,10 @@ The `nproto_t` vtable provides:
 - `receive(skb)` — process an incoming packet
 - `socket(sock, method)` — initialise a new socket
 - `bind` / `connect` / `send` / `recv` / `close` — socket operations
-- `accept(sock, model, skb)` — create a client socket from a listening one
+- `listen(sock, backlog)` — get ready for clients, `backlog` of them can wait
+- `accept(sock, model, skb)` — create a client socket from a listening one (UDP)
+- `next(sock, timeout)` — wait for a client, when the protocol has connections (TCP)
+- `shutdown(sock, how)` — end a direction of a connection, or both
 - `clear(stack, ifnet)` / `teardown(stack)` — cleanup
 
 ### Socket — `socket_t`
@@ -113,7 +116,7 @@ the hardware step.
 | `icmp.c` | ICMP echo request/reply (ping) |
 | `dhcp.c` | DHCP client (discover → offer → request → ack) |
 | `udp.c` | UDP socket implementation (working) |
-| `tcp.c` | TCP header parsing and port allocation only — **no state machine** |
+| `tcp.c` | TCP sockets: state machine, retransmissions, congestion control |
 | `dns.c` | Stub — not implemented |
 
 ### ARP
@@ -134,11 +137,31 @@ open TODOs.
 header, then calls `ip4_header()`.  `udp_recv()` awaits an incoming
 packet via `net_socket_pull()`.
 
+### TCP sockets
+
+A `tcp_connection_t` is on `socket_t.data`. The deamon of the network runs the state machine:
+`tcp_receive()` handles each segment, and `tcp_tick()` the delays, every 0.5 second.
+
+| Who | What |
+|---|---|
+| `tcp_read_header()` | Checks a packet and fills a `tcp_segment_t`, the packet is then ready to give its data |
+| `tcp_output()` | Sends the `chunks` the windows allow; they stay there until their acknowledgment |
+| `tcp_send_command()` | Sends a segment without data: ACK, RST |
+| `tcp_handle_ack()` | Frees what is acknowledged, sends again after three identical ACK |
+| `tcp_handle_data()` | Puts the data in order on `packets`, those received too early wait on `pieces` |
+| `tcp_handle_client()` | SYN on a listening socket: creates its socket and responds at once |
+
+`net_socket_listen()` turns a socket into listening mode, then `net_socket_accept()` gives the
+clients which have ended their handshake. 32 clients at most can wait, the next ones try again.
+
+`net_socket_shutdown()` ends one direction. After NET_SHUT_WR the other side reads until the
+end and can still respond; after NET_SHUT_RD what it sends is acknowledged then lost.
+
 ---
 
 ## Known issues and limitations
 
-- **TCP**: No connection state machine.  Only header parsing exists.
+- **TCP**: No window scaling, SACK nor keep-alive (see NET-1 on `ROADMAP.md`).
 - **DNS**: Not implemented.
 - **NTP**: Not implemented.
 - **ARP**: No poisoning protection; no unsolicited ARP detection.
