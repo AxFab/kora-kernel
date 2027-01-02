@@ -2759,7 +2759,8 @@ static int print_leak(const char *name, struct resources *a, struct resources *b
     return -1;
 }
 
-/* Read the resources, once the processes which are ending have disappeared */
+/* Read the resources, once the processes which are ending have disappeared. The names
+ * and the pages kept by the caches depend on the time, and on the order of the tasks. */
 static int settle(struct resources *res)
 {
     unsigned tasks;
@@ -2771,27 +2772,20 @@ static int settle(struct resources *res)
         sleep_us(100 * MSEC);
         resources(res);
     } while (res->tasks < tasks);
-    return 0;
+    return empty_caches() == 0 && resources(res) == 0 ? 0 : -1;
 }
 
 static void test_leak(const char *name, int (*action)())
 {
     struct resources before, after;
-    /* What is kept once for all (caches, page tables, heap) is not a leak */
+    /* What is kept once for all (page tables, heap) is not a leak */
     int success = 1;
     for (int i = 0; i < 3; ++i)
         success = success && action() == 0;
-    /* The kernel can empty its caches during the first measure only, when the memory
-     * is missing. A real leak is there both times. */
-    int leaks = 1;
-    for (int n = 0; n < 2 && success && leaks; ++n) {
-        success = settle(&before) == 0;
-        for (int i = 0; i < loops && success; ++i)
-            success = action() == 0;
-        success = success && settle(&after) == 0;
-        leaks = success && print_leak(name, &before, &after) != 0;
-    }
-    success = success && !leaks;
+    success = success && settle(&before) == 0;
+    for (int i = 0; i < loops && success; ++i)
+        success = action() == 0;
+    success = success && settle(&after) == 0 && print_leak(name, &before, &after) == 0;
 
     char title[80];
     int len = put_text(title, 0, "leak: ");

@@ -75,6 +75,8 @@ int do_img_remove(vfs_ctx_t *ctx, size_t *param);
 int do_img_table(vfs_ctx_t *ctx, size_t *param);
 int do_img_poke(vfs_ctx_t *ctx, size_t *param);
 int do_rescan(vfs_ctx_t *ctx, size_t *param);
+int do_rmdev(vfs_ctx_t *ctx, size_t *param);
+int do_dev_race(vfs_ctx_t *ctx, size_t *param);
 int do_part(vfs_ctx_t *ctx, size_t *param);
 int do_tar_mount(vfs_ctx_t *ctx, size_t *param);
 int do_format(vfs_ctx_t *ctx, size_t *param);

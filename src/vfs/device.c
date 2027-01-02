@@ -128,6 +128,20 @@ int vfs_shutdown(void)
     return count;
 }
 
+static int vfs_lost_devices(void)
+{
+    int count = 0;
+    splock_lock(&__vfs_share->lock);
+    device_t *dev = ll_first(&__vfs_share->dev_list, device_t, node);
+    for (; dev != NULL; dev = ll_next(&dev->node, device_t, node)) {
+        kprintf(KL_ERR, "The device %d (%s) has %d inode(s) which are still open\n",
+                dev->no, dev->devclass ? dev->devclass : "-", dev->rcu);
+        count++;
+    }
+    splock_unlock(&__vfs_share->lock);
+    return count;
+}
+
 int vfs_sweep(fs_anchor_t *fsanchor)
 {
     vfs_close_vfs(fsanchor);
@@ -137,12 +151,7 @@ int vfs_sweep(fs_anchor_t *fsanchor)
     kprintf(-1, "Destroy all VFS data\n");
 
     vfs_umount_all();
-
-    // TODO -- Remove all devices
-
-    // Scavenge all
-    // vfs_scavenge(INT_MAX);
-    devfs_sweep();
+    devfs_sweep(); // Remove all the devices
     tmpfs_sweep();
 
     assert(__vfs_share->root->rcu == 1);
@@ -151,6 +160,9 @@ int vfs_sweep(fs_anchor_t *fsanchor)
     vfs_close_inode(root->ino);
     kfree(root);
 
+    // Those who still use a device will need this structure to close it
+    if (vfs_lost_devices() != 0)
+        return -1;
     if (__vfs_share->fs_hmap.count != 0)
         return -1;
     hmp_destroy(&__vfs_share->fs_hmap);
@@ -161,10 +173,23 @@ int vfs_sweep(fs_anchor_t *fsanchor)
     return 0;
 }
 
-/* Remove a device, and the partitions of a disk */
-void vfs_rmdev(const char *name)
+/* The operations of the driver can't be used anymore on this device. It's also the
+ * case of a partition as soon as its disk is removed. */
+bool vfs_is_removed(inode_t *ino)
 {
-    devfs_unregister(name);
+    if (ino->dev->removed != 0)
+        return true;
+    inode_t *disk = vfs_disk_of(ino->dev);
+    return disk != NULL && disk->dev->removed != 0;
+}
+
+/* Remove a device, and the partitions of a disk. Their names disappear at once, but
+ * their inodes live until the last one who uses them, a file or a volume, closes
+ * them: each operation on them gives ENODEV without calling the driver. Only its
+ * `close` is called at the end, with what was in progress on another task. */
+int vfs_rmdev(const char *name)
+{
+    return devfs_unregister(name);
 }
 EXPORT_SYMBOL(vfs_rmdev, 0);
 
@@ -261,6 +286,8 @@ int vfs_format(const char *name, inode_t *dev, const char *options)
     splock_unlock(&__vfs_share->lock);
     if (fs == NULL || fs->format == NULL)
         errno = ENOSYS;
+    else if (vfs_is_removed(dev))
+        errno = ENODEV;
     else if (vfs_is_volume(dev))
         errno = EBUSY;
     else

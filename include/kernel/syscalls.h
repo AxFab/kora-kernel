@@ -112,6 +112,7 @@ enum sys_vars {
     SNFO_PWD,
     SNFO_RESOURCES, // Binary data, see `struct resources`
     SNFO_PID, // An `int`, the same for all the threads
+    SNFO_CACHES, // Only written, with any text: forget the names and the pages nobody uses
     // SNFO_ARCH
     // SNFO_GITH
     // SNFO_SNAME

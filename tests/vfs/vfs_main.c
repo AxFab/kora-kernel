@@ -186,6 +186,10 @@ cli_cmd_t __commands[] = {
 	{ "IMG_POKE", "", { ARG_STR, ARG_STR, ARG_STR, 0, 0 }, (void *)do_img_poke, 3 },
 	/* RESCAN disk: read the partitions again */
 	{ "RESCAN", "", { ARG_STR, 0, 0, 0, 0 }, (void *)do_rescan, 1 },
+	/* RMDEV name: remove a device, or a disk with its partitions */
+	{ "RMDEV", "", { ARG_STR, 0, 0, 0, 0 }, (void *)do_rmdev, 1 },
+	/* DEV_RACE file.img name count: add and remove a disk while other tasks look for it */
+	{ "DEV_RACE", "", { ARG_STR, ARG_STR, ARG_INT, 0, 0 }, (void *)do_dev_race, 3 },
 	/* PART device first_sector sectors: check a partition */
 	{ "PART", "", { ARG_STR, ARG_STR, ARG_STR, 0, 0 }, (void *)do_part, 3 },
 	{ "IMG_RM", "",  { ARG_STR, 0, 0, 0, 0 }, (void *)do_img_remove, 1 },

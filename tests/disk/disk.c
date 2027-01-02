@@ -314,6 +314,24 @@ static void test_gpt()
     kfree(buf);
 }
 
+/* Remove a disk while one of its partitions is open, it's the last test */
+static void test_remove()
+{
+    char *buf = kalloc(CHUNK);
+    inode_t *part = vfs_open(__fsa, "/sdd1", NULL, 0, O_RDWR);
+    bool ok = part != NULL && vfs_read(part, buf, CHUNK, 0, 0) == CHUNK;
+    ok = ok && vfs_rmdev("sdd") == 0 && vfs_rmdev("sdd") != 0;
+    check(ok && !has_part("/sdd1", 63, 60001) && !has_part("/sdd5", 61063, 60000), "Remove a disk which is used");
+
+    ok = part != NULL && vfs_read(part, buf, CHUNK, 0, 0) == -1 && errno == ENODEV;
+    ok = ok && vfs_write(part, buf, CHUNK, 64 * CHUNK, 0) == -1 && errno == ENODEV;
+    ok = ok && vfs_format("ext2", part, "") == -1 && errno == ENODEV;
+    check(ok, "Its partition only gives errors");
+    vfs_close_inode(part);
+    kfree(buf);
+    check(vfs_mount(__fsa, "sdd1", "ext2", "/mnt/disk", NULL, "") != 0, "Nothing to mount");
+}
+
 void disk_setup()
 {
     __fsa = task_fsa();
@@ -322,6 +340,7 @@ void disk_setup()
     test_fat();
     test_mbr();
     test_gpt();
+    test_remove();
     kprintf(-1, "[DONE] %s\n", __failed == 0 ? "success" : "failure");
 }
 

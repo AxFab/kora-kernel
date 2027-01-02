@@ -83,6 +83,7 @@ typedef long long xtime_t;
 #define SNFO_PWD 4
 #define SNFO_RESOURCES 5
 #define SNFO_PID 6
+#define SNFO_CACHES 7
 struct resources {
     unsigned pages_total;
     unsigned pages_free;
@@ -652,6 +653,12 @@ static inline int mprotect(void *ptr, long len, int prot)
 static inline int resources(struct resources *res)
 {
     return syscall(SYS_GINFO, SNFO_RESOURCES, (long)res, sizeof(*res), 0, 0);
+}
+
+/* Empty the caches of the kernel, what remains is really used */
+static inline int empty_caches()
+{
+    return syscall(SYS_SINFO, SNFO_CACHES, (long)"", 1, 0, 0);
 }
 
 static inline xtime_t now()

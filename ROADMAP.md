@@ -10,20 +10,6 @@ writable filesystem**.
 
 ---
 
-## Critical / Blocking
-
-These items must be resolved before the kernel can run any real userspace
-program reliably.
-
-### VFS-2 — Device release is incomplete
-
-`vfs_rmdev()` in `src/vfs/device.c` has `// TODO -- Remove all devices`.
-Teardown of a device with active inodes will corrupt internal state.
-
-File: `src/vfs/device.c`.
-
----
-
 ## Network
 
 ### NET-1 — TCP, what is missing
@@ -142,6 +128,17 @@ is called directly rather than going through a pluggable partition layer.
 This prevents stacking (software RAID, encryption modules).
 
 File: `src/vfs/parts.c`, `src/vfs/device.c`.
+
+---
+
+### VFS-10 — Unplug a disk while `isofs` or a format uses it
+
+`vfs_rmdev()` makes each operation on the device fail, and ext2 and vfat handle it. But
+`isofs` and the format of ext2 read the device through a mapping of the kernel
+(`bkmap()`): an error there is a fault of the kernel, also for a CD which can't be read.
+No driver removes a disk which is used today, `rmmod` refuses it. To be done before USB.
+
+Files: `include/kernel/vfs.h`, `drivers/fs/isofs/isofs.c`, `drivers/fs/ext2/format.c`.
 
 ---
 

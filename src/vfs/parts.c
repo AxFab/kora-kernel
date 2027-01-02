@@ -453,6 +453,10 @@ int vfs_rescan_locked(inode_t *disk)
         errno = EINVAL;
         return -1;
     }
+    if (vfs_is_removed(disk)) {
+        errno = ENODEV;
+        return -1;
+    }
     vfs_scavenge(0); // The names we have kept
     if (vfs_is_volume(disk) || devfs_parts_used(disk)) {
         errno = EBUSY;

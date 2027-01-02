@@ -146,10 +146,25 @@ static int vfs_clear_fsnode(fnode_t *node, int mode)
     return 0;
 }
 
+/* Is it the name of a device which has been removed? Another one might use it now. */
+static bool vfs_is_stale(fnode_t *node)
+{
+    splock_lock(&node->lock);
+    bool stale = node->mode == FN_OK && vfs_is_removed(node->ino);
+    splock_unlock(&node->lock);
+    return stale;
+}
+
 /* Ask the file system for the file of this node, unless it's already known */
 int vfs_lookup(fnode_t *node)
 {
     int ret = 0;
+    if (vfs_is_stale(node)) {
+        mtx_lock(&node->mtx);
+        if (vfs_is_stale(node))
+            vfs_clear_fsnode(node, FN_EMPTY);
+        mtx_unlock(&node->mtx);
+    }
     if (node->mode == FN_EMPTY) {
         mtx_lock(&node->mtx);
         inode_t *dir = node->mode == FN_EMPTY ? vfs_inodeof(node->parent) : NULL;
@@ -764,6 +779,8 @@ int vfs_mount(fs_anchor_t *fsanchor, const char *dev, const char *fstype, const 
         vfs_scavenge(0); // It might be used by names we have kept
     if (fs == NULL || fs->mount == NULL)
         errno = ENOSYS;
+    else if (dev_ino != NULL && vfs_is_removed(dev_ino))
+        errno = ENODEV; // Since we have found it
     else if (dev_ino != NULL && vfs_is_volume(dev_ino))
         errno = EBUSY;
     else

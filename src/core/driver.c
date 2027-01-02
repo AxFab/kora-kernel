@@ -151,7 +151,7 @@ static int driver_check(dlproc_t *proc, dlib_t *lib)
 
 /* Between the first check and the teardown, a program might have opened one of its
  * devices. Then the driver is stopped but it remains in memory, until we are called
- * again once this file is closed. */
+ * again once this file is closed. This one only gives errors, see vfs_rmdev(). */
 static int driver_stop(dlproc_t *proc, dlib_t *lib, bool test)
 {
     if (lib->module->teardown == NULL) {

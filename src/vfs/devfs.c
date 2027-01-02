@@ -29,6 +29,8 @@
   devices.
  */
 
+void pipe_abort(void *pipe);
+
 typedef struct dfs_info dfs_info_t;
 typedef struct dfs_table dfs_table_t;
 typedef struct dfs_entry dfs_entry_t;
@@ -170,8 +172,7 @@ static int devfs_dir(dfs_info_t *info, const char *name, int parent, int filter,
     entry->show = show;
     entry->filter = filter;
     strncpy(entry->name, name, 31);
-    entry->flags &= ~DF_BUSY;
-    entry->flags |= DF_USED | flg;
+    entry->flags = DF_USED | flg;
     return entry->ino;
 }
 
@@ -205,13 +206,17 @@ inode_t *devfs_lookup(inode_t *dir, const char *name, void *acl)
     dfs_entry_t *entry = devfs_fetch(info, dir->no);
 
     dfs_entry_t *it;
-    for (int idx = 0; (it = devfs_entry(info, idx)) != NULL; ++idx) {
+    inode_t *ino = NULL;
+    mtx_lock(&info->mutex); // The device might be removed by another task
+    for (int idx = 0; ino == NULL && (it = devfs_entry(info, idx)) != NULL; ++idx) {
         const char *en = devfs_name(entry, it);
         if (en != NULL && strcmp(en, name) == 0)
-            return devfs_inode(info, it);
+            ino = devfs_inode(info, it);
     }
-    errno = ENOENT;
-    return NULL;
+    mtx_unlock(&info->mutex);
+    if (ino == NULL)
+        errno = ENOENT;
+    return ino;
 }
 
 /* Start an iterator to walk on a directory */
@@ -231,15 +236,18 @@ inode_t *devfs_readdir(inode_t *dir, char *name, dfs_iterator_t *ctx)
 {
     dfs_info_t *info = dir->drv_data;
     dfs_entry_t *entry;
-    while ((entry = devfs_entry(info, ctx->idx)) != NULL) {
+    inode_t *ino = NULL;
+    mtx_lock(&info->mutex);
+    while (ino == NULL && (entry = devfs_entry(info, ctx->idx)) != NULL) {
         ctx->idx++;
         const char *en = devfs_name(ctx->entry, entry);
         if (en != NULL) {
             strcpy(name, en);
-            return devfs_inode(info, entry);
+            ino = devfs_inode(info, entry);
         }
     }
-    return NULL;
+    mtx_unlock(&info->mutex);
+    return ino;
 }
 
 /* Close directory iterator */
@@ -338,12 +346,19 @@ static inode_t *devfs_dev(dfs_info_t *info, const char *name, int type, int show
     entry->show = show;
     entry->dev = ino;
     strncpy(entry->name, name, 31);
-    entry->flags &= ~DF_BUSY;
-    entry->flags |= DF_USED;
+    entry->flags = DF_USED;
     kprintf(KL_MSG, "%s %s <\033[33m%s\033[0m>\n", ino->dev->devclass,
             ino->dev->model ? ino->dev->model : "", name);
 
     return ino;
+}
+
+/* Make an entry available again, with the mutex held */
+static void devfs_clear(dfs_entry_t *entry)
+{
+    int no = entry->ino;
+    memset(entry, 0, sizeof(*entry));
+    entry->ino = no;
 }
 
 int devfs_register(inode_t *ino, const char *name)
@@ -382,10 +397,20 @@ int devfs_register(inode_t *ino, const char *name)
         ino->mode = ino->dev->flags & FD_RDONLY ? 0444 : 0666;
 
     // kprintf(-1, "Device %s\n", vfs_inokey(ino, tmp));
-    entry->dev = vfs_open_inode(ino);
     strncpy(entry->name, name, 31);
-    entry->flags &= ~DF_BUSY;
-    entry->flags |= DF_USED;
+    mtx_lock(&info->mutex);
+    bool removed = vfs_is_removed(ino); // The disk of this partition has just been removed
+    if (removed)
+        devfs_clear(entry);
+    else {
+        entry->dev = vfs_open_inode(ino);
+        entry->flags = DF_USED;
+    }
+    mtx_unlock(&info->mutex);
+    if (removed) {
+        errno = ENODEV;
+        return -1;
+    }
     vfs_scavenge(0); // We might remember that this name didn't exist
     return 0;
 }
@@ -396,7 +421,8 @@ static bool devfs_is_part(dfs_entry_t *entry, inode_t *disk)
     return (entry->flags & DF_USAGE) == DF_USED && entry->dev != NULL && vfs_disk_of(entry->dev->dev) == disk;
 }
 
-/* Release the entry of a device, given by its name or else the first partition of `disk` */
+/* Release the entry of a device, given by its name or else the first partition of
+ * `disk`. Without both, it's the first device which isn't a partition. */
 static inode_t *devfs_take(const char *name, inode_t *disk)
 {
     dfs_info_t *info = DEV_INO->drv_data;
@@ -411,34 +437,44 @@ static inode_t *devfs_take(const char *name, inode_t *disk)
         if (name != NULL && ((entry->show & DF_ROOT) == 0 || strcmp(entry->name, name) != 0))
             continue;
         ino = entry->dev;
-        int no = entry->ino;
-        memset(entry, 0, sizeof(*entry));
-        entry->ino = no;
+        ino->dev->removed = 1;
+        devfs_clear(entry);
     }
     mtx_unlock(&info->mutex);
     return ino;
+}
+
+/* Close a device whose entry is released. Returns false if it's still used. */
+static bool devfs_remove(inode_t *ino)
+{
+    if (ino->type == FL_BLK && vfs_disk_of(ino->dev) == NULL)
+        devfs_remove_parts(ino);
+    else if (ino->type == FL_CHR)
+        pipe_abort(ino->fl_data);
+    vfs_scavenge(0); // Its name was kept
+    bool last = ino->rcu == 1;
+    vfs_close_inode(ino);
+    return last;
 }
 
 /* Remove all the partitions of a disk */
 void devfs_remove_parts(inode_t *disk)
 {
     inode_t *part;
-    while ((part = devfs_take(NULL, disk)) != NULL) {
-        vfs_scavenge(0);
-        vfs_close_inode(part);
-    }
+    while ((part = devfs_take(NULL, disk)) != NULL)
+        devfs_remove(part);
 }
 
-/* Remove a device, those who have already opened it can still use it */
-void devfs_unregister(const char *name)
+/* Remove a device, see vfs_rmdev() */
+int devfs_unregister(const char *name)
 {
     inode_t *ino = devfs_take(name, NULL);
-    if (ino == NULL)
-        return;
-    if (ino->type == FL_BLK)
-        devfs_remove_parts(ino);
-    vfs_scavenge(0); // Its name was kept
-    vfs_close_inode(ino);
+    if (ino == NULL) {
+        errno = ENOENT;
+        return -1;
+    }
+    devfs_remove(ino);
+    return 0;
 }
 
 /* Is there someone using a partition of this disk? */
@@ -548,29 +584,27 @@ inode_t *devfs_setup()
 
 void devfs_sweep()
 {
-    int i;
+    char tmp[16];
     dfs_info_t *info = DEV_INO->drv_data;
-    assert(info->table != NULL && info->table->entries[0].dev != NULL);
-    vfs_scavenge(0);
+    assert(info->table != NULL && info->table->entries[0].dev == DEV_INO);
+
+    // Each disk with its partitions, and the root at the end
+    inode_t *ino;
+    while ((ino = devfs_take(NULL, NULL)) != NULL) {
+        vfs_inokey(ino, tmp);
+        if (!devfs_remove(ino))
+            kprintf(KL_ERR, "The device %s is still used\n", tmp);
+    }
+    vfs_close_inode(DEV_INO);
 
     dfs_table_t *table = info->table;
     while (table) {
-        for (i = 0; i < table->length; ++i) {
-            dfs_entry_t *entry = &table->entries[i];
-            if ((entry->flags & DF_USAGE) == 0 || entry->dev == NULL)
-                continue;
-            if (entry->dev->rcu != 1)
-                kprintf(KL_FSA, "Error loosing track of nodes\n");
-            vfs_close_inode(entry->dev);
-        }
-
         dfs_table_t *p = table;
         table = table->next;
         kunmap(p, PAGE_SIZE);
     }
 
     info->table = NULL;
-    // vfs_close_inode(DEV_INO);
     DEV_INO = NULL;
     vfs_rmfs("devfs");
     mtx_destroy(&info->mutex);

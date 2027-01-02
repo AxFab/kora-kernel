@@ -143,6 +143,7 @@ struct device {
 
     atomic_int rcu;
     size_t block;
+    atomic_int removed; /* See vfs_rmdev() */
     const ino_ops_t *ops; /* Of its first inode, they tell which driver it belongs to */
     inode_t *underlying; /* The device of a volume, or the disk of a partition */
     llnode_t node;
@@ -304,11 +305,12 @@ int vfs_closedir(diterator_t *it);
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-
 // DRIVERS ROUTINES
 int vfs_mkdev(inode_t *ino, const char *name);
-void vfs_rmdev(const char *name);
+int vfs_rmdev(const char *name);
 void vfs_addfs(const char *name, fsmount_t mount, fsformat_t format);
 void vfs_rmfs(const char *name);
 int vfs_code_users(size_t start, size_t length);
 inode_t *vfs_disk_of(device_t *dev);
+bool vfs_is_removed(inode_t *ino);
 char *vfs_inokey(inode_t *ino, char *buf);
 inode_t *vfs_inode(unsigned no, ftype_t type, device_t *dev, const ino_ops_t *ops);
 
@@ -409,7 +411,7 @@ fnode_t *vfs_fsnode_from(fnode_t *parent, const char *name);
 
 /* Devices on `/dev` */
 int devfs_register(inode_t *ino, const char *name);
-void devfs_unregister(const char *name);
+int devfs_unregister(const char *name);
 void devfs_remove_parts(inode_t *disk);
 bool devfs_parts_used(inode_t *disk);
 int devfs_name_of(inode_t *ino, char *buf);

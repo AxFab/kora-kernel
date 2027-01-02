@@ -25,6 +25,7 @@
 
 #include <kernel/mman.h>
 #include <bits/io.h>
+#include <limits.h>
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
@@ -136,6 +137,12 @@ long sys_sinfo(unsigned info, const char *buf, size_t len)
     // case SNFO_DOMAIN:
     case SNFO_PWD:
         ret = vfs_chdir(__current->fsa, value, NULL, false);
+        break;
+    case SNFO_CACHES:
+        vfs_scavenge(0);
+        block_scavenge(INT_MAX);
+        ret = 0;
+        errno = 0;
         break;
     default:
         errno = EINVAL;

@@ -24,6 +24,9 @@
 #include <errno.h>
 #include <kernel/fcntl.h>
 #include <unistd.h>
+#include <assert.h>
+#include <pthread.h>
+#include <sched.h>
 #include <time.h>
 #include "cli-vfs.h"
 
@@ -788,6 +791,68 @@ int do_rescan(vfs_ctx_t *ctx, size_t *param)
     vfs_close_inode(ino);
     errno = err;
     return ret == 0 ? 0 : cli_error("Unable to read the partitions of %s\n", (char *)param[0]);
+}
+
+/* Remove a device, even if it's used */
+int do_rmdev(vfs_ctx_t *ctx, size_t *param)
+{
+    (void)ctx;
+    if (vfs_rmdev((char *)param[0]) != 0)
+        return cli_error("Unable to remove the device %s\n", (char *)param[0]);
+    return 0;
+}
+
+/* Some tasks look for a disk and its first partition while another one adds and
+ * removes it all the time */
+static struct dev_race
+{
+    fs_anchor_t *fsa;
+    char path[2][40];
+    atomic_int stop;
+} dev_race;
+
+static void *dev_race_task(void *arg)
+{
+    char buf[256];
+    size_t i = (size_t)arg;
+    while (dev_race.stop == 0) {
+        inode_t *ino = vfs_search_ino(dev_race.fsa, dev_race.path[++i & 1], NULL, true);
+        if (ino != NULL)
+            assert(ino->type == FL_BLK && ino->rcu > 0);
+        vfs_close_inode(ino);
+        diterator_t *it = (i & 7) != 0 ? NULL : vfs_opendir(dev_race.fsa, "/", NULL);
+        while (it != NULL && (ino = vfs_readdir(it, buf, sizeof(buf))) != NULL)
+            vfs_close_inode(ino);
+        if (it != NULL)
+            vfs_closedir(it);
+        vfs_scavenge(0);
+    }
+    return NULL;
+}
+
+int do_dev_race(vfs_ctx_t *ctx, size_t *param)
+{
+    const char *name = (char *)param[1];
+    int count = (int)param[2];
+    int ret = 0;
+    pthread_t tasks[3];
+    dev_race.fsa = ctx->fsa;
+    dev_race.stop = 0;
+    snprintf(dev_race.path[0], 40, "/%s", name);
+    snprintf(dev_race.path[1], 40, "/%s1", name);
+    for (size_t i = 0; i < 3; ++i)
+        pthread_create(&tasks[i], NULL, dev_race_task, (void *)i);
+    while (ret == 0 && count-- > 0) {
+        ret = imgdk_open((char *)param[0], name, 512);
+        sched_yield();
+        if (ret == 0)
+            ret = vfs_rmdev(name);
+    }
+    dev_race.stop = 1;
+    for (size_t i = 0; i < 3; ++i)
+        pthread_join(tasks[i], NULL);
+    vfs_scavenge(0);
+    return ret == 0 ? 0 : cli_error("Unable to add and remove %s\n", name);
 }
 
 int do_part(vfs_ctx_t *ctx, size_t *param)

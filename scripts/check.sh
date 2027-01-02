@@ -31,7 +31,7 @@ DELAY=180
 # The scenarios to run. Others files of tests/ are parts, included by those.
 SCENARIOS="mm_start mm_elf net_ip0 net_ping0 net_ping1 net_udp0 net_udp1
 net_tcp0 net_tcp1 net_tcp2 net_tcp3 net_frag0 net_dhcp0 net_dns0 net_fuzz0 tsk_main"
-SCENARIOS="$SCENARIOS fs_main fs_walk fs_tmpfs fs_ext2 fs_ext2img fs_tarfs fs_isofs fs_parts
+SCENARIOS="$SCENARIOS fs_main fs_walk fs_tmpfs fs_ext2 fs_ext2img fs_tarfs fs_isofs fs_parts fs_rmdev
 fs_fat12 fs_fat16 fs_fat32 fs_fatimg fs_partsimg"
 
 while getopts "b:o:m:t:h" opt; do

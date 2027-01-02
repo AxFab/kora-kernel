@@ -89,6 +89,12 @@ static int block_fill(inode_t *ino, block_page_t *page)
         return 0;
     }
 
+    if (vfs_is_removed(ino)) {
+        mtx_unlock(&page->mtx);
+        errno = ENODEV;
+        return -1;
+    }
+
     size_t phys = page_alloc();
     if (phys == 0) {
         mtx_unlock(&page->mtx);
@@ -132,6 +138,13 @@ static int block_writeback(inode_t *ino, block_page_t *page)
     }
 
     char tmp[20];
+    if (vfs_is_removed(ino)) {
+        kprintf(KL_ERR, "The device %s is removed, its page %d is lost\n", vfs_inokey(ino, tmp), page->node.value);
+        page->dirty = false;
+        errno = ENODEV;
+        return -1;
+    }
+
     size_t len = (size_t)MIN((xoff_t)PAGE_SIZE, ino->length - off);
     void *ptr = kmap(PAGE_SIZE, NULL, (xoff_t)page->phys, VM_RW | VMA_PHYS);
     kprintf(KL_BIO, "Write back page %p for inode %s at %llx\n", page->phys, vfs_inokey(ino, tmp), off);
@@ -242,7 +255,7 @@ size_t block_fetch(inode_t *ino, xoff_t off, bool blocking)
 
     // An error might be only temporary, but not the lack of memory
     errno = 0;
-    for (int i = 0; ret != 0 && errno != ENOMEM && i < 3; ++i)
+    for (int i = 0; ret != 0 && errno != ENOMEM && errno != ENODEV && i < 3; ++i)
         ret = block_fill(ino, page);
 
     if (ret != 0) {

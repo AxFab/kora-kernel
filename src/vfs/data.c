@@ -90,6 +90,15 @@ int io_copy_out(char *buf, const void *src, size_t len, int flags)
 }
 EXPORT_SYMBOL(io_copy_out, 0);
 
+/* Once the device is removed, its driver can't be called */
+static int vfs_check_device(inode_t *ino)
+{
+    if (!vfs_is_removed(ino))
+        return 0;
+    errno = ENODEV;
+    return -1;
+}
+
 int vfs_read(inode_t *ino, char *buf, size_t size, xoff_t off, int flags)
 {
     assert(ino != NULL && buf != NULL);
@@ -99,6 +108,8 @@ int vfs_read(inode_t *ino, char *buf, size_t size, xoff_t off, int flags)
     }
 
     assert((flags & IO_USER) == 0 || ino->fops->user);
+    if (vfs_check_device(ino) != 0)
+        return -1;
     return ino->fops->read(ino, buf, size, off, flags);
 }
 EXPORT_SYMBOL(vfs_read, 0);
@@ -112,6 +123,8 @@ int vfs_write(inode_t *ino, const char *buf, size_t size, xoff_t off, int flags)
     }
 
     assert((flags & IO_USER) == 0 || ino->fops->user);
+    if (vfs_check_device(ino) != 0)
+        return -1;
     return ino->fops->write(ino, buf, size, off, flags);
 }
 EXPORT_SYMBOL(vfs_write, 0);
@@ -141,6 +154,8 @@ EXPORT_SYMBOL(vfs_truncate, 0);
 int vfs_ioctl(inode_t *ino, int cmd, void **args)
 {
     assert(ino != NULL);
+    if (vfs_check_device(ino) != 0)
+        return -1;
     if (cmd == BLKRRPART && ino->type == FL_BLK)
         return vfs_rescan(ino);
     if (ino->ops == NULL || ino->ops->ioctl == NULL) {
@@ -155,6 +170,8 @@ EXPORT_SYMBOL(vfs_ioctl, 0);
 
 size_t vfs_fetch_page(inode_t *ino, xoff_t off, bool blocking)
 {
+    if (vfs_check_device(ino) != 0)
+        return 0;
     if (ino->ops->fetch)
         return ino->ops->fetch(ino, off, blocking);
     else if (ino->type == FL_REG || ino->type == FL_BLK)

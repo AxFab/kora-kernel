@@ -324,6 +324,20 @@ Driver interface: `ino_ops_t` (filesystem operations) + `fl_ops_t`
 (open/close/read/write for special files).  Filesystem drivers register
 via `vfs_addfs()`.  Devices are registered via `vfs_mkdev()`.
 
+Removing a device, `vfs_rmdev()`:
+- It always succeeds, even if the device is used: the name disappears at once, with those
+  of the partitions for a disk. It's the driver, or `driver_unload()`, which refuses before.
+- The inodes live until their last user closes them, but `dev->removed` is set: `vfs_read()`,
+  `vfs_write()`, `vfs_ioctl()`, `vfs_fetch_page()`, `vfs_mount()` and `vfs_format()` give
+  `ENODEV` without calling the driver (`vfs_is_removed()`). A new path to the operations of
+  a driver must check it too. Those who wait on a `FL_CHR` device are woken up.
+- An operation which was in progress may end after `vfs_rmdev()`, so a driver releases the
+  data of a device on `close`, not on its `teardown`.
+- A removed inode can't be registered again, the driver creates a new one.
+- A volume on a removed disk can be unmounted, what it couldn't write is lost.
+- The entries of `/dev` are only read with `info->mutex`, where a reference is taken.
+- `fs_rmdev` checks this; its `DEV_RACE` adds and removes a disk while other tasks look for it.
+
 Key source files:
 - `inode.c` — inode lifecycle, `vfs_chmod`, `vfs_chown`, `vfs_utimes`
 - `fnode.c` — fnode lifecycle, `vfs_open`, `vfs_mkdir`, `vfs_unlink`,
@@ -494,7 +508,8 @@ from `resx/tests/`, and the tar and ISO images are generated.
 `tests/user/`.  The `pointers:` tests give wrong pointers to every system
 call: add a line there for each new one.  The `leak:` tests repeat an action and compare the free pages,
 heap, kernel mappings, inode references and tasks, read with
-`sys_ginfo(SNFO_RESOURCES)`; nothing must remain.
+`sys_ginfo(SNFO_RESOURCES)`; nothing must remain.  The caches are emptied before each
+measure with `sys_sinfo(SNFO_CACHES)`: a line `[LEAK]` is always a failure.
 The driver `vga.ko` is on the ramdisk for the `screen:` tests.
 `ata.ko`, `ext2.ko` and `vfat.ko` are there too: the tests on files format `/sda`
 (ext2) and `/sdb` (FAT), two images that the script creates and checks at the end

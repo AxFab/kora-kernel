@@ -85,6 +85,13 @@ static void pipe_break(pipe_t *pipe)
     mtx_unlock(&pipe->mutex);
 }
 
+/* The device is removed: wake up everyone, nothing will come anymore */
+void pipe_abort(pipe_t *pipe)
+{
+    pipe_hangup(pipe);
+    pipe_break(pipe);
+}
+
 /* An interruption can't wait for the task it has interrupted, so it must give up
  * when the pipe is already in use. */
 static int pipe_lock(pipe_t *pipe, int flags)
