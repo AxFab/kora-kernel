@@ -10,10 +10,12 @@
 
 int vma_resolve(vmsp_t *vmsp, vma_t *vma, size_t vaddr, bool missing, bool write);
 void vma_unmap(vmsp_t *vmsp, vma_t *vma);
+bool vma_own_page(vmsp_t *vmsp, size_t page);
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
 
 extern vma_ops_t vma_ops_anon;
+extern vma_ops_t vma_ops_shared;
 extern vma_ops_t vma_ops_stack;
 extern vma_ops_t vma_ops_heap;
 extern vma_ops_t vma_ops_pipe;
@@ -48,15 +50,31 @@ static void vma_release(vmsp_t *vmsp, vma_t *vma)
 /* The lock of a memory space must not be held while using the heap: growing it,
  * or touching one of its pages for the first time, requires to lock the kernel
  * memory space. So the VMAs an operation might need are allocated before. */
-#define VMA_SPARES  3
+#define VMA_SPARES  2
 typedef struct vma_spares {
     vma_t *vma[VMA_SPARES];
 } vma_spares_t;
 
-static void vma_spares_fill(vma_spares_t *spares, int count)
+static void vma_spares_init(vma_spares_t *spares)
 {
     for (int i = 0; i < VMA_SPARES; ++i)
-        spares->vma[i] = i < count ? kalloc(sizeof(vma_t)) : NULL;
+        spares->vma[i] = NULL;
+}
+
+static void vma_spares_fill(vma_spares_t *spares)
+{
+    for (int i = 0; i < VMA_SPARES; ++i) {
+        if (spares->vma[i] == NULL)
+            spares->vma[i] = kalloc(sizeof(vma_t));
+    }
+}
+
+static int vma_spares_count(vma_spares_t *spares)
+{
+    int count = 0;
+    for (int i = 0; i < VMA_SPARES; ++i)
+        count += spares->vma[i] != NULL ? 1 : 0;
+    return count;
 }
 
 static vma_t *vma_spares_take(vma_spares_t *spares)
@@ -94,10 +112,13 @@ static void vma_create(vmsp_t *vmsp, vma_t *vma, size_t address, size_t length, 
         vma->flags = opts | (flags & mask) | VMA_COW;
         vma->ops = &vma_ops_anon;
         break;
-    //case VMA_SHDANON:
-    //    vma_open_anon(vmsp, vma, ptr, offset, flags);
-    //    vma->flags |= VM_SHARED; // TODO
-    //    break;
+    case VMA_SHDANON:
+        assert(vmsp != __mmu.kspace && ptr != NULL);
+        vma->flags = VM_SHARED | (flags & mask);
+        vma->shm = shmem_open(ptr);
+        vma->offset = offset;
+        vma->ops = &vma_ops_shared;
+        break;
     case VMA_STACK:
         vma->flags = opts | VM_RW;
         vma->tsk = ptr;
@@ -130,7 +151,7 @@ static void vma_create(vmsp_t *vmsp, vma_t *vma, size_t address, size_t length, 
         break;
     case VMA_FILE:
         assert(ptr != NULL);
-        vma->flags = (flags & (VM_RWX | VMA_RDONLY)) | VMA_BACKEDUP;
+        vma->flags = (flags & (VM_RWX | VMA_RDONLY)) | VMA_BACKEDUP | VM_SHARED;
         vma->ino = vfs_open_inode(ptr);
         vma->offset = offset;
         vma->ops = &vma_ops_file;
@@ -198,8 +219,16 @@ static int vma_resolve_copy(vmsp_t *vmsp, vma_t *vma, size_t vaddr)
 {
     xoff_t offset = vma->offset + (xoff_t)(vaddr - vma->node.value);
     size_t old = mmu_read(vaddr);
-    if (old == 0)
+    if (old == 0 || !vma_is_valid(vma, vaddr) || !(vma->flags & VM_WR))
         return 0;
+
+    // No need for a copy if we're the last one to use this page
+    if (!(vma->flags & VMA_BACKEDUP) || page_is_shared(vmsp->share, old)) {
+        if (vma_own_page(vmsp, old)) {
+            mmu_protect(vaddr, vma->flags & VM_RWX);
+            return 0;
+        }
+    }
 
     splock_unlock(&vmsp->lock);
     size_t page = vmsp == __mmu.kspace ? page_new() : page_alloc();
@@ -217,7 +246,7 @@ static int vma_resolve_copy(vmsp_t *vmsp, vma_t *vma, size_t vaddr)
     bool copied = false;
     if (vma_is_valid(vma, vaddr) && (vma->flags & VM_WR) && mmu_read(vaddr) == old) {
         if (status != VPG_BACKEDUP)
-            status = page_shared(vmsp->share, old, 0) ? VPG_PRIVATE : VPG_SHARED;
+            status = vma_own_page(vmsp, old) ? VPG_PRIVATE : VPG_SHARED;
         if (status == VPG_PRIVATE)
             mmu_protect(vaddr, vma->flags & VM_RWX);
         else {
@@ -239,7 +268,7 @@ static int vma_resolve_copy(vmsp_t *vmsp, vma_t *vma, size_t vaddr)
         page_release(page);
     else if (status == VPG_BACKEDUP)
         vma->ops->release(vmsp, vma, offset, old);
-    else if (page_shared(vmsp->share, old, -1))
+    else if (page_unshare(vmsp->share, old))
         page_release(old);
     splock_lock(&vmsp->lock);
     return 0;
@@ -308,7 +337,7 @@ vma_t *vma_clone(vmsp_t *vmsp1, vmsp_t *vmsp2, vma_t *vma)
                 if (vma->flags & VMA_BACKEDUP)
                     status = vma->ops->shared(vmsp1, vma, address, page);
                 else {
-                    status = page_shared(vmsp1->share, page, 0) ? VPG_PRIVATE : VPG_SHARED;
+                    status = page_is_shared(vmsp1->share, page) ? VPG_SHARED : VPG_PRIVATE;
                 }
 
                 if (status == VPG_PRIVATE) {
@@ -317,11 +346,11 @@ vma_t *vma_clone(vmsp_t *vmsp1, vmsp_t *vmsp2, vma_t *vma)
                     mmu_protect(address, vma->flags & VM_RX);
                     vmsp2->s_size++;
                     vmsp2->p_size--;
-                    page_shared(vmsp1->share, page, 2);
+                    page_share(vmsp1->share, page);
                 } else if (status == VPG_SHARED) {
                     mmu_set(vmsp1->directory, address, page, vma->flags & VM_RX);
                     vmsp1->s_size++;
-                    page_shared(vmsp1->share, page, 1);
+                    page_share(vmsp1->share, page);
                 }
                 // Else nothing to do, need to fetch anyway...
             }
@@ -403,7 +432,7 @@ bool vmsp_is_shared(vmsp_t *vmsp, size_t address)
 {
     splock_lock(&vmsp->lock);
     vma_t *vma = vmsp_find_area(vmsp, address);
-    bool shared = vma != NULL && vma->ops == &vma_ops_file;
+    bool shared = vma != NULL && vma->flags & VM_SHARED;
     splock_unlock(&vmsp->lock);
     return shared;
 }
@@ -433,6 +462,44 @@ static bool vmsp_can_split(vmsp_t *vmsp, size_t address)
     return vma == NULL || vma->node.value == address || vma->ops->split != NULL;
 }
 
+/* Could those two be a single VMA ? The kinds that can't be cut are never merged */
+static bool vma_can_merge(vma_t *vma, vma_t *next)
+{
+    if (vma->ops != next->ops || vma->ops->split == NULL || vma->flags != next->flags)
+        return false;
+    if (vma->flags & VM_UNMAPED || vma->node.value + vma->length != next->node.value)
+        return false;
+    // The same file, library or shared memory, or none of those
+    if (vma->ino != next->ino)
+        return false;
+    return vma->ino == NULL || vma->offset + (xoff_t)vma->length == next->offset;
+}
+
+/* Merge the VMAs which are neighbours around each limit of a range. The lock might
+ * be released. We don't do it for the kernel, which removes exactly what it maps:
+ * those would be merged only to be cut again. */
+static void vmsp_merge(vmsp_t *vmsp, size_t base, size_t length)
+{
+    assert(splock_locked(&vmsp->lock));
+    size_t limit = base + length;
+    if (vmsp == __mmu.kspace)
+        return;
+    for (;;) {
+        vma_t *next = bbtree_search_ge(&vmsp->tree, base, vma_t, node);
+        if (next == NULL || next->node.value > limit)
+            break;
+        base = next->node.value + next->length;
+        vma_t *vma = bbtree_search_le(&vmsp->tree, next->node.value - 1, vma_t, node);
+        // Another task might be resolving a page, or still filling the VMA
+        if (vma == NULL || next->usage != 1 || !vma_can_merge(vma, next))
+            continue;
+        vma->length += next->length;
+        next->flags |= VM_UNMAPED;
+        bbtree_remove(&vmsp->tree, next->node.value);
+        vma_release(vmsp, next);
+    }
+}
+
 /* Remove everything between two addresses, there might be nothing */
 static int vmsp_unmap_range(vmsp_t *vmsp, size_t base, size_t length, vma_spares_t *spares)
 {
@@ -453,15 +520,40 @@ static int vmsp_unmap_range(vmsp_t *vmsp, size_t base, size_t length, vma_spares
         if (vma == NULL || vma->node.value >= limit)
             break;
 
+        // Another thread might map something else meanwhile, which has to be cut too
+        int cuts = (vma->node.value < base ? 1 : 0) + (vma->node.value + vma->length > limit ? 1 : 0);
+        if (cuts > 0 && vma->ops->split == NULL) {
+            errno = EINVAL;
+            return -1;
+        } else if (cuts > vma_spares_count(spares)) {
+            splock_unlock(&vmsp->lock);
+            vma_spares_fill(spares);
+            splock_lock(&vmsp->lock);
+            continue;
+        }
+
         if (vma->node.value < base)
             vma = vma_split(vmsp, vma, base, spares);
         base = vma->node.value + vma->length;
         if (base > limit)
             vma_split(vmsp, vma, limit, spares);
-        // TODO -- Can we merge front, can we merge back if last one close it
         vma_unmap(vmsp, vma);
     }
     return 0;
+}
+
+/* Release what vmsp_map() has prepared, without the lock */
+static size_t vmsp_map_end(vmsp_t *vmsp, vma_t *vma, vma_spares_t *spares, shmem_t *shm, size_t base, int err)
+{
+    splock_unlock(&vmsp->lock);
+    vma_spares_free(spares);
+    if (vma != NULL)
+        kfree(vma);
+    if (shm != NULL)
+        shmem_close(shm);
+    page_sharing_trim(vmsp->share);
+    errno = err;
+    return base;
 }
 
 size_t vmsp_map(vmsp_t *vmsp, size_t address, size_t length, void *ptr, xoff_t offset, int flags)
@@ -487,46 +579,37 @@ size_t vmsp_map(vmsp_t *vmsp, size_t address, size_t length, void *ptr, xoff_t o
         address = ALIGN_DW(address, PAGE_SIZE); // That's only an advice
 
     // Look for a slot
+    vma_t *vma = kalloc(sizeof(vma_t));
+    shmem_t *shm = NULL;
+    if ((flags & VMA_TYPE) == VMA_SHDANON && ptr == NULL)
+        ptr = shm = shmem_create();
     vma_spares_t spares;
-    vma_spares_fill(&spares, flags & VMA_REPLACE ? 3 : 1);
+    vma_spares_init(&spares);
+    if (flags & VMA_REPLACE)
+        vma_spares_fill(&spares);
     splock_lock(&vmsp->lock);
-    if (flags & VMA_REPLACE && vmsp_unmap_range(vmsp, address, length, &spares) != 0) {
-        int err = errno;
-        splock_unlock(&vmsp->lock);
-        vma_spares_free(&spares);
-        errno = err;
-        return 0;
-    }
+    if (flags & VMA_REPLACE && vmsp_unmap_range(vmsp, address, length, &spares) != 0)
+        return vmsp_map_end(vmsp, vma, &spares, shm, 0, errno);
 
     // If we have an address, check availability
     size_t base = 0;
     if (address != 0) {
         base = vmsp_slot_address(vmsp, address, length);
-        if (base == 0 && flags & VMA_FIXED) {
-            splock_unlock(&vmsp->lock);
-            vma_spares_free(&spares);
-            errno = ERANGE;
-            return 0;
-        }
+        if (base == 0 && flags & VMA_FIXED)
+            return vmsp_map_end(vmsp, vma, &spares, shm, 0, ERANGE);
     }
 
     // If we don't have address yet, look for a new spot
     if (base == 0)
         base = vmsp_find_slot(vmsp, length);
 
-    if (base == 0) {
-        splock_unlock(&vmsp->lock);
-        vma_spares_free(&spares);
-        errno = ENOMEM;
-        return 0;
-    }
+    if (base == 0)
+        return vmsp_map_end(vmsp, vma, &spares, shm, 0, ENOMEM);
 
     // Create the VMA
-    vma_create(vmsp, vma_spares_take(&spares), base, length, ptr, offset, flags);
-    splock_unlock(&vmsp->lock);
-    vma_spares_free(&spares);
-    errno = 0;
-    return base;
+    vma_create(vmsp, vma, base, length, ptr, offset, flags);
+    vmsp_merge(vmsp, base, length);
+    return vmsp_map_end(vmsp, NULL, &spares, shm, base, 0);
 }
 
 /* Remove all the pages of a range, holes are allowed */
@@ -538,12 +621,14 @@ int vmsp_unmap(vmsp_t *vmsp, size_t base, size_t length)
     }
 
     vma_spares_t spares;
-    vma_spares_fill(&spares, 2);
+    vma_spares_init(&spares);
+    vma_spares_fill(&spares);
     splock_lock(&vmsp->lock);
     int ret = vmsp_unmap_range(vmsp, base, ALIGN_UP(length, PAGE_SIZE), &spares);
     int err = errno;
     splock_unlock(&vmsp->lock);
     vma_spares_free(&spares);
+    page_sharing_trim(vmsp->share);
     errno = err;
     return ret;
 }
@@ -566,7 +651,8 @@ int vmsp_protect(vmsp_t *vmsp, size_t base, size_t length, int flags)
     size_t limit = base + ALIGN_UP(length, PAGE_SIZE);
     size_t address = base;
     vma_spares_t spares;
-    vma_spares_fill(&spares, 2);
+    vma_spares_init(&spares);
+    vma_spares_fill(&spares);
     splock_lock(&vmsp->lock);
     while (address < limit) {
         vma = vmsp_find_area(vmsp, address);
@@ -586,6 +672,7 @@ int vmsp_protect(vmsp_t *vmsp, size_t base, size_t length, int flags)
         address = vma->node.value + vma->length;
     }
 
+    address = base;
     while (base < limit) {
         vma = vmsp_find_area(vmsp, base);
         if (vma->node.value < base)
@@ -593,12 +680,13 @@ int vmsp_protect(vmsp_t *vmsp, size_t base, size_t length, int flags)
         base = vma->node.value + vma->length;
         if (base > limit)
             vma_split(vmsp, vma, limit, &spares);
-        // TODO -- Can we merge front, can we merge back
         vma->ops->protect(vmsp, vma, flags);
     }
 
+    vmsp_merge(vmsp, address, limit - address);
     splock_unlock(&vmsp->lock);
     vma_spares_free(&spares);
+    page_sharing_trim(vmsp->share);
     return 0;
 }
 
@@ -621,8 +709,7 @@ vmsp_t *vmsp_create()
 {
     vmsp_t *vmsp = vmsp_build();
     vmsp->share = kalloc(sizeof(page_sharing_t));
-    vmsp->share->usage = 1;
-    hmp_init(&vmsp->share->map, 16);
+    page_sharing_init(vmsp->share);
     return vmsp;
 }
 
@@ -663,6 +750,7 @@ void vmsp_sweep(vmsp_t *vmsp)
 		vma = bbtree_first(&vmsp->tree, vma_t, node);
 	}
 	splock_unlock(&vmsp->lock);
+	page_sharing_trim(vmsp->share);
 }
 
 /* First step to close a memory space: the last user releases the content. This
@@ -681,8 +769,7 @@ void vmsp_free(vmsp_t *vmsp)
     if (atomic_xadd(&vmsp->holders, -1) != 1)
         return;
     if (atomic_xadd(&vmsp->share->usage, -1) == 1) {
-        assert(vmsp->share->map.count == 0);
-        hmp_destroy(&vmsp->share->map);
+        page_sharing_destroy(vmsp->share);
         kfree(vmsp->share);
     }
     mmu_destroy_uspace(vmsp);
@@ -740,6 +827,7 @@ int vmsp_resolve(vmsp_t *vmsp, size_t address, bool missing, bool write)
     size_t vaddr = ALIGN_DW(address, PAGE_SIZE);
     int ret = vma_resolve(vmsp, vma, vaddr, missing, write);
     splock_unlock(&vmsp->lock);
+    page_sharing_trim(vmsp->share);
     return ret;
 }
 

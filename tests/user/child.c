@@ -879,7 +879,9 @@ static int remove_all(char *path, int len)
 static int do_files(int count)
 {
     stress_count = count;
-    static char path[4096] = STRESS_DIR;
+    static char path[4096]; // Without a value, else it takes 4 KB on the ramdisk
+    for (unsigned i = 0; i < sizeof(STRESS_DIR); ++i)
+        path[i] = STRESS_DIR[i];
     long pids[STRESS_THREADS];
     if (mkdir(path, 0755) != 0)
         return 1;

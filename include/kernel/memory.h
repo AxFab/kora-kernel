@@ -69,6 +69,7 @@ typedef struct vma vma_t;
 typedef struct vmsp vmsp_t;
 typedef struct vma_ops vma_ops_t;
 typedef struct page_sharing page_sharing_t;
+typedef struct shmem shmem_t;
 
 
 ///* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
@@ -169,7 +170,25 @@ void memory_initialize();
 void memory_sweep();
 void memory_info();
 
-bool page_shared(page_sharing_t *share, size_t page, int count);
+/* Pages shared by a copy of a memory space, until someone writes on those. A page
+ * is known there as long as a memory space counts it as shared (`s_size`), even
+ * if that's the last one: it takes the page for itself by page_claim(). */
+void page_sharing_init(page_sharing_t *share);
+void page_sharing_destroy(page_sharing_t *share);
+/* Free what the next ones don't use anymore, without the lock of a memory space */
+void page_sharing_trim(page_sharing_t *share);
+bool page_is_shared(page_sharing_t *share, size_t page);
+/* One more memory space uses this page, two if it was private */
+void page_share(page_sharing_t *share, size_t page);
+/* One less, returns true if it was the last one: the page must be released */
+bool page_unshare(page_sharing_t *share, size_t page);
+/* Get back a page as private, if nobody else uses it anymore */
+bool page_claim(page_sharing_t *share, size_t page);
+
+/* Anonymous memory shared by several mappings */
+shmem_t *shmem_create(void);
+shmem_t *shmem_open(shmem_t *shm);
+void shmem_close(shmem_t *shm);
 
 #define PF_ERR "\033[91mSIGSEGV\033[0m "
 #define KB  (PAGE_SIZE / 1024)
@@ -245,6 +264,7 @@ struct vma
         inode_t *ino; // File or pipe
         dlib_t *lib; // Library
         task_t *tsk; // Stack
+        shmem_t *shm; // Shared anonymous memory
     };
     xoff_t offset;  /* An offset to a file or an physical address, depending of type */
     int flags;  /* VMA flags */
@@ -270,7 +290,8 @@ struct vma_ops
 struct page_sharing
 {
     splock_t lock;
-    hmap_t map;
+    bbtree_t pages;
+    struct page_sharing_entry *spares;  /* Entries to free */
     atomic_int usage;
 };
 

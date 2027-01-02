@@ -277,6 +277,8 @@ static int __parse_type(const char *type)
         flags = VMA_STACK;
     } else if (strcmp(type, "ANON") == 0) {
         flags = VMA_ANON;
+    } else if (strcmp(type, "SHARED") == 0) {
+        flags = VMA_SHDANON;
     } else if (strcmp(type, "PIPE") == 0) {
         flags = VMA_PIPE;
     } else {
@@ -376,6 +378,8 @@ int read_access(char *mode)
 
 // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
 
+size_t read_address2(char *address);
+
 int do_show(void *ctx, size_t *params)
 {
     // char *checks = (char *)params[0];
@@ -422,6 +426,44 @@ int do_show(void *ctx, size_t *params)
     //}
     //return err == 0 ? 0 : -1;
     return 0;
+}
+
+/* Check the counters of the user space: count of VMAs, private and shared pages */
+int do_expect(void *ctx, size_t *params)
+{
+    vmsp_t *vmsp = __mmu.uspace;
+    if (vmsp == NULL)
+        return cli_error("No user-space selected");
+    size_t count = 0;
+    for (vma_t *vma = bbtree_first(&vmsp->tree, vma_t, node); vma != NULL; vma = bbtree_next(&vma->node, vma_t, node))
+        count++;
+    if (count != params[0])
+        return cli_error("There are %d VMAs, %d expected", (int)count, (int)params[0]);
+    if (vmsp->p_size != params[1] || vmsp->s_size != params[2])
+        return cli_error("There are %d private and %d shared pages, %d and %d expected",
+            (int)vmsp->p_size, (int)vmsp->s_size, (int)params[1], (int)params[2]);
+    return 0;
+}
+
+/* Are two memory spaces using the same page at this address ? */
+int do_same_page(void *ctx, size_t *params)
+{
+    size_t vaddr = read_address2((char *)params[0]);
+    vmsp_t *other = cli_fetch((char *)params[1], ST_MSPACE);
+    if (other == NULL || __mmu.uspace == NULL)
+        return cli_error("No user-space selected");
+    size_t idx = (vaddr - __mmu.uspace->lower_bound) / PAGE_SIZE;
+    size_t page = ((mmu_dir_t *)__mmu.uspace->directory)->pages[idx] & ~(PAGE_SIZE - 1);
+    size_t model = ((mmu_dir_t *)other->directory)->pages[idx] & ~(PAGE_SIZE - 1);
+    return page != 0 && page == model ? 0 : cli_error("The pages are not the same");
+}
+
+/* Is a futex at this address known by its page ? */
+int do_is_shared(void *ctx, size_t *params)
+{
+    size_t vaddr = read_address2((char *)params[0]);
+    bool shared = vmsp_is_shared(__mmu.uspace, vaddr);
+    return shared == (params[1] != 0) ? 0 : cli_error("This address is%s shared", shared ? "" : " not");
 }
 
 size_t read_address2(char *address)
@@ -632,7 +674,12 @@ int __mmapx(vmsp_t *vmsp, size_t *params)
     flags |= __parse_flags(arg);
 
     void *ino = NULL;
-    if (iname != NULL && *iname != '-') {
+    if (iname != NULL && *iname == '@') { // The file already mapped at this address
+        vma_t *vma = bbtree_search_le(&vmsp->tree, read_address2(iname), vma_t, node);
+        if (vma == NULL)
+            return cli_error("There is no file at '%s'", iname);
+        ino = vfs_open_inode(vma->ino);
+    } else if (iname != NULL && *iname != '-') {
         ino = vfs_search_ino(NULL, iname, NULL, true);
         if (ino == NULL)
             return cli_error("Can't open file '%s'", iname);
@@ -959,6 +1006,10 @@ cli_cmd_t __commands[] = {
 
     { "SHOW", "", { ARG_STR, 0, 0, 0, 0, 0 }, (void *)do_show, 0 },
     { "TOUCH", "", { ARG_STR, ARG_STR, 0, 0, 0, 0 }, (void *)do_touch, 2 },
+
+    { "EXPECT", "", { ARG_INT, ARG_INT, ARG_INT, 0, 0, 0 }, (void *)do_expect, 3 },
+    { "SAME_PAGE", "", { ARG_STR, ARG_STR, 0, 0, 0, 0 }, (void *)do_same_page, 2 },
+    { "IS_SHARED", "", { ARG_STR, ARG_INT, 0, 0, 0, 0 }, (void *)do_is_shared, 2 },
 
     // !?
     { "MMU_READ", "", { ARG_STR, ARG_STR, ARG_STR, 0, 0, 0 }, (void *)do_mmu_read, 0 },

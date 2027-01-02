@@ -258,10 +258,17 @@ spaces.
   `vmsp_resolve()` (page fault handler).
   Unmapping or resolving a page might sleep: the lock is released
   meanwhile, so check again with `vma_is_valid()`.
+  After a map or a protect, `vmsp_merge()` joins the neighbours which have the
+  same kind, flags and file, with offsets that follow. Only for applications, and
+  only for the kinds that can be cut: never a heap, stack, pipe or phys.
 - **`vma.c`** — VMA creation dispatcher.  Dispatches to type-specific
   operation tables (`vma_ops_t`).
 - **`vma_anon.c`** — Anonymous memory (e.g. `malloc` backing).
   Copy-on-write (`VMA_COW`) is supported.
+  `VMA_SHDANON` (`MAP_SHARED | MAP_ANONYMOUS`) isn't copied: the pages belong to a
+  `shmem_t`, used by all the mappings and released with the last one. There is no
+  `fork()`, so two programs share memory with `shm_open()` (tmpfs) instead.
+  `VM_SHARED` is set on this one and on `VMA_FILE`, futexes look at it.
 - **`vma_file.c`** — File-backed mapping.  Pages are fetched from the
   block cache via `vfs_fetch_page()`.
   `VMA_FILE` is `MAP_SHARED`; `VMA_FILECPY` is `MAP_PRIVATE`, a page is
@@ -292,6 +299,9 @@ spaces.
 
 Key types: `vmsp_t` (address space), `vma_t` (mapped region),
 `vma_ops_t` (per-type callbacks), `page_sharing_t` (COW page tracking).
+A page is on `page_sharing_t` as long as a memory space counts it on `s_size`. The
+last one takes it back without a copy (`vma_own_page()`). The entries removed are
+freed by `page_sharing_trim()`, once the lock of the memory space is released.
 
 ### `src/vfs` — Virtual File System
 
@@ -837,7 +847,6 @@ More details on `arch/i386/README.md`. `VMSP_MAX_SIZE` is currently 128 MB (soft
   volumes, then waits.
 - **Swap**: Not implemented.
 - **Partitions**: only read, no program creates a table yet. No RAID.
-- **VMA merging**: Adjacent VMAs are not merged after unmap/protect.
 - **`vmsp_clone()`**: Only works on the host tests, `mmu_set()` is a stub on
   i386 (there is no fork).
 - **Floating point in kprintf**: Not supported.

@@ -196,43 +196,109 @@ void page_release(size_t paddress)
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */
 
-typedef struct page_sharing_entry
+typedef struct page_sharing_entry page_sharing_entry_t;
+struct page_sharing_entry
 {
-	size_t page;
-	int count;
-} page_sharing_entry_t;
+    bbnode_t node;  /* The value is the address of the page */
+    int count;  /* Memory spaces which count this page as shared */
+    page_sharing_entry_t *next;  /* Once it's removed */
+};
 
-
-bool page_shared(page_sharing_t *share, size_t page, int count)
+void page_sharing_init(page_sharing_t *share)
 {
-	if (share == NULL) {
-		assert(count == 0);
-		return true;
-	}
-	bool last = false;
-	splock_lock(&share->lock);
-	page_sharing_entry_t *ps = hmp_get(&share->map, (char *)&page, sizeof(size_t));
-	if (ps == NULL) {
-		if (count == 0) {
-			splock_unlock(&share->lock);
-			return true;
-		}
-		assert(count > 0);
-		ps = kalloc(sizeof(page_sharing_entry_t));
-		ps->page = page;
-		ps->count = count;
-		hmp_put(&share->map, (char *)&page, sizeof(size_t), ps);
-	} else {
-		ps->count += count;
-		if (ps->count <= 0) {
-			hmp_remove(&share->map, (char *)&page, sizeof(size_t));
-			last = true;
-			kfree(ps);
-		}
-	}
-	kprintf(-1, "- shared page %p (%d)\n", (void *)page, last ? 0 : ps->count);
-	splock_unlock(&share->lock);
-	return last;
+    splock_init(&share->lock);
+    bbtree_init(&share->pages);
+    share->spares = NULL;
+    share->usage = 1;
+}
+
+void page_sharing_trim(page_sharing_t *share)
+{
+    if (share == NULL || share->spares == NULL)
+        return;
+    splock_lock(&share->lock);
+    page_sharing_entry_t *entry = share->spares;
+    share->spares = NULL;
+    splock_unlock(&share->lock);
+    while (entry != NULL) {
+        page_sharing_entry_t *next = entry->next;
+        kfree(entry);
+        entry = next;
+    }
+}
+
+void page_sharing_destroy(page_sharing_t *share)
+{
+    page_sharing_trim(share);
+    assert(bbtree_first(&share->pages, page_sharing_entry_t, node) == NULL);
+}
+
+static page_sharing_entry_t *page_sharing_find(page_sharing_t *share, size_t page)
+{
+    return bbtree_search_eq(&share->pages, page, page_sharing_entry_t, node);
+}
+
+/* This is called with the lock of a memory space, so the heap can't be used */
+static void page_sharing_remove(page_sharing_t *share, page_sharing_entry_t *entry)
+{
+    bbtree_remove(&share->pages, entry->node.value);
+    entry->next = share->spares;
+    share->spares = entry;
+}
+
+bool page_is_shared(page_sharing_t *share, size_t page)
+{
+    if (share == NULL)
+        return false; // The kernel never shares its pages
+    splock_lock(&share->lock);
+    bool shared = page_sharing_find(share, page) != NULL;
+    splock_unlock(&share->lock);
+    return shared;
+}
+
+void page_share(page_sharing_t *share, size_t page)
+{
+    assert(share != NULL);
+    page_sharing_entry_t *fresh = kalloc(sizeof(page_sharing_entry_t));
+    splock_lock(&share->lock);
+    page_sharing_entry_t *entry = page_sharing_find(share, page);
+    if (entry != NULL)
+        entry->count++;
+    else {
+        fresh->node.value = page;
+        fresh->count = 2;
+        bbtree_insert(&share->pages, &fresh->node);
+        fresh = NULL;
+    }
+    splock_unlock(&share->lock);
+    if (fresh != NULL)
+        kfree(fresh);
+}
+
+bool page_unshare(page_sharing_t *share, size_t page)
+{
+    assert(share != NULL);
+    splock_lock(&share->lock);
+    page_sharing_entry_t *entry = page_sharing_find(share, page);
+    assert(entry != NULL && entry->count > 0);
+    bool last = --entry->count == 0;
+    if (last)
+        page_sharing_remove(share, entry);
+    splock_unlock(&share->lock);
+    return last;
+}
+
+bool page_claim(page_sharing_t *share, size_t page)
+{
+    if (share == NULL)
+        return false;
+    splock_lock(&share->lock);
+    page_sharing_entry_t *entry = page_sharing_find(share, page);
+    bool alone = entry != NULL && entry->count == 1;
+    if (alone)
+        page_sharing_remove(share, entry);
+    splock_unlock(&share->lock);
+    return alone;
 }
 
 /* -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-= */

@@ -94,7 +94,7 @@ void *sys_mmap(void *addr, size_t length, unsigned flags, int fd, size_t off)
     else if (flags & MAP_STACK)
         vma |= VMA_STACK;
     else if (flags & MAP_ANONYMOUS)
-        vma |= VMA_ANON;
+        vma |= flags & MAP_SHARED ? VMA_SHDANON : VMA_ANON;
     else {
         file_t *file = file_use(__current->fset, fd);
         if (file == NULL)

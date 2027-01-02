@@ -42,7 +42,7 @@ int vma_shared_dlib(vmsp_t *vmsp, vma_t *vma, size_t address, size_t page)
         dlib_release_page(vma->lib, offset, old);
     if (old != 0 && old == page)
         return VPG_BACKEDUP; // This is a backedup page
-    if (!page_shared(vmsp->share, page, 0))
+    if (page_is_shared(vmsp->share, page))
         return VPG_SHARED; // This is a shared page
     return VPG_PRIVATE; // This is a private page
 }

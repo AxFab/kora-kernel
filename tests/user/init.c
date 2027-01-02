@@ -1833,6 +1833,67 @@ static void test_mmap()
     munmap(pages, 3 * 4096);
 }
 
+static void test_mmap_shared()
+{
+    const int rw = MAP_ANONYMOUS | MAP_SHARED | PROT_READ | PROT_WRITE;
+    char *pages = mmap_at(0, 3 * 4096, rw, -1, 0);
+    int success = (long)pages != -1 && pages[0] == 0 && pages[2 * 4096] == 0;
+    pages[0] = 'a';
+    pages[2 * 4096] = 'c';
+    success = success && mprotect(pages + 4096, 2 * 4096, PROT_READ) == 0;
+    success = success && !can_write(pages + 2 * 4096);
+    success = success && mprotect(pages, 3 * 4096, PROT_READ | PROT_WRITE) == 0;
+    success = success && pages[0] == 'a' && pages[1 * 4096] == 0 && pages[2 * 4096] == 'c';
+    success = success && munmap(pages + 4096, 4096) == 0 && mapped(pages, "+-+");
+    munmap(pages, 3 * 4096);
+    report("mmap: shared anonymous memory", success);
+}
+
+#define CUTS 60
+static char *cut_area;
+static volatile int cut_start;
+
+/* Map, remove or protect a part of the same area, the kernel cuts and merges */
+static void cut_thread(long seed)
+{
+    while (!cut_start)
+        sleep_us(0);
+    for (int i = 0; i < CUTS; ++i) {
+        seed = seed * 1103515245 + 12345;
+        unsigned value = (unsigned)seed >> 12;
+        char *ptr = cut_area + (value % 8) * 4096;
+        long length = (1 + value / 8 % 8) * 4096;
+        int kind = value / 64 % 8;
+        if (kind == 0)
+            munmap(ptr, length);
+        else if (kind < 4)
+            mmap_at(ptr, length, MAP_FIXED | MAP_ANONYMOUS | (kind == 1 ? MAP_SHARED : 0) | PROT_READ | PROT_WRITE, -1, 0);
+        else
+            mprotect(ptr, length, kind == 4 ? PROT_READ : PROT_READ | PROT_WRITE);
+        syscall(SYS_XTIME, XTIME_MONOTONIC, (long)ptr, 0, 0, 0); // Use the page if there is one
+    }
+    exit(0);
+}
+
+static int leak_cuts()
+{
+    static long seed;
+    long pids[3];
+    cut_start = 0;
+    cut_area = mmap(16 * 4096);
+    for (int i = 0; i < 3; ++i)
+        pids[i] = thread(cut_thread, ++seed * 77);
+    cut_start = 1; // Else a stack could take a place on this area
+    int success = wait_all(pids, 3);
+    // Is everything still right ?
+    success = success && mmap_at(cut_area, 16 * 4096, MAP_FIXED | MAP_ANONYMOUS | PROT_READ | PROT_WRITE, -1, 0) == cut_area;
+    for (int i = 0; i < 16 && success; ++i) {
+        success = cut_area[i * 4096] == 0;
+        cut_area[i * 4096] = i;
+    }
+    return munmap(cut_area, 16 * 4096) == 0 && success ? 0 : -1;
+}
+
 /* The screen is given by a driver */
 static int screen_width = 0;
 static int screen_height = 0;
@@ -3159,6 +3220,7 @@ static void test_leaks()
     test_leak("open a pipe", leak_pipe);
     test_leak("map memory", leak_memory);
     test_leak("change the access of memory", leak_mprotect);
+    test_leak("cut memory with several threads", leak_cuts);
     test_leak("map a file", leak_file_shared);
     test_leak("map a private file", leak_file_private);
     test_leak("open a file", leak_open);
@@ -3370,6 +3432,7 @@ int main(int argc, char **argv)
     report("map: open a pipe to look at the memory", pipe(probe) == 0);
     test_munmap();
     test_mmap();
+    test_mmap_shared();
     test_mmap_file();
     test_mprotect();
     test_screen();

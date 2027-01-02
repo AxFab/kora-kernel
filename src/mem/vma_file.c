@@ -8,6 +8,8 @@
 #include <assert.h>
 
 
+bool vma_own_page(vmsp_t *vmsp, size_t page);
+
 void vma_resolve_filecpy(vmsp_t *vmsp, vma_t *vma, size_t vaddr, size_t page)
 {
     vmsp->s_size++;
@@ -23,7 +25,7 @@ int vma_shared_filecpy(vmsp_t *vmsp, vma_t *vma, size_t address, size_t page)
         vfs_release_page(vma->ino, offset, old, false);
     if (old != 0 && old == page)
         return VPG_BACKEDUP; // This is a backedup page
-    if (!page_shared(vmsp->share, page, 0))
+    if (page_is_shared(vmsp->share, page))
         return VPG_SHARED; // This is a shared page
     return VPG_PRIVATE; // This is a private page
 }
@@ -41,7 +43,7 @@ void vma_unmap_filecpy(vmsp_t *vmsp, vma_t *vma, size_t address)
         page_release(pg);
     else if (status == VPG_BACKEDUP)
         vma->ops->release(vmsp, vma, vma->offset + (xoff_t)(address - vma->node.value), pg);
-    else if (page_shared(vmsp->share, pg, -1))
+    else if (page_unshare(vmsp->share, pg))
         page_release(pg);
     splock_lock(&vmsp->lock);
 
@@ -60,8 +62,8 @@ int vma_protect_filecpy(vmsp_t *vmsp, vma_t *vma, int flags)
         size_t pg = mmu_read(address);
         if (pg != 0) {
             // The others pages are copied on the first write
-            int status = vma->ops->shared(vmsp, vma, address, pg);
-            mmu_protect(address, flags & (status == VPG_PRIVATE ? VM_RWX : VM_RX));
+            bool own = vma->ops->shared(vmsp, vma, address, pg) != VPG_BACKEDUP && vma_own_page(vmsp, pg);
+            mmu_protect(address, flags & (own ? VM_RWX : VM_RX));
         }
         length -= PAGE_SIZE;
         address += PAGE_SIZE;

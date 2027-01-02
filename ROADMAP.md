@@ -68,26 +68,6 @@ File: `drivers/net/ip4/arp.c`.
 
 ## Memory
 
-### MEM-3 — VMA merging is not implemented
-
-After `vmsp_unmap()` or `vmsp_protect()`, adjacent VMAs with compatible
-flags are never merged.  Over time, heavily forking or remapping programs
-will fragment the VMA tree with many small nodes.
-
-File: `src/mem/vmsp.c` (TODOs at lines ~455, ~494).
-
----
-
-### MEM-4 — Copy-on-write for `VMA_SHDANON` is commented out
-
-The shared anonymous VMA type (`VMA_SHDANON`) was planned for IPC shared
-memory but its implementation is commented out.  `VM_SHARED` flag is
-not usable.
-
-File: `src/mem/vma.c`.
-
----
-
 ### MEM-5 — Heap `free_list` is a single list
 
 The arena allocator uses a single linked free-list per arena, which has
@@ -98,13 +78,16 @@ File: `src/stdc/arena.c`.
 
 ---
 
-### MEM-6 — Page sharing / COW tracking uses a hash map without eviction
+### MEM-7 — `vmsp_clone()` isn't ready for a real `fork()`
 
-`page_sharing_t` uses a `hmap_t` to track shared pages for COW.
-There is no eviction or cleanup path when pages are freed after a fork
-and the mapping is split.
+The copy of a memory space, with copy-on-write, is only used by the host tests.
+Before a system call can use it:
 
-File: `src/mem/vmsp.c`, `src/mem/vma_anon.c`.
+- `mmu_set()` is a stub on i386: only the current memory space can be changed.
+- `vmsp_clone()` uses the heap with the lock of the memory space (VMAs and
+  `page_share()`), the kernel must never do that.
+
+File: `src/mem/vmsp.c`, `arch/i386/boot/mmu.c`.
 
 ---
 
@@ -294,7 +277,7 @@ File: `docs/Home.md`.
 
 - [x] TCP state machine
 - [ ] Full permission checks (SEC-1)
-- [ ] VMA merging (MEM-3)
+- [x] VMA merging
 - [x] Fnode scavenging
 - [ ] Elapsed time accounting (TASKS-3)
 
