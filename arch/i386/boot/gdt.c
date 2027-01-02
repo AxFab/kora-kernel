@@ -20,6 +20,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <bits/cdefs.h>
+#include <kernel/arch.h>
 
 typedef struct x86_gdesc x86_gdesc_t;
 PACK(struct x86_gdesc {
@@ -34,7 +35,7 @@ PACK(struct x86_gdesc {
 
 void x86_write_gdesc(int no, uint32_t base, uint32_t limit, unsigned access, unsigned other)
 {
-    x86_gdesc_t *gdesc = (void*)(no * sizeof(x86_gdesc_t));
+    x86_gdesc_t *gdesc = (void*)(KRN_GDT + no * sizeof(x86_gdesc_t));
 
     gdesc->lim0_15 = (limit & 0xffff);
     gdesc->base0_15 = (base & 0xffff);

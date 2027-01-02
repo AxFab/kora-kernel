@@ -27,6 +27,9 @@ extern apic_ptr, cpu_kstacks, cpu_ids, kready
 
 %define KSTACK0         0x4000
 %define KSTACK_LEN      0x1000
+; See the memory map on arch.h
+%define KGDT            0x5000
+%define KIDT            0x5800
 
 %macro DEBUG_WRITE 2
     mov dword [esp + 4], %2
@@ -88,10 +91,13 @@ start:
 
     DEBUG_WRITE 0, msg_mbootLoader
 
-    ; Clear memory [0-16Kb]
+    ; Clear the tables: TSS, pages directory and first table, then GDT and IDT
     xor eax, eax
-    mov edi, eax
-    mov ecx, 4096
+    mov edi, 0x1000
+    mov ecx, 0x3000 / 4
+    rep stosd
+    mov edi, KGDT
+    mov ecx, 0x1000 / 4
     rep stosd
 
     ; Clear bss
@@ -247,14 +253,18 @@ msg_support64:
 align 4
 i386_data:
 .gdt:
-    dw 0x800, 0, 0, 0
+    dw 0x7ff
+    dd KGDT
+    dw 0
 .idt:
-    dw 0x800, 0x800, 0, 0
+    dw 0x7ff
+    dd KIDT
+    dw 0
 
 
 ; -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=
-%define SMP_GDT_REG  0x7e0
-%define SMP_CPU_COUNT  0x7f8
+%define SMP_GDT_REG  0x57e0
+%define SMP_CPU_COUNT  0x57f8
 
 section .text
 use16
@@ -266,9 +276,10 @@ ap_start:
     mov ds, ax
     mov es, ax
 
-    ; Activate GDT (!?)
+    ; Activate GDT, without paging so those are physical addresses
     mov di, SMP_GDT_REG
     mov word [di], 0xF8
+    mov dword [di + 2], KGDT
     lgdt [di] ; GDT
 
     ; Active protected mode

@@ -20,6 +20,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <bits/cdefs.h>
+#include <kernel/arch.h>
 
 // Used for interruptions
 #define INTGATE  0x8E00
@@ -110,7 +111,7 @@ void int_irqLT();
 
 static void x86_write_idesc(int no, int segment, uint32_t address, int type)
 {
-    x86_idesc_t *idesc = (void *)(0x800 + no * sizeof(x86_idesc_t));
+    x86_idesc_t *idesc = (void *)(KRN_IDT + no * sizeof(x86_idesc_t));
     idesc->offset0_15 = (address & 0xffff);
     idesc->segment = segment;
     idesc->type = type;

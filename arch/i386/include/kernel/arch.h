@@ -100,21 +100,22 @@ struct x86_cpu {
 
 // void mboot_memory();
 
-//  Kernel memory mapping :: 2 First MB
-
-//   0x....0000      0 Kb      2 Kb     GDT
-//   0x....0800      2 Kb      2 Kb     IDT
-//   0x....1000      4 Kb      4 Kb     TSS (x32, ~128 bytes each CPU)
-//   0x....2000      8 Kb      4 Kb     K pages dir
-//   0x....3000     12 Kb      4 Kb     K pages tbl0
-//   0x....4000     16 Kb    112 Kb     -
-//   0x...20000    128 Kb    512 Kb     Kernel code
-//   0x...A0000    640 Kb     96 Kb     -
-//   0x...B8000    736 Kb    288 Kb     Hardware
-//   0x..100000   1024 Kb    128 Kb     Kernel initial Stack (x32 each CPU)
-//   0x..120000   1152 Kb    128 Kb     Pages bitmap
-//   0x..140000   1280 Kb    256 Kb     -
-//   0x..180000   1536 Kb    512 Kb     Initial Heap Area
+/* First 4 MB of the kernel, the same addresses as the physical memory (see README.md):
+ *   0x000000     4 Kb   Never mapped, so a null pointer is a fault
+ *   0x001000     4 Kb   TSS (128 bytes each CPU)
+ *   0x002000     4 Kb   K pages dir
+ *   0x003000     4 Kb   K pages tbl0
+ *   0x004000     4 Kb   Stack of the first CPU
+ *   0x005000     2 Kb   GDT
+ *   0x005800     2 Kb   IDT
+ *   0x006000   104 Kb   Data of the loader (0x9000 for QEMU, 0x10000 for GRUB)
+ *   0x020000   512 Kb   Kernel code, then the modules with QEMU
+ *   0x0A0000   384 Kb   Hardware
+ *   0x100000     2 Mb   Modules with GRUB
+ *   0x300000     1 Mb   Initial heap area
+ */
+#define KRN_GDT 0x5000 // Also on start.asm
+#define KRN_IDT 0x5800
 
 
 // typedef struct regs regs_t;

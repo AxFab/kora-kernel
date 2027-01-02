@@ -15,19 +15,6 @@ writable filesystem**.
 These items must be resolved before the kernel can run any real userspace
 program reliably.
 
-### MEM-2 — Page bitmap zones are allocated with `kalloc` before the heap exists
-
-`page_range()` in `src/mem/pages.c` calls `kalloc()` to allocate
-`mzone_t` structures.  At the time `mmu_setup()` runs, the heap is not
-yet initialised on a fresh i386 boot — the initial heap area is
-identity-mapped manually and `kalloc` relies on `kmap()` which requires
-the MMU to be configured.  This chicken-and-egg issue needs an explicit
-static zone for early allocations.
-
-File: `src/mem/pages.c`, `arch/i386/boot/mmu.c`.
-
----
-
 ### VFS-2 — Device release is incomplete
 
 `vfs_rmdev()` in `src/vfs/device.c` has `// TODO -- Remove all devices`.

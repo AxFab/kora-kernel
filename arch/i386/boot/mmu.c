@@ -74,13 +74,13 @@ void mmu_setup(sys_info_t *sysinfo)
 
 void mmu_enable()
 {
-    // Record physical available memory
-    mboot_memory();
     __mmu.kspace->lower_bound = MMU_BOUND_KLOWER;
     __mmu.kspace->upper_bound = MMU_BOUND_KUPPER;
     __mmu.kspace->directory = (size_t)0x2000;
     __mmu.kspace->t_size = 2; // Directory + Table 0
     __mmu.kspace->p_size = 1024; // First-4Mb (cf. x86_paging)
+    // Record physical available memory, the heap might have to grow for it
+    mboot_memory();
 }
 
 void mmu_leave()
@@ -294,6 +294,7 @@ void x86_paging()
         pt0[i] = (i << 12) | (PG_PRESENT | PG_WRITABLE | PG_GLOBAL);
         pd0[i] = 0;
     }
+    pt0[0] = 0; // A null pointer must be a fault
     pd0[0] = (size_t)pt0 | (PG_PRESENT | PG_WRITABLE | PG_GLOBAL);
     pd0[1022] = (size_t)pd0 | (PG_PRESENT | PG_WRITABLE | PG_GLOBAL);
     pd0[1023] = (size_t)pd0 | (PG_PRESENT | PG_WRITABLE); // Each directory has its own

@@ -286,6 +286,11 @@ extern char cpu_copy_user_start[], cpu_copy_user_end[], cpu_copy_user_fault[];
 
 void x86_pgflt(size_t vaddr, int code, regs_t *regs)
 {
+    // Nothing can be done yet, and looking for the memory space would be another fault
+    if (__mmu.kspace == NULL) {
+        kprintf(KL_ERR, "Page fault at %p before the memory is ready, EIP=%p\n", vaddr, (&regs->eip)[1]);
+        for (;;);
+    }
     vmsp_t *vmsp = memory_space_at(vaddr);
     int err = errno; // The task might be in the middle of a system call
     bool missing = (code & x86_PFEC_PRST) == 0;
@@ -310,6 +315,10 @@ void x86_pgflt(size_t vaddr, int code, regs_t *regs)
         errno = EFAULT;
         return;
     }
+
+    // The page 0 is never mapped. Tell it first, as the task might hold a lock
+    if (vaddr < PAGE_SIZE && (code & x86_PFEC_USR) == 0 && !copying)
+        kprintf(KL_ERR, "Null pointer used by the kernel: address %p, EIP=%p\n", vaddr, *eip);
 
     // Only the memory of the kernel can be missing while we hold a lock
     assert(vmsp == __mmu.kspace || can_sleep());

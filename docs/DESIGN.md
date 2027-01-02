@@ -43,12 +43,13 @@
 
  Memory mapping
 
- -      0   GDT
- -    800   IDT
- -   1000   TSS (128 per entry - 32/4k)
+ -      0   Never mapped (null pointers)
+ -   1000   TSS (128 per entry, 16 CPUs)
  -   2000   MMU global directory page for CR3
  -   3000   MMU first directory page (for identity mapping) 
- -   4000   Stack for BSP (2 pages)
+ -   4000   Stack for BSP (1 page)
+ -   5000   GDT
+ -   5800   IDT
  -   6000
  - 
  -  20000   Kernel Code (37pages (0x25))

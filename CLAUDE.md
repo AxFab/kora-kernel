@@ -782,21 +782,22 @@ report one page then.
 ## Memory layout (i386)
 
 ```
-0x00000000 - 0x003FFFFF   Reserved / identity map
-0x00400000 - 0x00FFFFFF   Kernel code + data (loaded by multiboot)
-  0x0000–0x07FF           GDT (2 KB)
-  0x0800–0x0FFF           IDT (2 KB)
-  0x1000–0x1FFF           TSS (4 KB, 128 bytes per CPU × 32)
-  0x2000–0x2FFF           Kernel PGD (page global directory)
-  0x3000–0x3FFF           First kernel PTE table (identity map)
-  0x4000–0x5FFF           BSP stack (2 pages)
-  0x20000–...             Kernel code
-0x01000000 - ...          Kernel heap / dynamic area
+0x00000000 - 0x003FFFFF   Kernel, same as the physical memory
+  0x000000                Never mapped: a null pointer is a fault
+  0x001000                TSS (128 bytes per CPU, 16 at most)
+  0x002000                Kernel page directory
+  0x003000                First kernel page table
+  0x004000                Stack of the first CPU (1 page)
+  0x005000                GDT (2 KB), then the IDT (2 KB)
+  0x009000, 0x010000      Data of the loader (QEMU, GRUB): don't write there
+  0x020000                Kernel code + data, must end before 0xA0000
+  0x300000                First arena of the heap (1 MB)
 0x00400000 - 0xBFFFFFFF   User space (4 MB – 3 GB)
-0xC0000000 - 0xFF7FFFFF   Kernel space (3 GB – ~4 GB)
+0xC0000000 - 0xFEFFFFFF   Kernel space: heap, stacks, drivers, devices
+0xFF800000 - 0xFFFFFFFF   Page tables (kernel, then current memory space)
 ```
 
-`VMSP_MAX_SIZE` is currently 128 MB (soft limit per vmsp, not physical).
+More details on `arch/i386/README.md`. `VMSP_MAX_SIZE` is currently 128 MB (soft limit per vmsp, not physical).
 
 ---
 

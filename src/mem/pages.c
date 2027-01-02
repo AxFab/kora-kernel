@@ -53,6 +53,8 @@ void page_range(long long base, long long length)
 	long long obase = base;
 	assert(base >= 0 && length > 0);
 	base = ALIGN_UP(base, PAGE_SIZE);
+	if (length - (base - obase) < PAGE_SIZE)
+		return; // Not a single full page
 	length = ALIGN_DW(length - (base - obase), PAGE_SIZE);
 	long count = length / PAGE_SIZE;
 	long start = base / PAGE_SIZE;
