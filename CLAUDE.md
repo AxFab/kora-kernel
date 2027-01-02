@@ -233,8 +233,8 @@ Provides standard C runtime primitives that cannot use syscalls:
   `strlen`, UTF-8 multi-byte string helpers.
 - **Collections**:
   - `llist.c` — intrusive doubly linked list (`llhead_t`, `llnode_t`)
-  - `bbtree.c` — balanced binary tree (red-black / BB), used for VMAs,
-    tasks, inodes, protocols
+  - `bbtree.c` — balanced binary tree (AA-tree), used for VMAs,
+    tasks, inodes, protocols. Never recursive: the stack is small
   - `hmap.c` — open-addressing hash map
 - **Synchronisation** (`lock.c`, `splock.h`, `rwlock.h`, `sem.c`,
   `mtx.c`, `cnd.c`): spinlocks (IRQ-masking), read-write spinlocks,

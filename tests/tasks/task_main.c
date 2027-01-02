@@ -537,7 +537,10 @@ int teardown()
 }
 
 
+int do_bbtree(void *ctx, size_t *params);
+
 cli_cmd_t __commands[] = {
+    { "BBTREE", "", { ARG_INT, 0, 0, 0, 0 }, (void *)do_bbtree, 1 },
     { "QUIT", "", { 0, 0, 0, 0, 0 }, (void *)do_quit, 1 },
 
     { "START", "", { ARG_STR, ARG_STR, 0, 0, 0 }, (void *)do_start, 1 },

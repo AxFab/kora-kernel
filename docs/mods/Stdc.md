@@ -104,7 +104,8 @@ Helpers: `ll_first`, `ll_last`, `ll_next`, `ll_prev`, `ll_enqueue`,
 
 ### Balanced binary tree (`bbtree.c`, `include/kora/bbtree.h`)
 
-Intrusive weight-balanced binary tree (BB-tree).  Keys are `size_t`.
+Intrusive AA-tree (a simpler red-black tree).  Keys are `size_t`, without
+duplicates.  Nothing is recursive, as the stack of the kernel is small.
 Used throughout for VMAs (address key), tasks (PID key), inodes
 (inode-number key), protocols (AF key), and advents (timestamp key).
 
@@ -115,7 +116,7 @@ bbtree_insert(&tree, &node);                  // node.value = key
 bbtree_search_eq(&tree, key, struct T, node); // exact lookup
 bbtree_search_le / search_ge                  // floor / ceiling
 bbtree_remove(&tree, key);
-bbtree_first / bbtree_last / bbtree_next / bbtree_prev
+bbtree_first / bbtree_last / bbtree_next / bbtree_previous
 ```
 
 ### Hash map (`hmap.c`, `include/kora/hmap.h`)
